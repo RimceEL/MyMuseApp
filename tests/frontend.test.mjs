@@ -189,4 +189,138 @@ test('permanent library sidebar, overlay stacking, and non-i18n active track lab
   assert.equal(html.includes('id="pref-vibes"'), false, 'Quick Moods input should be removed from Settings modal');
   assert.match(html, /id="home-smart-grid" class="card-grid card-grid-smart"/);
   assert.equal(/\.vibe-chip-remove\s*\{/.test(css) && /\.vibe-add-btn\s*\{/.test(css), true, 'hero quick mood add/remove styles missing');
+
+  const appJs = fs.readFileSync(path.join(frontendDir, 'js/app.js'), 'utf8');
+  assert.equal(
+    /\.ui-native-select\s*\{/.test(css) &&
+      /\.ui-select-trigger\s*\{/.test(css) &&
+      /\.ui-select-menu\s*\{/.test(css) &&
+      /\.ui-select\.is-open-up\s+\.ui-select-menu\s*\{/.test(css),
+    true,
+    'custom frosted dropdown styles missing in style.css'
+  );
+  assert.equal(appJs.includes('function initCustomSelects()') && appJs.includes('function syncCustomSelects()'), true);
+});
+
+test('AudioEngine DSP graph applies distinct EQ curves and active RMS Sound Check AGC', async () => {
+  const mkParam = (initial = 0) => ({
+    value: initial,
+    cancelScheduledValues() {},
+    setValueAtTime(v) {
+      this.value = v;
+    },
+    setTargetAtTime(v) {
+      this.value = v;
+    },
+  });
+
+  let mockInputAmplitude = 0.04;
+  class FakeAudio {
+    constructor() {
+      this.preload = 'auto';
+      this.crossOrigin = '';
+      this.paused = false;
+      this.volume = 1;
+      this.muted = false;
+      this.src = 'http://127.0.0.1:8080/api/stream/abc';
+    }
+    addEventListener() {}
+    getAttribute(attr) {
+      return attr === 'src' ? this.src : null;
+    }
+    pause() {
+      this.paused = true;
+    }
+    play() {
+      this.paused = false;
+      return Promise.resolve();
+    }
+  }
+
+  class FakeAudioContext {
+    constructor() {
+      this.state = 'running';
+      this.currentTime = 1.0;
+      this.destination = { connect() {} };
+    }
+    resume() {
+      return Promise.resolve();
+    }
+    createMediaElementSource() {
+      return { connect() {} };
+    }
+    createGain() {
+      return { gain: mkParam(1), connect() {} };
+    }
+    createBiquadFilter() {
+      return { type: 'peaking', frequency: mkParam(1000), Q: mkParam(1), gain: mkParam(0), connect() {} };
+    }
+    createDynamicsCompressor() {
+      return {
+        threshold: mkParam(-1),
+        knee: mkParam(3),
+        ratio: mkParam(12),
+        attack: mkParam(0.002),
+        release: mkParam(0.1),
+        connect() {},
+      };
+    }
+    createAnalyser() {
+      return {
+        fftSize: 1024,
+        smoothingTimeConstant: 0,
+        connect() {},
+        getByteFrequencyData() {},
+        getFloatTimeDomainData(buf) {
+          buf.fill(mockInputAmplitude);
+        },
+      };
+    }
+  }
+
+  const prevAudio = globalThis.Audio;
+  const prevWindow = globalThis.window;
+  globalThis.Audio = FakeAudio;
+  globalThis.window = { AudioContext: FakeAudioContext };
+
+  let engine = null;
+  try {
+    const { AudioEngine } = await import(`../frontend/js/audioEngine.js?dsp=${Date.now()}`);
+    engine = new AudioEngine();
+    engine._ensureAudioGraph();
+
+    engine.setEqPreset('bass');
+    const bassLow = engine.filters[0].gain.value;
+    const bassPre = engine.eqPreGain.gain.value;
+    engine.setEqPreset('clarity');
+    const clarityLow = engine.filters[0].gain.value;
+    const clarityHigh = engine.filters[4].gain.value;
+
+    assert.ok(bassLow > 6, 'Bass Boost low shelf gain should be strong');
+    assert.ok(bassPre < 1, 'Bass Boost preamp should attenuate headroom cleanly');
+    assert.ok(clarityHigh > 6 && clarityLow < 0, 'Clarity preset should cleanly contrast treble vs low-end');
+
+    engine.setVolume(0.35);
+    assert.equal(engine.masterGain.gain.value, 0.35);
+    assert.equal(engine.audio.volume, 1, 'Element volume stays unity so meterAnalyser reads raw source RMS');
+
+    engine.setNormalize(true);
+    mockInputAmplitude = 0.04; // quiet track ~ -28 dBFS
+    for (let i = 0; i < 6; i += 1) engine._tickNormalizeMeter();
+    const quietGain = engine.normalizeGain.gain.value;
+    assert.ok(quietGain > 1.8, `Expected Sound Check to boost quiet track (>1.8x), got ${quietGain}`);
+
+    engine._resetNormalizeMeter();
+    mockInputAmplitude = 0.45; // loud track ~ -7 dBFS
+    for (let i = 0; i < 6; i += 1) engine._tickNormalizeMeter();
+    const loudGain = engine.normalizeGain.gain.value;
+    assert.ok(loudGain < 0.65, `Expected Sound Check to attenuate loud track (<0.65x), got ${loudGain}`);
+
+    engine.setNormalize(false);
+    assert.equal(engine.normalizeGain.gain.value, 1);
+  } finally {
+    engine?._stopNormalizeMeter();
+    globalThis.Audio = prevAudio;
+    globalThis.window = prevWindow;
+  }
 });

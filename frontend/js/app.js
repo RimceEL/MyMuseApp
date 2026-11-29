@@ -539,6 +539,7 @@ function applyTranslations() {
   updateRepeatShuffleUI();
   syncLikeButtons();
   syncAlbumSaveButton();
+  syncCustomSelects();
   renderQueue({ force: true });
   renderLibrary();
   if (!els.personalizeModal.classList.contains('hidden')) {
@@ -663,6 +664,225 @@ function applyPreferences({ withTranslations = true } = {}) {
   if (withTranslations) {
     applyTranslations();
     renderVibeChips();
+  }
+  syncCustomSelects();
+}
+
+const customSelectRegistry = new Map();
+let customSelectDocBound = false;
+
+function syncCustomSelect(select) {
+  const ctrl = customSelectRegistry.get(select);
+  if (!ctrl) return;
+
+  const opts = [...select.options];
+  const existingBtns = [...ctrl.menu.children];
+
+  if (existingBtns.length !== opts.length) {
+    ctrl.menu.innerHTML = '';
+    opts.forEach((opt, idx) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ui-select-option';
+      btn.setAttribute('role', 'option');
+      btn.dataset.value = opt.value;
+      btn.dataset.index = String(idx);
+
+      const textSpan = document.createElement('span');
+      textSpan.className = 'ui-select-option-text';
+      textSpan.textContent = opt.textContent;
+
+      const checkSpan = document.createElement('span');
+      checkSpan.className = 'ui-select-check';
+      checkSpan.setAttribute('aria-hidden', 'true');
+      checkSpan.innerHTML =
+        '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.5 6.5 11.8 12.8 4.6"/></svg>';
+
+      btn.append(textSpan, checkSpan);
+      ctrl.menu.appendChild(btn);
+    });
+  } else {
+    opts.forEach((opt, idx) => {
+      const btn = existingBtns[idx];
+      btn.dataset.value = opt.value;
+      const textSpan = btn.querySelector('.ui-select-option-text');
+      if (textSpan) textSpan.textContent = opt.textContent;
+    });
+  }
+
+  const selectedIdx = Math.max(0, select.selectedIndex);
+  const selectedOpt = opts[selectedIdx] || opts[0];
+  ctrl.label.textContent = selectedOpt ? selectedOpt.textContent : '';
+
+  [...ctrl.menu.children].forEach((btn, idx) => {
+    const isSelected = idx === selectedIdx;
+    btn.classList.toggle('is-selected', isSelected);
+    btn.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+  });
+}
+
+function syncCustomSelects() {
+  for (const select of customSelectRegistry.keys()) {
+    syncCustomSelect(select);
+  }
+}
+
+function setCustomSelectFocus(ctrl, idx) {
+  const items = [...ctrl.menu.children];
+  if (!items.length) return;
+  const clamped = ((idx % items.length) + items.length) % items.length;
+  ctrl.focusIndex = clamped;
+  items.forEach((btn, i) => btn.classList.toggle('is-focused', i === clamped));
+  items[clamped]?.scrollIntoView({ block: 'nearest' });
+}
+
+function closeAllCustomSelects({ except = null, returnFocus = false } = {}) {
+  let closedAny = false;
+  for (const ctrl of customSelectRegistry.values()) {
+    if (ctrl === except) continue;
+    if (ctrl.wrapper.classList.contains('is-open')) {
+      ctrl.wrapper.classList.remove('is-open', 'is-open-up');
+      ctrl.trigger.setAttribute('aria-expanded', 'false');
+      [...ctrl.menu.children].forEach((btn) => btn.classList.remove('is-focused'));
+      closedAny = true;
+      if (returnFocus) ctrl.trigger.focus();
+    }
+  }
+  return closedAny;
+}
+
+function openCustomSelect(ctrl) {
+  closeAllCustomSelects({ except: ctrl });
+  syncCustomSelect(ctrl.select);
+
+  const modalBody = ctrl.wrapper.closest('.modal-body');
+  const triggerRect = ctrl.trigger.getBoundingClientRect();
+  const containerRect = modalBody
+    ? modalBody.getBoundingClientRect()
+    : { top: 8, bottom: window.innerHeight - 8 };
+  const needed = Math.min(220, ctrl.select.options.length * 36 + 14);
+  const spaceBelow = containerRect.bottom - triggerRect.bottom;
+  const spaceAbove = triggerRect.top - containerRect.top;
+  ctrl.wrapper.classList.toggle('is-open-up', spaceBelow < needed && spaceAbove > spaceBelow);
+
+  ctrl.wrapper.classList.add('is-open');
+  ctrl.trigger.setAttribute('aria-expanded', 'true');
+  setCustomSelectFocus(ctrl, Math.max(0, ctrl.select.selectedIndex));
+}
+
+function commitCustomSelectIndex(ctrl, idx) {
+  const opt = ctrl.select.options[idx];
+  if (!opt) return;
+  const changed = ctrl.select.value !== opt.value;
+  ctrl.select.value = opt.value;
+  closeAllCustomSelects({ returnFocus: true });
+  syncCustomSelect(ctrl.select);
+  if (changed) {
+    ctrl.select.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+}
+
+function initCustomSelects() {
+  if (typeof document === 'undefined') return;
+  document.querySelectorAll('#personalize-modal .field select').forEach((select) => {
+    if (customSelectRegistry.has(select)) return;
+
+    const wrapper = document.createElement('div');
+    wrapper.className = 'ui-select';
+
+    const trigger = document.createElement('button');
+    trigger.type = 'button';
+    trigger.className = 'ui-select-trigger';
+    trigger.setAttribute('aria-haspopup', 'listbox');
+    trigger.setAttribute('aria-expanded', 'false');
+
+    const label = document.createElement('span');
+    label.className = 'ui-select-label';
+
+    const chevron = document.createElement('span');
+    chevron.className = 'ui-select-chevron';
+    chevron.setAttribute('aria-hidden', 'true');
+    chevron.innerHTML =
+      '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 4 4 4-4"/></svg>';
+
+    trigger.append(label, chevron);
+
+    const menu = document.createElement('div');
+    menu.className = 'ui-select-menu';
+    menu.setAttribute('role', 'listbox');
+
+    wrapper.append(trigger, menu);
+    select.parentNode.insertBefore(wrapper, select);
+    select.classList.add('ui-native-select');
+    select.tabIndex = -1;
+    select.setAttribute('aria-hidden', 'true');
+
+    const ctrl = { select, wrapper, trigger, label, menu, focusIndex: 0 };
+    customSelectRegistry.set(select, ctrl);
+    syncCustomSelect(select);
+
+    trigger.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (wrapper.classList.contains('is-open')) {
+        closeAllCustomSelects();
+      } else {
+        openCustomSelect(ctrl);
+      }
+    });
+
+    trigger.addEventListener('keydown', (e) => {
+      const isOpen = wrapper.classList.contains('is-open');
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!isOpen) {
+          openCustomSelect(ctrl);
+        } else {
+          const step = e.key === 'ArrowDown' ? 1 : -1;
+          setCustomSelectFocus(ctrl, ctrl.focusIndex + step);
+        }
+      } else if (e.key === 'Home' && isOpen) {
+        e.preventDefault();
+        setCustomSelectFocus(ctrl, 0);
+      } else if (e.key === 'End' && isOpen) {
+        e.preventDefault();
+        setCustomSelectFocus(ctrl, ctrl.select.options.length - 1);
+      } else if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!isOpen) {
+          openCustomSelect(ctrl);
+        } else {
+          commitCustomSelectIndex(ctrl, ctrl.focusIndex);
+        }
+      } else if (e.key === 'Escape' && isOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeAllCustomSelects({ returnFocus: true });
+      } else if (e.key === 'Tab' && isOpen) {
+        closeAllCustomSelects();
+      }
+    });
+
+    menu.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const optBtn = e.target.closest('.ui-select-option');
+      if (!optBtn) return;
+      commitCustomSelectIndex(ctrl, Number(optBtn.dataset.index));
+    });
+
+    select.addEventListener('change', () => syncCustomSelect(select));
+  });
+
+  if (!customSelectDocBound) {
+    customSelectDocBound = true;
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest('.ui-select')) {
+        closeAllCustomSelects();
+      }
+    });
   }
 }
 
@@ -3024,9 +3244,15 @@ function bindEvents() {
     refreshCacheStatsUI();
     refreshEngineStatsUI();
   });
-  els.closePersonalizeBtn.addEventListener('click', () => els.personalizeModal.classList.add('hidden'));
+  els.closePersonalizeBtn.addEventListener('click', () => {
+    closeAllCustomSelects();
+    els.personalizeModal.classList.add('hidden');
+  });
   els.personalizeModal.addEventListener('click', (e) => {
-    if (e.target === els.personalizeModal) els.personalizeModal.classList.add('hidden');
+    if (e.target === els.personalizeModal) {
+      closeAllCustomSelects();
+      els.personalizeModal.classList.add('hidden');
+    }
   });
 
   els.langBtns.forEach((btn) => {
@@ -3220,7 +3446,11 @@ function bindEvents() {
       (tag === 'INPUT' && inputType !== 'range' && inputType !== 'checkbox' && inputType !== 'color');
 
     if (e.key === 'Escape') {
+      if (closeAllCustomSelects({ returnFocus: true })) {
+        return;
+      }
       if (!els.personalizeModal.classList.contains('hidden')) {
+        closeAllCustomSelects();
         els.personalizeModal.classList.add('hidden');
         return;
       }
@@ -3356,6 +3586,7 @@ async function waitForDesktopBootstrap() {
 }
 
 async function init() {
+  initCustomSelects();
   updateDynamicBackground('');
   applyPreferences();
   renderLibrary();

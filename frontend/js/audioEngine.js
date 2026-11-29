@@ -1,18 +1,23 @@
 const EQ_PRESETS = {
-  flat: [0, 0, 0, 0, 0],
-  bass: [5.5, 3.5, 0, 0.5, 1],
-  vocal: [-1.5, 0.5, 3.5, 3, 1],
-  clarity: [1, 0, 1.5, 3.5, 4.5],
-  night: [2, 1.5, -1, 1.5, -1.5],
+  flat: { preamp: 0, gains: [0, 0, 0, 0, 0] },
+  bass: { preamp: -3.5, gains: [8.5, 4.5, -2, -1, 0.5] },
+  vocal: { preamp: -2, gains: [-3.5, 1.5, 5.5, 5, -1.5] },
+  clarity: { preamp: -2.5, gains: [-2, -3.5, 1.5, 5.5, 7.5] },
+  night: { preamp: 0.5, gains: [3, 2.5, -1.5, -3.5, -7.5] },
 };
 
 const EQ_BANDS = [
-  { freq: 60, type: 'lowshelf' },
-  { freq: 230, type: 'peaking' },
-  { freq: 910, type: 'peaking' },
-  { freq: 3600, type: 'peaking' },
-  { freq: 14000, type: 'highshelf' },
+  { freq: 95, type: 'lowshelf' },
+  { freq: 260, type: 'peaking', Q: 0.9 },
+  { freq: 1000, type: 'peaking', Q: 0.85 },
+  { freq: 3400, type: 'peaking', Q: 0.95 },
+  { freq: 8500, type: 'highshelf' },
 ];
+
+const NORMALIZE_TARGET_RMS = 0.1585; // ~ -16 dBFS target RMS loudness
+const NORMALIZE_SILENCE_RMS = 0.004; // ~ -48 dBFS noise floor gate
+const NORMALIZE_MIN_GAIN = 0.42;
+const NORMALIZE_MAX_GAIN = 2.8;
 
 export class AudioEngine extends EventTarget {
   constructor() {
@@ -23,11 +28,23 @@ export class AudioEngine extends EventTarget {
 
     this.ctx = null;
     this.source = null;
+    this.eqPreGain = null;
     this.filters = [];
-    this.compressor = null;
+    this.normalizeGain = null;
+    this.limiter = null;
+    this.masterGain = null;
+    this.meterAnalyser = null;
+    this.meterSink = null;
+    this.meterBuffer = null;
     this.analyser = null;
     this.eqPreset = 'flat';
     this.normalize = false;
+    this._volume = 0.85;
+    this._muted = false;
+    this._normGain = 1;
+    this._normRms = 0;
+    this._normSamples = 0;
+    this._normTimer = null;
     this.currentTrack = null;
     this.pendingSeek = 0;
     this._deferredUrl = '';
@@ -80,16 +97,19 @@ export class AudioEngine extends EventTarget {
 
     a.addEventListener('playing', () => {
       this._updateMediaSessionState('playing');
+      this._startNormalizeMeter();
       this.dispatchEvent(new Event('playing'));
     });
 
     a.addEventListener('pause', () => {
       this._updateMediaSessionState('paused');
+      this._stopNormalizeMeter();
       this.dispatchEvent(new Event('paused'));
     });
 
     a.addEventListener('ended', () => {
       if (this._switching || !this.currentTrack || !a.getAttribute('src')) return;
+      this._stopNormalizeMeter();
       this.dispatchEvent(new Event('ended'));
     });
 
@@ -135,10 +155,38 @@ export class AudioEngine extends EventTarget {
     });
   }
 
+  _dbToGain(db) {
+    return Math.pow(10, (Number(db) || 0) / 20);
+  }
+
+  _setAudioParam(param, value, timeConstant = 0.025, immediate = false) {
+    if (!param) return;
+    if (immediate || !this.ctx || this.ctx.state !== 'running') {
+      try {
+        if (this.ctx) param.cancelScheduledValues(this.ctx.currentTime);
+      } catch {
+        // Ignore when context is not ready
+      }
+      param.value = value;
+      return;
+    }
+    try {
+      const now = this.ctx.currentTime;
+      param.cancelScheduledValues(now);
+      param.setValueAtTime(param.value, now);
+      param.setTargetAtTime(value, now, timeConstant);
+    } catch {
+      param.value = value;
+    }
+  }
+
   _ensureAudioGraph() {
     if (this.ctx) {
       if (this.ctx.state === 'suspended') {
         this.ctx.resume().catch(() => {});
+      }
+      if (this.normalize && !this.audio.paused) {
+        this._startNormalizeMeter();
       }
       return;
     }
@@ -146,79 +194,234 @@ export class AudioEngine extends EventTarget {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
 
+    let ctx = null;
     try {
-      this.ctx = new AudioCtx();
-      this.source = this.ctx.createMediaElementSource(this.audio);
+      ctx = new AudioCtx();
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
 
-      this.filters = EQ_BANDS.map((band) => {
-        const node = this.ctx.createBiquadFilter();
+      const source = ctx.createMediaElementSource(this.audio);
+      const eqPreGain = ctx.createGain();
+      const filters = EQ_BANDS.map((band) => {
+        const node = ctx.createBiquadFilter();
         node.type = band.type;
         node.frequency.value = band.freq;
-        node.Q.value = 1.1;
+        if (band.Q) node.Q.value = band.Q;
         node.gain.value = 0;
         return node;
       });
 
-      this.compressor = this.ctx.createDynamicsCompressor();
-      this._applyNormalizeParams();
+      const normalizeGain = ctx.createGain();
+      normalizeGain.gain.value = 1;
 
-      this.analyser = this.ctx.createAnalyser();
-      this.analyser.fftSize = 128;
-      this.analyser.smoothingTimeConstant = 0.82;
+      const limiter = ctx.createDynamicsCompressor();
+      const masterGain = ctx.createGain();
 
-      let tail = this.source;
-      for (const f of this.filters) {
+      const meterAnalyser = ctx.createAnalyser();
+      meterAnalyser.fftSize = 1024;
+      meterAnalyser.smoothingTimeConstant = 0;
+      const meterSink = ctx.createGain();
+      meterSink.gain.value = 0;
+
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 128;
+      analyser.smoothingTimeConstant = 0.82;
+
+      // Keep raw pre-EQ RMS meter alive in WebKit via a zero-gain sink to destination
+      source.connect(meterAnalyser);
+      meterAnalyser.connect(meterSink);
+      meterSink.connect(ctx.destination);
+
+      let tail = source;
+      tail.connect(eqPreGain);
+      tail = eqPreGain;
+      for (const f of filters) {
         tail.connect(f);
         tail = f;
       }
-      tail.connect(this.compressor);
-      this.compressor.connect(this.analyser);
-      this.analyser.connect(this.ctx.destination);
+      tail.connect(normalizeGain);
+      normalizeGain.connect(limiter);
+      limiter.connect(masterGain);
+      masterGain.connect(analyser);
+      analyser.connect(ctx.destination);
 
-      this._applyEqGains();
-    } catch {
+      this.ctx = ctx;
+      this.source = source;
+      this.eqPreGain = eqPreGain;
+      this.filters = filters;
+      this.normalizeGain = normalizeGain;
+      this.limiter = limiter;
+      this.masterGain = masterGain;
+      this.meterAnalyser = meterAnalyser;
+      this.meterSink = meterSink;
+      this.meterBuffer = new Float32Array(meterAnalyser.fftSize);
+      this.analyser = analyser;
+
+      // Hold element volume at unity so meterAnalyser measures unscaled track loudness
+      this.audio.volume = 1;
+      this.audio.muted = false;
+
+      this._applyMasterGain(true);
+      this._applyEqGains(true);
+      this._applyNormalizeParams(true);
+      if (this.normalize && !this.audio.paused) {
+        this._startNormalizeMeter();
+      }
+    } catch (err) {
+      console.warn('WebAudio DSP initialization failed, falling back to native audio:', err);
+      try {
+        ctx?.close?.();
+      } catch {
+        // Ignore close errors
+      }
       this.ctx = null;
+      this.source = null;
+      this.eqPreGain = null;
+      this.filters = [];
+      this.normalizeGain = null;
+      this.limiter = null;
+      this.masterGain = null;
+      this.meterAnalyser = null;
+      this.meterSink = null;
+      this.meterBuffer = null;
+      this.analyser = null;
+      this._applyMasterGain(true);
     }
   }
 
-  _applyEqGains() {
-    const gains = EQ_PRESETS[this.eqPreset] || EQ_PRESETS.flat;
+  _applyMasterGain(immediate = false) {
+    const target = this._muted ? 0 : this._volume;
+    if (this.masterGain && this.ctx) {
+      this.audio.volume = 1;
+      this.audio.muted = false;
+      this._setAudioParam(this.masterGain.gain, target, 0.015, immediate);
+    } else {
+      this.audio.volume = this._volume;
+      this.audio.muted = this._muted;
+    }
+  }
+
+  _applyEqGains(immediate = false) {
+    const preset = EQ_PRESETS[this.eqPreset] || EQ_PRESETS.flat;
+    this._setAudioParam(this.eqPreGain?.gain, this._dbToGain(preset.preamp), 0.025, immediate);
     this.filters.forEach((filter, idx) => {
-      filter.gain.value = gains[idx] ?? 0;
+      this._setAudioParam(filter.gain, preset.gains[idx] ?? 0, 0.025, immediate);
     });
   }
 
-  _applyNormalizeParams() {
-    if (!this.compressor) return;
-    if (this.normalize) {
-      this.compressor.threshold.value = -20;
-      this.compressor.knee.value = 18;
-      this.compressor.ratio.value = 4;
-      this.compressor.attack.value = 0.005;
-      this.compressor.release.value = 0.18;
-    } else {
-      this.compressor.threshold.value = 0;
-      this.compressor.ratio.value = 1;
+  _applyNormalizeParams(immediate = false) {
+    if (this.limiter) {
+      if (this.normalize) {
+        this._setAudioParam(this.limiter.threshold, -3, 0.03, immediate);
+        this._setAudioParam(this.limiter.knee, 8, 0.03, immediate);
+        this._setAudioParam(this.limiter.ratio, 10, 0.03, immediate);
+        this._setAudioParam(this.limiter.attack, 0.003, 0.03, immediate);
+        this._setAudioParam(this.limiter.release, 0.14, 0.03, immediate);
+      } else {
+        // Protective ceiling guard only when Sound Check is disabled
+        this._setAudioParam(this.limiter.threshold, -1, 0.03, immediate);
+        this._setAudioParam(this.limiter.knee, 3, 0.03, immediate);
+        this._setAudioParam(this.limiter.ratio, 12, 0.03, immediate);
+        this._setAudioParam(this.limiter.attack, 0.002, 0.03, immediate);
+        this._setAudioParam(this.limiter.release, 0.1, 0.03, immediate);
+      }
+    }
+
+    if (this.normalizeGain) {
+      const targetGain = this.normalize ? this._normGain : 1;
+      this._setAudioParam(this.normalizeGain.gain, targetGain, 0.08, immediate);
+    }
+  }
+
+  _resetNormalizeMeter() {
+    this._normGain = 1;
+    this._normRms = 0;
+    this._normSamples = 0;
+    if (this.normalizeGain) {
+      this._setAudioParam(this.normalizeGain.gain, 1, 0.04, true);
+    }
+  }
+
+  _tickNormalizeMeter() {
+    if (!this.normalize || !this.meterAnalyser || !this.meterBuffer || !this.normalizeGain) return;
+    if (this.audio.paused || this.ctx?.state !== 'running') return;
+
+    this.meterAnalyser.getFloatTimeDomainData(this.meterBuffer);
+    let sumSq = 0;
+    const len = this.meterBuffer.length;
+    for (let i = 0; i < len; i += 1) {
+      const s = this.meterBuffer[i];
+      sumSq += s * s;
+    }
+    const rms = Math.sqrt(sumSq / len);
+    if (!Number.isFinite(rms) || rms < NORMALIZE_SILENCE_RMS) return;
+
+    this._normSamples += 1;
+    let alpha = 0.08;
+    if (this._normSamples <= 5) {
+      alpha = 0.42;
+    } else if (rms > this._normRms * 1.15) {
+      alpha = 0.25;
+    }
+
+    this._normRms = this._normRms > 0 ? this._normRms + (rms - this._normRms) * alpha : rms;
+    const desired = Math.max(
+      NORMALIZE_MIN_GAIN,
+      Math.min(NORMALIZE_MAX_GAIN, NORMALIZE_TARGET_RMS / Math.max(NORMALIZE_SILENCE_RMS, this._normRms))
+    );
+    this._normGain = desired;
+    const smoothTau = this._normSamples <= 5 ? 0.12 : 0.22;
+    this._setAudioParam(this.normalizeGain.gain, desired, smoothTau, false);
+  }
+
+  _startNormalizeMeter() {
+    if (!this.normalize || this._normTimer || !this.meterAnalyser) return;
+    this._normTimer = setInterval(() => this._tickNormalizeMeter(), 150);
+    this._tickNormalizeMeter();
+  }
+
+  _stopNormalizeMeter() {
+    if (this._normTimer) {
+      clearInterval(this._normTimer);
+      this._normTimer = null;
     }
   }
 
   setEqPreset(preset) {
     this.eqPreset = EQ_PRESETS[preset] ? preset : 'flat';
+    if (!this.ctx && this.isLoaded()) {
+      this._ensureAudioGraph();
+    } else if (this.ctx?.state === 'suspended') {
+      this.ctx.resume().catch(() => {});
+    }
     this._applyEqGains();
   }
 
   setNormalize(enabled) {
     this.normalize = Boolean(enabled);
+    if (!this.ctx && this.isLoaded()) {
+      this._ensureAudioGraph();
+    } else if (this.ctx?.state === 'suspended') {
+      this.ctx.resume().catch(() => {});
+    }
     this._applyNormalizeParams();
+    if (this.normalize && !this.audio.paused) {
+      this._startNormalizeMeter();
+    } else {
+      this._stopNormalizeMeter();
+    }
   }
 
   setVolume(val) {
     const clamped = Math.max(0, Math.min(1, Number(val)));
-    this.audio.volume = clamped;
+    this._volume = clamped;
+    this._applyMasterGain();
   }
 
   setMuted(muted) {
-    this.audio.muted = Boolean(muted);
+    this._muted = Boolean(muted);
+    this._applyMasterGain();
   }
 
   _supportsMseAac() {
@@ -404,7 +607,9 @@ export class AudioEngine extends EventTarget {
 
   async load(track, streamUrl, { autoplay = true, startPosition = 0, deferLoad = false } = {}) {
     const myLoadSeq = ++this._loadSeq;
+    this._stopNormalizeMeter();
     this._teardownMse();
+    this._resetNormalizeMeter();
     this.currentTrack = track;
     this.pendingSeek = Number(startPosition) || 0;
     this._wantPlay = Boolean(autoplay);
