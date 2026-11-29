@@ -1,0 +1,18 @@
+{
+  "name": "mymuse-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "MyMuse Desktop — Tauri + Pure Rust Hybrid Engine + Self-Updating yt-dlp & ffmpeg Sidecars",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "build:debug": "tauri build --debug",
+    "sidecars:mac": "bash ./scripts/fetch-sidecars.sh",
+    "sidecars:win": "powershell -ExecutionPolicy Bypass -File ./scripts/fetch-sidecars.ps1",
+    "test:frontend": "node --test ./tests/frontend.test.mjs"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.1.0"
+  }
+}

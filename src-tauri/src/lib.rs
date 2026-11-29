@@ -1,0 +1,386 @@
+pub mod cache;
+pub mod config;
+pub mod innertube;
+pub mod mp3;
+pub mod server;
+pub mod stream;
+pub mod updater;
+pub mod ytdlp;
+
+use crate::config::{AppConfig, RuntimeBinaries};
+use crate::innertube::InnertubeClient;
+use crate::mp3::{normalize_bitrate, Mp3Pipeline, Mp3RequestParams};
+use crate::server::{start_local_server};
+use crate::stream::StreamPipeline;
+use crate::updater::{SidecarManager, StartupProgress, UpdateCheckResult};
+use crate::ytdlp::YtdlpRunner;
+use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock as StdRwLock};
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::RwLock;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerConfigDto {
+    pub port: u16,
+    pub base_url: String,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeDiagnostics {
+    pub ytdlp_ready: bool,
+    pub ytdlp_version: Option<String>,
+    pub ytdlp_path: String,
+    pub ffmpeg_ready: bool,
+    pub ffmpeg_path: Option<String>,
+    pub js_runtime: Option<String>,
+    pub bin_dir: String,
+    pub audio_cache_dir: String,
+    pub mp3_cache_dir: String,
+    pub port: Option<u16>,
+}
+
+pub struct DesktopState {
+    pub cfg: Arc<AppConfig>,
+    pub sidecars: Arc<SidecarManager>,
+    pub innertube: Arc<InnertubeClient>,
+    pub stream: Arc<StreamPipeline>,
+    pub mp3: Arc<Mp3Pipeline>,
+    pub startup_status: Arc<StdRwLock<StartupProgress>>,
+    pub server_config: Arc<RwLock<Option<ServerConfigDto>>>,
+}
+
+#[tauri::command]
+fn get_startup_status(state: tauri::State<'_, DesktopState>) -> Result<StartupProgress, String> {
+    let guard = state
+        .startup_status
+        .read()
+        .map_err(|_| "Failed reading startup status".to_string())?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+async fn get_server_config(
+    state: tauri::State<'_, DesktopState>,
+) -> Result<Option<ServerConfigDto>, String> {
+    Ok(state.server_config.read().await.clone())
+}
+
+#[tauri::command]
+async fn check_ytdlp_update_now(
+    state: tauri::State<'_, DesktopState>,
+) -> Result<UpdateCheckResult, String> {
+    Ok(state.sidecars.check_and_update_now().await)
+}
+
+#[tauri::command]
+async fn get_runtime_diagnostics(
+    state: tauri::State<'_, DesktopState>,
+) -> Result<RuntimeDiagnostics, String> {
+    let bins: RuntimeBinaries = state.sidecars.binaries.read().await.clone();
+    let srv = state.server_config.read().await.clone();
+    Ok(RuntimeDiagnostics {
+        ytdlp_ready: bins.ytdlp_ready,
+        ytdlp_version: bins.ytdlp_version,
+        ytdlp_path: bins.ytdlp_path.to_string_lossy().to_string(),
+        ffmpeg_ready: bins.ffmpeg_path.is_some(),
+        ffmpeg_path: bins
+            .ffmpeg_path
+            .map(|p| p.to_string_lossy().to_string()),
+        js_runtime: bins
+            .js_runtime
+            .map(|j| format!("{} ({})", j.kind.cli_name(), j.path.display())),
+        bin_dir: state.cfg.bin_dir.to_string_lossy().to_string(),
+        audio_cache_dir: state.cfg.audio_cache_dir.to_string_lossy().to_string(),
+        mp3_cache_dir: state.cfg.mp3_cache_dir.to_string_lossy().to_string(),
+        port: srv.map(|s| s.port),
+    })
+}
+
+#[tauri::command]
+async fn save_mp3_to_downloads(
+    state: tauri::State<'_, DesktopState>,
+    video_id: String,
+    bitrate: Option<u16>,
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    thumbnail: Option<String>,
+) -> Result<String, String> {
+    if !crate::stream::is_valid_video_id(&video_id) {
+        return Err("Invalid track ID".to_string());
+    }
+    let safe_thumb = thumbnail.filter(|u| crate::config::is_allowed_artwork_url(u));
+    let params = Mp3RequestParams {
+        video_id,
+        bitrate: normalize_bitrate(bitrate),
+        title,
+        artist,
+        album,
+        thumbnail: safe_thumb,
+    };
+    let saved_path = state.mp3.save_mp3_to_downloads(&params).await?;
+    Ok(saved_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn save_text_file(path: String, content: String) -> Result<(), String> {
+    tokio::fs::write(&path, content.as_bytes())
+        .await
+        .map_err(|e| format!("Failed saving file: {e}"))
+}
+
+#[tauri::command]
+async fn open_downloads_folder(state: tauri::State<'_, DesktopState>) -> Result<(), String> {
+    let base_dir = state
+        .cfg
+        .downloads_dir
+        .clone()
+        .or_else(dirs::download_dir)
+        .ok_or_else(|| "Downloads folder not found".to_string())?;
+    let target = base_dir.join("MyMuse");
+    let _ = tokio::fs::create_dir_all(&target).await;
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&target)
+            .spawn()
+            .map_err(|e| format!("Failed opening Finder: {e}"))?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&target)
+            .spawn()
+            .map_err(|e| format!("Failed opening Explorer: {e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&target)
+            .spawn()
+            .map_err(|e| format!("Failed opening folder: {e}"))?;
+    }
+    Ok(())
+}
+
+fn emit_progress(
+    app: &AppHandle,
+    status_lock: &StdRwLock<StartupProgress>,
+    progress: StartupProgress,
+) {
+    if let Ok(mut guard) = status_lock.write() {
+        *guard = progress.clone();
+    }
+    let _ = app.emit("startup-progress", &progress);
+}
+
+fn resolve_app_config(app: &AppHandle) -> AppConfig {
+    let local_data_dir = app
+        .path()
+        .app_local_data_dir()
+        .ok()
+        .or_else(|| dirs::data_local_dir().map(|p| p.join("MyMuse")))
+        .unwrap_or_else(|| PathBuf::from(".mymuse-data"));
+
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .ok()
+        .or_else(|| dirs::cache_dir().map(|p| p.join("MyMuse")))
+        .unwrap_or_else(|| local_data_dir.join("cache"));
+
+    let mut resource_bin_dirs = Vec::new();
+    if let Ok(res_dir) = app.path().resource_dir() {
+        resource_bin_dirs.push(res_dir.join("resources").join("bin"));
+        resource_bin_dirs.push(res_dir.join("bin"));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        resource_bin_dirs.push(cwd.join("resources").join("bin"));
+        resource_bin_dirs.push(cwd.join("src-tauri").join("resources").join("bin"));
+    }
+
+    AppConfig {
+        bin_dir: local_data_dir.join("bin"),
+        audio_cache_dir: cache_dir.join("audio"),
+        mp3_cache_dir: cache_dir.join("mp3"),
+        ytdlp_cache_dir: cache_dir.join("ytdlp"),
+        resource_bin_dirs,
+        downloads_dir: app.path().download_dir().ok().or_else(dirs::download_dir),
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let cfg = Arc::new(resolve_app_config(&handle));
+            let sidecars = Arc::new(SidecarManager::new(cfg.clone()));
+            let innertube = Arc::new(InnertubeClient::new());
+            let ytdlp = Arc::new(YtdlpRunner::new(
+                sidecars.clone(),
+                cfg.ytdlp_cache_dir.clone(),
+            ));
+            let stream = StreamPipeline::new(
+                cfg.clone(),
+                sidecars.clone(),
+                ytdlp,
+                innertube.clone(),
+            );
+            let mp3 = Mp3Pipeline::new(cfg.clone(), sidecars.clone(), stream.clone());
+            let startup_status = Arc::new(StdRwLock::new(StartupProgress::initial()));
+            let server_config = Arc::new(RwLock::new(None));
+
+            let state = DesktopState {
+                cfg,
+                sidecars: sidecars.clone(),
+                innertube: innertube.clone(),
+                stream: stream.clone(),
+                mp3: mp3.clone(),
+                startup_status: startup_status.clone(),
+                server_config: server_config.clone(),
+            };
+            app.manage(state);
+
+            tauri::async_runtime::spawn(async move {
+                // Start warming metadata connection pool immediately in parallel
+                let it_warm = innertube.clone();
+                tokio::spawn(async move {
+                    it_warm.warm_up().await;
+                });
+
+                // 1. Discover staged sidecars on disk (<5ms when bundled)
+                sidecars.discover_and_stage().await;
+                let bins_snapshot = sidecars.binaries.read().await.clone();
+
+                // Fast-path launch: if core extractor binary exists on disk, open UI immediately
+                // and run network update checks asynchronously in the background.
+                let (update_online, latest_ver, ytdlp_updated) = if bins_snapshot.ytdlp_ready {
+                    (true, bins_snapshot.ytdlp_version.clone(), false)
+                } else {
+                    let res = sidecars
+                        .run_prelaunch_check(|prog| {
+                            emit_progress(&handle, &startup_status, prog);
+                        })
+                        .await;
+                    (res.online, res.latest_version, res.updated)
+                };
+
+                let bins = sidecars.binaries.read().await.clone();
+                let js_label = bins
+                    .js_runtime
+                    .as_ref()
+                    .map(|j| j.kind.cli_name().to_string());
+
+                emit_progress(
+                    &handle,
+                    &startup_status,
+                    StartupProgress {
+                        stage: "starting_server".to_string(),
+                        status_key: "bootStartingServer".to_string(),
+                        message: "Starting local audio service...".to_string(),
+                        online: update_online,
+                        ytdlp_version: bins.ytdlp_version.clone(),
+                        latest_version: latest_ver.clone(),
+                        ytdlp_updated,
+                        ffmpeg_ready: bins.ffmpeg_path.is_some(),
+                        js_runtime: js_label.clone(),
+                        progress_percent: Some(92),
+                        error: None,
+                        base_url: None,
+                        token: None,
+                    },
+                );
+
+                // 2. Open internal Axum HTTP Range host on 127.0.0.1:0 with per-session auth token
+                match start_local_server(sidecars.clone(), innertube.clone(), stream.clone(), mp3)
+                    .await
+                {
+                    Ok(started) => {
+                        let dto = ServerConfigDto {
+                            port: started.port,
+                            base_url: started.base_url.clone(),
+                            token: started.token.clone(),
+                        };
+                        *server_config.write().await = Some(dto);
+
+                        emit_progress(
+                            &handle,
+                            &startup_status,
+                            StartupProgress {
+                                stage: "ready".to_string(),
+                                status_key: "bootReady".to_string(),
+                                message: "Ready".to_string(),
+                                online: update_online,
+                                ytdlp_version: bins.ytdlp_version,
+                                latest_version: latest_ver,
+                                ytdlp_updated,
+                                ffmpeg_ready: bins.ffmpeg_path.is_some(),
+                                js_runtime: js_label,
+                                progress_percent: Some(100),
+                                error: None,
+                                base_url: Some(started.base_url),
+                                token: Some(started.token),
+                            },
+                        );
+
+                        // 3. Defer background cache maintenance & throttled engine update checks
+                        //    so app launch stays fast and idle CPU stays minimal.
+                        let st_clone = stream.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                            st_clone.sanitize_legacy_m4a_cache().await;
+                        });
+                        if bins_snapshot.ytdlp_ready {
+                            let sc_bg = sidecars.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                                sc_bg.check_for_updates_if_stale().await;
+                            });
+                        }
+                        sidecars.spawn_periodic_updater();
+                    }
+                    Err(err) => {
+                        emit_progress(
+                            &handle,
+                            &startup_status,
+                            StartupProgress {
+                                stage: "error".to_string(),
+                                status_key: "bootServerError".to_string(),
+                                message: err.clone(),
+                                online: update_online,
+                                ytdlp_version: bins.ytdlp_version,
+                                latest_version: latest_ver,
+                                ytdlp_updated,
+                                ffmpeg_ready: bins.ffmpeg_path.is_some(),
+                                js_runtime: js_label,
+                                progress_percent: None,
+                                error: Some(err),
+                                base_url: None,
+                                token: None,
+                            },
+                        );
+                    }
+                }
+            });
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_startup_status,
+            get_server_config,
+            check_ytdlp_update_now,
+            get_runtime_diagnostics,
+            save_mp3_to_downloads,
+            save_text_file,
+            open_downloads_folder,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running MyMuse desktop application");
+}

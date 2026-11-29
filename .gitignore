@@ -1,0 +1,19 @@
+# Dependencies & Package Managers
+node_modules/
+npm-debug.log*
+
+# Rust / Tauri build & generated artifacts
+src-tauri/target/
+src-tauri/gen/
+
+# Sidecar binaries (downloaded per OS during build/CI)
+src-tauri/resources/bin/*
+!src-tauri/resources/bin/.gitkeep
+
+# Local runtime data
+.mymuse-data/
+
+# macOS / Editor metadata
+.DS_Store
+.vscode/
+.idea/

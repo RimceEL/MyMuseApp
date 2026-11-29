@@ -1,0 +1,256 @@
+const state = {
+  baseUrl:
+    typeof window !== 'undefined' &&
+    !window.__TAURI__ &&
+    (window.location.protocol === 'file:' || (window.location.port && window.location.port !== '3000'))
+      ? 'http://localhost:3000'
+      : '',
+  token: '',
+};
+
+export function isTauriDesktop() {
+  return typeof window !== 'undefined' && Boolean(window.__TAURI__?.core?.invoke);
+}
+
+export function initDesktopApi({ baseUrl, token }) {
+  if (typeof baseUrl === 'string') {
+    state.baseUrl = baseUrl.replace(/\/$/, '');
+  }
+  if (typeof token === 'string') {
+    state.token = token;
+  }
+}
+
+export function getApiState() {
+  return { ...state };
+}
+
+export async function invokeTauri(cmd, args = {}) {
+  if (!isTauriDesktop()) {
+    throw new Error('Not running in Tauri desktop environment');
+  }
+  return window.__TAURI__.core.invoke(cmd, args);
+}
+
+export async function listenTauri(eventName, handler) {
+  if (!window.__TAURI__?.event?.listen) {
+    return () => {};
+  }
+  return window.__TAURI__.event.listen(eventName, handler);
+}
+
+async function requestJson(path, options = {}) {
+  const headers = new Headers(options.headers || {});
+  if (state.token) {
+    headers.set('X-MyMuse-Token', state.token);
+  }
+  const res = await fetch(`${state.baseUrl}${path}`, {
+    ...options,
+    headers,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function searchMusic(query, type = 'all', { cursor = '', signal } = {}) {
+  const params = new URLSearchParams({ q: query, type });
+  if (cursor) params.set('cursor', cursor);
+  const data = await requestJson(`/api/search?${params.toString()}`, { signal });
+  return {
+    tracks: data.tracks || [],
+    nextCursor: data.nextCursor || null,
+    hasMore: Boolean(data.hasMore),
+  };
+}
+
+export async function fetchArtist({ id = '', name = '', cursor = '', signal } = {}) {
+  const params = new URLSearchParams();
+  if (id) params.set('id', id);
+  if (name) params.set('name', name);
+  if (cursor) params.set('cursor', cursor);
+  return requestJson(`/api/artist?${params.toString()}`, { signal });
+}
+
+export async function fetchAlbum({ id = '', signal } = {}) {
+  const params = new URLSearchParams();
+  if (id) params.set('id', id);
+  return requestJson(`/api/album?${params.toString()}`, { signal });
+}
+
+export async function fetchSuggestions(query, signal) {
+  const params = new URLSearchParams({ q: query });
+  const data = await requestJson(`/api/suggestions?${params.toString()}`, { signal });
+  return data.suggestions || [];
+}
+
+export async function fetchExplore({
+  history = [],
+  likes = [],
+  vibes = [],
+  skippedIds = [],
+  cursor = '',
+  signal,
+} = {}) {
+  const data = await requestJson('/api/explore', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal,
+    body: JSON.stringify({
+      history: history.slice(0, 20),
+      likes: likes.slice(0, 20),
+      vibes: vibes.slice(0, 8),
+      skippedIds: skippedIds.slice(0, 40),
+      cursor,
+    }),
+  });
+  return {
+    tracks: data.tracks || [],
+    nextCursor: data.nextCursor || null,
+    hasMore: Boolean(data.hasMore),
+  };
+}
+
+export async function fetchSmartRecommendations({ history = [], likes = [], skippedIds = [] } = {}) {
+  return requestJson('/api/recommendations', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      history: history.slice(0, 20),
+      likes: likes.slice(0, 20),
+      skippedIds: skippedIds.slice(0, 40),
+    }),
+  });
+}
+
+export async function fetchUpNext(videoId, excludeIds = [], skippedIds = [], limit = 25) {
+  const params = new URLSearchParams({
+    exclude: excludeIds.slice(0, 60).join(','),
+    skipped: skippedIds.slice(0, 40).join(','),
+    limit: String(limit),
+  });
+  const data = await requestJson(`/api/upnext/${encodeURIComponent(videoId)}?${params.toString()}`);
+  return data.tracks || [];
+}
+
+export async function fetchLyrics(videoId) {
+  return requestJson(`/api/lyrics/${encodeURIComponent(videoId)}`);
+}
+
+export async function fetchTrackStreamInfo(track, format = 'aac') {
+  const params = new URLSearchParams({ format });
+  if (track.title) params.set('title', track.title);
+  if (track.artist) params.set('artist', track.artist);
+  if (track.durationSeconds) params.set('duration', String(track.durationSeconds));
+  return requestJson(`/api/track/${encodeURIComponent(track.id)}?${params.toString()}`);
+}
+
+export async function fetchPipelineStats() {
+  return requestJson('/api/pipeline/stats');
+}
+
+export async function clearServerCache() {
+  return requestJson('/api/cache/clear', { method: 'POST' });
+}
+
+export function prefetchTracks(fullTracks = [], format = 'aac', resolveTracks = []) {
+  const fullList = (Array.isArray(fullTracks) ? fullTracks : [fullTracks]).filter((t) => t?.id).slice(0, 3);
+  const resolveList = (Array.isArray(resolveTracks) ? resolveTracks : []).filter((t) => t?.id).slice(0, 5);
+  if (fullList.length === 0 && resolveList.length === 0) return Promise.resolve();
+
+  const hints = {};
+  for (const t of [...fullList, ...resolveList]) {
+    hints[t.id] = {
+      title: t.title,
+      artist: t.artist,
+      durationSeconds: t.durationSeconds,
+    };
+  }
+
+  const headers = { 'Content-Type': 'application/json' };
+  if (state.token) {
+    headers['X-MyMuse-Token'] = state.token;
+  }
+
+  return fetch(`${state.baseUrl}/api/prefetch`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      ids: fullList.map((t) => t.id),
+      resolveIds: resolveList.map((t) => t.id),
+      format,
+      hints,
+    }),
+  }).catch(() => {});
+}
+
+export function buildStreamUrl(track, format = 'aac', { reload = false } = {}) {
+  const params = new URLSearchParams({ format });
+  if (track.title) params.set('title', track.title);
+  if (track.artist) params.set('artist', track.artist);
+  if (track.durationSeconds) params.set('duration', String(track.durationSeconds));
+  if (reload) {
+    params.set('reload', '1');
+    params.set('t', String(Date.now()));
+  }
+  if (state.token) params.set('token', state.token);
+  return `${state.baseUrl}/api/stream/${encodeURIComponent(track.id)}?${params.toString()}`;
+}
+
+export function buildMp3DownloadUrl(track, bitrate = 320) {
+  const params = new URLSearchParams({ bitrate: String(bitrate) });
+  if (track.title) params.set('title', track.title);
+  if (track.artist) params.set('artist', track.artist);
+  if (track.album) params.set('album', track.album);
+  if (track.highResThumbnail || track.thumbnail) {
+    params.set('thumbnail', track.highResThumbnail || track.thumbnail);
+  }
+  if (state.token) params.set('token', state.token);
+  return `${state.baseUrl}/api/download/${encodeURIComponent(track.id)}?${params.toString()}`;
+}
+
+export function buildArtworkProxyUrl(rawUrl) {
+  if (!rawUrl) return '';
+  if (rawUrl.includes('/api/artwork?')) return rawUrl;
+  const params = new URLSearchParams({ url: rawUrl });
+  if (state.token) params.set('token', state.token);
+  return `${state.baseUrl}/api/artwork?${params.toString()}`;
+}
+
+export async function saveMp3Native(track, bitrate = 320) {
+  return invokeTauri('save_mp3_to_downloads', {
+    videoId: track.id,
+    bitrate: Number(bitrate) || 320,
+    title: track.title || null,
+    artist: track.artist || null,
+    album: track.album || null,
+    thumbnail: track.highResThumbnail || track.thumbnail || null,
+  });
+}
+
+export async function exportProfileNative(jsonText, defaultFilename) {
+  if (!window.__TAURI__?.dialog?.save) {
+    return false;
+  }
+  const selectedPath = await window.__TAURI__.dialog.save({
+    defaultPath: defaultFilename,
+    filters: [{ name: 'JSON', extensions: ['json'] }],
+  });
+  if (!selectedPath) return 'cancelled';
+  await invokeTauri('save_text_file', { path: selectedPath, content: jsonText });
+  return true;
+}
+
+export async function openDownloadsFolderNative() {
+  return invokeTauri('open_downloads_folder');
+}
+
+export async function getRuntimeDiagnostics() {
+  return invokeTauri('get_runtime_diagnostics');
+}
+
+export async function checkYtdlpUpdateNow() {
+  return invokeTauri('check_ytdlp_update_now');
+}

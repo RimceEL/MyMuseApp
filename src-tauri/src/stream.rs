@@ -1,0 +1,3757 @@
+use crate::cache::{ClearCacheStats, DiskCacheStats, DiskLRUCache, TTLCache, TtlCacheStats};
+use crate::config::{
+    configure_background_command, AppConfig, DEFAULT_STREAM_TTL, MAX_AUDIO_CACHE_BYTES,
+    MAX_M4A_REMUX_BYTES, PREFETCH_CONCURRENCY, PROGRESSIVE_CACHE_THRESHOLD_BYTES,
+};
+use crate::innertube::{InnertubeClient, TrackHint};
+use crate::updater::SidecarManager;
+use crate::ytdlp::{AudioFormatInfo, ExtractErrorKind, ExtractedMedia, YtdlpRunner};
+use axum::body::Body;
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
+use futures::stream;
+use regex::Regex;
+use reqwest::Client;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::{broadcast, watch, Mutex};
+use tokio::time::timeout;
+use url::Url;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HlsInfo {
+    pub format_id: String,
+    pub url: String,
+    pub headers: HashMap<String, String>,
+    pub abr: u64,
+    pub available_at_ms: u64,
+    pub cache_filename: String,
+    #[serde(skip_serializing)]
+    pub seg_urls: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedAudio {
+    pub original_id: String,
+    pub resolved_id: String,
+    pub used_fallback: bool,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration: u64,
+    pub thumbnail: String,
+    pub format_id: String,
+    pub ext: String,
+    pub acodec: String,
+    pub abr: u64,
+    pub asr: u32,
+    pub mime_type: String,
+    pub total_size: u64,
+    pub url: String,
+    pub headers: HashMap<String, String>,
+    pub available_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub cache_filename: String,
+    pub hls: Option<HlsInfo>,
+    #[serde(skip_serializing)]
+    pub client_used: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamLogEntry {
+    pub video_id: String,
+    pub resolved_id: String,
+    pub mode: String,
+    pub codec: String,
+    pub abr: u64,
+    pub timestamp: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PipelineStats {
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub fast_hls_count: u64,
+    pub fast_seek_bypass_count: u64,
+    pub prefetched_count: u64,
+    pub fallbacks_used: u64,
+    pub bytes_streamed: u64,
+    pub active_streams: usize,
+    pub last_streams: Vec<StreamLogEntry>,
+    pub prefetch_queue_length: usize,
+    pub active_prefetches: usize,
+    pub active_downloads: usize,
+    pub worker_running: bool,
+    pub resolved_cache: TtlCacheStats,
+    pub audio_disk_cache: DiskCacheStats,
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedFileMeta {
+    pub file_path: PathBuf,
+    pub size: u64,
+    pub etag: String,
+    pub last_modified: String,
+    pub mime_type: String,
+    pub acodec: String,
+    pub abr: u64,
+    pub resolved_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefetchMode {
+    Full,
+    Resolve,
+}
+
+#[derive(Debug, Clone)]
+struct PrefetchItem {
+    video_id: String,
+    preferred_codec: String,
+    format_pref: String,
+    hint: TrackHint,
+    mode: PrefetchMode,
+}
+
+struct ProgressiveState {
+    final_path: PathBuf,
+    part_path: PathBuf,
+    needs_remux: bool,
+    remux_done: AtomicBool,
+    total_size: AtomicU64,
+    downloaded_bytes: AtomicU64,
+    done: AtomicBool,
+    active_readers: AtomicUsize,
+    error: StdMutex<Option<String>>,
+    mem_buf: StdMutex<Option<Vec<u8>>>,
+    progress_tx: watch::Sender<(u64, bool, Option<String>)>,
+}
+
+enum ActiveDownloadEntry {
+    Batch(broadcast::Sender<Result<PathBuf, String>>),
+    Progressive(Arc<ProgressiveState>),
+}
+
+#[derive(Default)]
+struct TelemetryState {
+    cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
+    fast_hls_count: AtomicU64,
+    fast_seek_bypass_count: AtomicU64,
+    prefetched_count: AtomicU64,
+    fallbacks_used: AtomicU64,
+    bytes_streamed: AtomicU64,
+    active_streams: AtomicUsize,
+    last_streams: StdMutex<VecDeque<StreamLogEntry>>,
+}
+
+impl TelemetryState {
+    fn record_stream(&self, video_id: &str, resolved_id: &str, mode: &str, codec: &str, abr: u64) {
+        let mut guard = self.last_streams.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push_front(StreamLogEntry {
+            video_id: video_id.to_string(),
+            resolved_id: resolved_id.to_string(),
+            mode: mode.to_string(),
+            codec: codec.to_string(),
+            abr,
+            timestamp: now_ms(),
+        });
+        while guard.len() > 10 {
+            guard.pop_back();
+        }
+    }
+}
+
+struct ActiveStreamGuard {
+    telemetry: Arc<TelemetryState>,
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.telemetry.active_streams.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub struct StreamError {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl StreamError {
+    pub fn bad_request(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: msg.into(),
+        }
+    }
+    pub fn not_found(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message: msg.into(),
+        }
+    }
+    pub fn internal(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: msg.into(),
+        }
+    }
+}
+
+struct InflightResolveGuard<'a> {
+    map: &'a StdMutex<HashMap<String, broadcast::Sender<Result<ResolvedAudio, (u16, String)>>>>,
+    key: String,
+    done: bool,
+}
+
+impl<'a> InflightResolveGuard<'a> {
+    fn complete(mut self, res: &Result<ResolvedAudio, StreamError>) {
+        self.done = true;
+        let tx = {
+            let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.key)
+        };
+        if let Some(tx) = tx {
+            let payload = match res {
+                Ok(r) => Ok(r.clone()),
+                Err(e) => Err((e.status.as_u16(), e.message.clone())),
+            };
+            let _ = tx.send(payload);
+        }
+    }
+}
+
+impl Drop for InflightResolveGuard<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.key);
+        }
+    }
+}
+
+struct ActiveBatchGuard<'a> {
+    map: &'a StdMutex<HashMap<PathBuf, ActiveDownloadEntry>>,
+    key: PathBuf,
+    done: bool,
+}
+
+impl<'a> ActiveBatchGuard<'a> {
+    fn complete(mut self, res: &Result<PathBuf, String>) {
+        self.done = true;
+        let tx_opt = {
+            let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.remove(&self.key) {
+                Some(ActiveDownloadEntry::Batch(tx)) => Some(tx),
+                _ => None,
+            }
+        };
+        if let Some(tx) = tx_opt {
+            let _ = tx.send(res.clone());
+        }
+    }
+}
+
+impl Drop for ActiveBatchGuard<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(guard.get(&self.key), Some(ActiveDownloadEntry::Batch(_))) {
+                guard.remove(&self.key);
+            }
+        }
+    }
+}
+
+pub struct StreamPipeline {
+    cfg: Arc<AppConfig>,
+    sidecars: Arc<SidecarManager>,
+    ytdlp: Arc<YtdlpRunner>,
+    innertube: Arc<InnertubeClient>,
+    http: Client,
+    pub audio_disk_cache: Arc<DiskLRUCache>,
+    resolved_cache: TTLCache<ResolvedAudio>,
+    fallback_id_map: TTLCache<String>,
+    verified_cache_meta: TTLCache<CachedFileMeta>,
+    last_touch_at: StdMutex<HashMap<PathBuf, u64>>,
+    inflight_resolves: StdMutex<HashMap<String, broadcast::Sender<Result<ResolvedAudio, (u16, String)>>>>,
+    active_downloads: StdMutex<HashMap<PathBuf, ActiveDownloadEntry>>,
+    prefetch_queue: StdMutex<VecDeque<PrefetchItem>>,
+    prefetch_seen: StdMutex<HashSet<String>>,
+    active_prefetches: AtomicUsize,
+    telemetry: Arc<TelemetryState>,
+}
+
+impl StreamPipeline {
+    pub fn new(
+        cfg: Arc<AppConfig>,
+        sidecars: Arc<SidecarManager>,
+        ytdlp: Arc<YtdlpRunner>,
+        innertube: Arc<InnertubeClient>,
+    ) -> Arc<Self> {
+        let http = Client::builder()
+            .timeout(Duration::from_secs(20))
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Duration::from_secs(45))
+            .build()
+            .unwrap_or_else(|_| Client::new());
+
+        let audio_disk_cache = Arc::new(DiskLRUCache::new(
+            cfg.audio_cache_dir.clone(),
+            MAX_AUDIO_CACHE_BYTES,
+        ));
+
+        Arc::new(Self {
+            cfg,
+            sidecars,
+            ytdlp,
+            innertube,
+            http,
+            audio_disk_cache,
+            resolved_cache: TTLCache::new(120, DEFAULT_STREAM_TTL),
+            fallback_id_map: TTLCache::new(200, Duration::from_secs(12 * 60 * 60)),
+            verified_cache_meta: TTLCache::new(150, Duration::from_secs(6 * 60 * 60)),
+            last_touch_at: StdMutex::new(HashMap::new()),
+            inflight_resolves: StdMutex::new(HashMap::new()),
+            active_downloads: StdMutex::new(HashMap::new()),
+            prefetch_queue: StdMutex::new(VecDeque::new()),
+            prefetch_seen: StdMutex::new(HashSet::new()),
+            active_prefetches: AtomicUsize::new(0),
+            telemetry: Arc::new(TelemetryState::default()),
+        })
+    }
+
+    pub async fn sanitize_legacy_m4a_cache(self: Arc<Self>) {
+        let marker = self.cfg.audio_cache_dir.join(".m4a_sanitized_v1");
+        if tokio::fs::metadata(&marker).await.is_ok() {
+            return;
+        }
+        let Some(ffmpeg_path) = self.sidecars.binaries.read().await.ffmpeg_path.clone() else {
+            return;
+        };
+        let dir = self.cfg.audio_cache_dir.clone();
+        let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+            return;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.ends_with(".m4a") || name.ends_with(".part") {
+                continue;
+            }
+            let p_check = path.clone();
+            let is_frag = tokio::task::spawn_blocking(move || is_fragmented_mp4(&p_check))
+                .await
+                .unwrap_or(false);
+            if !is_frag {
+                continue;
+            }
+            let tmp_out = path.with_extension("fix.m4a");
+            if remux_to_faststart_m4a(&ffmpeg_path, &path, &tmp_out)
+                .await
+                .is_ok()
+            {
+                let _ = tokio::fs::rename(&tmp_out, &path).await;
+            } else {
+                let _ = tokio::fs::remove_file(&tmp_out).await;
+            }
+        }
+        let _ = tokio::fs::write(marker, b"ok").await;
+    }
+
+    pub async fn resolve_audio(
+        self: &Arc<Self>,
+        video_id: &str,
+        preferred_codec: &str,
+        format_pref: &str,
+        hint: &TrackHint,
+        force_refresh: bool,
+    ) -> Result<ResolvedAudio, StreamError> {
+        self.resolve_audio_internal(
+            video_id,
+            preferred_codec,
+            format_pref,
+            hint,
+            force_refresh,
+            false,
+            &[],
+            true,
+        )
+        .await
+    }
+
+    pub async fn resolve_audio_with_opts(
+        self: &Arc<Self>,
+        video_id: &str,
+        preferred_codec: &str,
+        format_pref: &str,
+        hint: &TrackHint,
+        force_refresh: bool,
+        bypass_fast_extract: bool,
+    ) -> Result<ResolvedAudio, StreamError> {
+        self.resolve_audio_internal(
+            video_id,
+            preferred_codec,
+            format_pref,
+            hint,
+            force_refresh,
+            bypass_fast_extract,
+            &[],
+            true,
+        )
+        .await
+    }
+
+    async fn resolve_audio_fast_only(
+        self: &Arc<Self>,
+        video_id: &str,
+        preferred_codec: &str,
+        format_pref: &str,
+        hint: &TrackHint,
+    ) -> Result<ResolvedAudio, StreamError> {
+        self.resolve_audio_internal(
+            video_id,
+            preferred_codec,
+            format_pref,
+            hint,
+            false,
+            false,
+            &[],
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_audio_internal(
+        self: &Arc<Self>,
+        video_id: &str,
+        preferred_codec: &str,
+        format_pref: &str,
+        hint: &TrackHint,
+        force_refresh: bool,
+        bypass_fast_extract: bool,
+        excluded_clients: &[&str],
+        allow_ytdlp: bool,
+    ) -> Result<ResolvedAudio, StreamError> {
+        if !is_valid_video_id(video_id) {
+            return Err(StreamError::bad_request("Invalid videoId"));
+        }
+
+        let mode_bucket = if format_pref == "turbo" { "turbo" } else { "std" };
+        let cache_key = format!("{video_id}:{preferred_codec}:{mode_bucket}");
+        if !force_refresh {
+            if let Some(cached) = self.resolved_cache.get(&cache_key) {
+                if now_ms() < cached.expires_at_ms {
+                    return Ok(cached);
+                }
+            }
+        } else {
+            self.resolved_cache.delete(&cache_key);
+        }
+
+        let mut rx_opt = None;
+        {
+            let mut guard = self
+                .inflight_resolves
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(tx) = guard.get(&cache_key) {
+                rx_opt = Some(tx.subscribe());
+            } else {
+                let (tx, _) = broadcast::channel(1);
+                guard.insert(cache_key.clone(), tx);
+            }
+        }
+        if let Some(mut rx) = rx_opt {
+            return match rx.recv().await {
+                Ok(Ok(resolved)) => Ok(resolved),
+                Ok(Err((code, msg))) => Err(StreamError {
+                    status: StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                    message: msg,
+                }),
+                Err(_) => Err(StreamError::internal("Resolve waiter dropped")),
+            };
+        }
+
+        let inflight_guard = InflightResolveGuard {
+            map: &self.inflight_resolves,
+            key: cache_key.clone(),
+            done: false,
+        };
+        let res = self
+            .resolve_audio_uncached(
+                video_id,
+                preferred_codec,
+                format_pref,
+                hint,
+                &cache_key,
+                bypass_fast_extract,
+                excluded_clients,
+                allow_ytdlp,
+            )
+            .await;
+        inflight_guard.complete(&res);
+        self.process_prefetch_queue();
+        res
+    }
+
+    pub async fn get_cached_track_info(
+        self: &Arc<Self>,
+        video_id: &str,
+        preferred_codec: &str,
+        format_pref: &str,
+        hint: &TrackHint,
+    ) -> Result<ResolvedAudio, StreamError> {
+        if !is_valid_video_id(video_id) {
+            return Err(StreamError::bad_request("Invalid videoId"));
+        }
+
+        let mode_bucket = if format_pref == "turbo" { "turbo" } else { "std" };
+        let cache_key = format!("{video_id}:{preferred_codec}:{mode_bucket}");
+        if let Some(cached) = self.resolved_cache.get(&cache_key) {
+            if now_ms() < cached.expires_at_ms {
+                return Ok(cached);
+            }
+        }
+
+        if let Some(hit) = self.find_disk_cached_by_video_id(video_id, preferred_codec, format_pref) {
+            let ext = if hit.mime_type.contains("webm") {
+                "webm"
+            } else {
+                "m4a"
+            };
+            return Ok(ResolvedAudio {
+                original_id: video_id.to_string(),
+                resolved_id: hit.resolved_id,
+                used_fallback: false,
+                title: hint.title.clone().unwrap_or_default(),
+                artist: hint.artist.clone().unwrap_or_default(),
+                album: String::new(),
+                duration: hint.duration_seconds.unwrap_or(0),
+                thumbnail: String::new(),
+                format_id: String::new(),
+                ext: ext.to_string(),
+                acodec: hit.acodec,
+                abr: hit.abr,
+                asr: 48000,
+                mime_type: hit.mime_type,
+                total_size: hit.size,
+                url: String::new(),
+                headers: HashMap::new(),
+                available_at_ms: 0,
+                expires_at_ms: 0,
+                cache_filename: String::new(),
+                hls: None,
+                client_used: String::new(),
+            });
+        }
+
+        self.resolve_audio(video_id, preferred_codec, format_pref, hint, false)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_audio_uncached(
+        &self,
+        video_id: &str,
+        preferred_codec: &str,
+        format_pref: &str,
+        hint: &TrackHint,
+        cache_key: &str,
+        bypass_fast_extract: bool,
+        excluded_clients: &[&str],
+        allow_ytdlp: bool,
+    ) -> Result<ResolvedAudio, StreamError> {
+        let (data, resolved_id, used_fallback) = self
+            .extract_with_fallback(
+                video_id,
+                preferred_codec,
+                hint,
+                bypass_fast_extract,
+                excluded_clients,
+                allow_ytdlp,
+            )
+            .await?;
+        let client_used = data.client_used.clone();
+        let (direct, hls) =
+            pick_audio_formats_for_mode(&data.audio_formats, preferred_codec, format_pref);
+        let primary = direct
+            .clone()
+            .or_else(|| hls.clone())
+            .ok_or_else(|| StreamError::not_found("No playable audio formats available"))?;
+
+        let available_at_ms = if primary.available_at > 0 {
+            primary.available_at * 1000
+        } else {
+            0
+        };
+
+        let fallback_ext = if primary.acodec.contains("opus") {
+            "webm"
+        } else {
+            "m4a"
+        };
+        let ext = sanitize_token(
+            if primary.ext.is_empty() {
+                fallback_ext
+            } else {
+                &primary.ext
+            },
+            "webm",
+        );
+
+        let now = now_ms();
+        let mut total_size = primary.filesize;
+        if total_size == 0 && primary.protocol != "m3u8_native" {
+            total_size = if primary.filesize_approx > 0 {
+                primary.filesize_approx
+            } else {
+                extract_clen_from_url(&primary.url)
+            };
+        }
+
+        let will_use_fast_hls = hls.is_some()
+            && (data.duration == 0 || data.duration <= 1500)
+            && (ext != "m4a" || total_size == 0 || available_at_ms.saturating_sub(now) > 1000);
+
+        if total_size == 0 && primary.protocol != "m3u8_native" && !will_use_fast_hls {
+            total_size = self
+                .probe_total_size(&primary.url, &primary.http_headers, available_at_ms)
+                .await;
+        }
+
+        let ttl = compute_expiry_duration(&primary.url);
+        let expires_at_ms = now_ms() + ttl.as_millis() as u64;
+        let abr = if primary.abr > 0.0 {
+            primary.abr.round() as u64
+        } else {
+            128
+        };
+
+        let resolved = ResolvedAudio {
+            original_id: video_id.to_string(),
+            resolved_id: resolved_id.clone(),
+            used_fallback,
+            title: data.title,
+            artist: data.artist,
+            album: data.album,
+            duration: data.duration,
+            thumbnail: data.thumbnail,
+            format_id: primary.format_id.clone(),
+            ext: ext.clone(),
+            acodec: primary.acodec.clone(),
+            abr,
+            asr: if primary.asr > 0 { primary.asr } else { 48000 },
+            mime_type: get_mime_type(&ext, &primary.acodec),
+            total_size,
+            url: primary.url,
+            headers: primary.http_headers,
+            available_at_ms,
+            expires_at_ms,
+            cache_filename: get_stream_cache_filename(&resolved_id, &primary.format_id, &ext),
+            hls: hls.map(|h| HlsInfo {
+                format_id: h.format_id.clone(),
+                url: h.url,
+                headers: h.http_headers,
+                abr: if h.abr > 0.0 { h.abr.round() as u64 } else { 132 },
+                available_at_ms: if h.available_at > 0 {
+                    h.available_at * 1000
+                } else {
+                    0
+                },
+                cache_filename: get_stream_cache_filename(&resolved_id, &h.format_id, "m4a"),
+                seg_urls: h.hls_segments,
+            }),
+            client_used,
+        };
+
+        self.resolved_cache
+            .set_with_ttl(cache_key.to_string(), resolved.clone(), ttl);
+        Ok(resolved)
+    }
+
+    async fn extract_with_fallback(
+        &self,
+        video_id: &str,
+        preferred_codec: &str,
+        hint: &TrackHint,
+        bypass_fast_extract: bool,
+        excluded_clients: &[&str],
+        allow_ytdlp: bool,
+    ) -> Result<(ExtractedMedia, String, bool), StreamError> {
+        let mapped_id = self
+            .fallback_id_map
+            .get(video_id)
+            .unwrap_or_else(|| video_id.to_string());
+
+        // Fast pure-Rust Innertube extraction (~180-300ms) for both AAC & Opus
+        if !bypass_fast_extract {
+            if let Some(fast_data) = self
+                .innertube
+                .try_fast_innertube_extract_excluding(&mapped_id, preferred_codec, excluded_clients)
+                .await
+            {
+                let resolved_id = if fast_data.id.is_empty() {
+                    mapped_id.clone()
+                } else {
+                    fast_data.id.clone()
+                };
+                return Ok((fast_data, resolved_id, mapped_id != video_id));
+            }
+        }
+
+        if !allow_ytdlp {
+            return Err(StreamError::not_found("Fast extraction unavailable"));
+        }
+
+        match self.ytdlp.extract(&mapped_id).await {
+            Ok(data) => {
+                let resolved_id = if data.id.is_empty() {
+                    mapped_id.clone()
+                } else {
+                    data.id.clone()
+                };
+                Ok((data, resolved_id, mapped_id != video_id))
+            }
+            Err(err) => {
+                if err.kind != ExtractErrorKind::LoginRequired
+                    && err.kind != ExtractErrorKind::Unavailable
+                {
+                    return Err(StreamError::internal(err.message));
+                }
+
+                let mut search_hint = hint.clone();
+                if search_hint.title.as_deref().unwrap_or("").is_empty() {
+                    if let Some(meta) = self.innertube.get_track_metadata(video_id).await {
+                        search_hint = meta;
+                    }
+                }
+
+                let candidates = self
+                    .innertube
+                    .find_fallback_candidates(video_id, &search_hint)
+                    .await;
+                for candidate in candidates {
+                    if let Ok(data) = self.ytdlp.extract(&candidate.id).await {
+                        self.fallback_id_map
+                            .set(video_id.to_string(), candidate.id.clone());
+                        self.telemetry.fallbacks_used.fetch_add(1, Ordering::Relaxed);
+                        let resolved_id = if data.id.is_empty() {
+                            candidate.id
+                        } else {
+                            data.id.clone()
+                        };
+                        return Ok((data, resolved_id, true));
+                    }
+                }
+                Err(StreamError::internal(err.message))
+            }
+        }
+    }
+
+    async fn probe_total_size(
+        &self,
+        url: &str,
+        headers: &HashMap<String, String>,
+        available_at_ms: u64,
+    ) -> u64 {
+        let from_url = extract_clen_from_url(url);
+        if from_url > 0 {
+            return from_url;
+        }
+        wait_until_ms(available_at_ms).await;
+
+        let mut req = self.http.get(url).timeout(Duration::from_secs(8));
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        req = req.header(header::RANGE, "bytes=0-0");
+
+        let Ok(res) = req.send().await else {
+            return 0;
+        };
+        if !res.status().is_success() {
+            return 0;
+        }
+        if let Some(cr) = res
+            .headers()
+            .get(header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+        {
+            if let Some(total) = cr.rsplit('/').next().and_then(|s| s.parse::<u64>().ok()) {
+                return total;
+            }
+        }
+        let len = res
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        if len > 1 {
+            len
+        } else {
+            0
+        }
+    }
+
+    pub fn find_disk_cached_by_video_id(
+        &self,
+        video_id: &str,
+        preferred_codec: &str,
+        format_pref: &str,
+    ) -> Option<CachedFileMeta> {
+        let resolved_id = self
+            .fallback_id_map
+            .get(video_id)
+            .unwrap_or_else(|| video_id.to_string());
+
+        let opus_candidates = [
+            (format!("{resolved_id}_774.webm"), "audio/webm", "opus", 256u64),
+            (format!("{resolved_id}_251.webm"), "audio/webm", "opus", 160u64),
+            (format!("{resolved_id}_251-drc.webm"), "audio/webm", "opus", 150u64),
+            (format!("{resolved_id}_250.webm"), "audio/webm", "opus", 70u64),
+        ];
+        let aac_candidates = [
+            (format!("{resolved_id}_141.m4a"), "audio/mp4", "mp4a.40.2", 256u64),
+            (format!("{resolved_id}_235.m4a"), "audio/mp4", "aac", 256u64),
+            (format!("{resolved_id}_234.m4a"), "audio/mp4", "aac", 132u64),
+            (format!("{resolved_id}_140.m4a"), "audio/mp4", "mp4a.40.2", 130u64),
+            (format!("{resolved_id}_140-drc.m4a"), "audio/mp4", "mp4a.40.2", 128u64),
+            (format!("{resolved_id}_233.m4a"), "audio/mp4", "aac", 48u64),
+        ];
+
+        let ordered: Vec<&(String, &str, &str, u64)> = match format_pref {
+            "opus" => opus_candidates.iter().collect(),
+            "aac" => aac_candidates.iter().collect(),
+            _ if preferred_codec == "aac" => {
+                aac_candidates.iter().chain(opus_candidates.iter()).collect()
+            }
+            _ => opus_candidates.iter().chain(aac_candidates.iter()).collect(),
+        };
+
+        for (filename, mime, acodec, abr) in ordered {
+            let path = self.audio_disk_cache.file_path(filename);
+            if let Some(meta) = self.inspect_verified_disk_file(&path, mime, acodec, *abr, &resolved_id) {
+                return Some(meta);
+            }
+        }
+        None
+    }
+
+    fn find_existing_cached_file(
+        &self,
+        resolved: &ResolvedAudio,
+        format_pref: &str,
+    ) -> Option<CachedFileMeta> {
+        let mut candidates: Vec<(PathBuf, String, String, u64)> = vec![(
+            self.audio_disk_cache.file_path(&resolved.cache_filename),
+            resolved.mime_type.clone(),
+            resolved.acodec.clone(),
+            resolved.abr,
+        )];
+
+        if let Some(hls) = &resolved.hls {
+            candidates.push((
+                self.audio_disk_cache.file_path(&hls.cache_filename),
+                "audio/mp4".to_string(),
+                "aac".to_string(),
+                hls.abr,
+            ));
+        }
+
+        if format_pref == "auto" || format_pref == "turbo" {
+            for (fname, mime, codec, abr) in [
+                (format!("{}_141.m4a", resolved.resolved_id), "audio/mp4", "mp4a.40.2", 256),
+                (format!("{}_251.webm", resolved.resolved_id), "audio/webm", "opus", 160),
+                (format!("{}_234.m4a", resolved.resolved_id), "audio/mp4", "aac", 132),
+                (format!("{}_140.m4a", resolved.resolved_id), "audio/mp4", "mp4a.40.2", 130),
+            ] {
+                candidates.push((
+                    self.audio_disk_cache.file_path(&fname),
+                    mime.to_string(),
+                    codec.to_string(),
+                    abr,
+                ));
+            }
+        }
+
+        for (path, mime, acodec, abr) in candidates {
+            if let Some(meta) =
+                self.inspect_verified_disk_file(&path, &mime, &acodec, abr, &resolved.resolved_id)
+            {
+                return Some(meta);
+            }
+        }
+        None
+    }
+
+    pub fn inspect_verified_disk_file(
+        &self,
+        file_path: &Path,
+        mime_type: &str,
+        acodec: &str,
+        abr: u64,
+        resolved_id: &str,
+    ) -> Option<CachedFileMeta> {
+        let key = file_path.to_string_lossy().to_string();
+        if let Some(cached) = self.verified_cache_meta.get(&key) {
+            if file_path.exists() {
+                return Some(cached);
+            }
+        }
+
+        let st = std::fs::metadata(file_path).ok()?;
+        if !st.is_file() || st.len() == 0 {
+            return None;
+        }
+        if file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("m4a"))
+            && is_fragmented_mp4(file_path)
+        {
+            return None;
+        }
+
+        let mtime = st.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let mtime_ms = mtime
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let size = st.len();
+        let meta = CachedFileMeta {
+            file_path: file_path.to_path_buf(),
+            size,
+            etag: format!("\"{size:x}-{mtime_ms:x}\""),
+            last_modified: httpdate::fmt_http_date(mtime),
+            mime_type: mime_type.to_string(),
+            acodec: acodec.to_string(),
+            abr,
+            resolved_id: resolved_id.to_string(),
+        };
+        self.verified_cache_meta.set(key, meta.clone());
+        Some(meta)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stream_audio(
+        self: &Arc<Self>,
+        method: &Method,
+        req_headers: &HeaderMap,
+        video_id: &str,
+        format_pref: &str,
+        hint: &TrackHint,
+        force_reload: bool,
+        mse_mode: bool,
+    ) -> Result<Response, StreamError> {
+        let ua = req_headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let range_hdr = req_headers
+            .get(header::RANGE)
+            .and_then(|v| v.to_str().ok());
+        let preferred_codec = detect_preferred_codec(format_pref, ua);
+
+        // 1. Instant disk cache hit before invoking extractor
+        if !force_reload {
+            if let Some(hit) = self.find_disk_cached_by_video_id(video_id, preferred_codec, format_pref)
+            {
+                if mse_mode {
+                    return Ok(mode_hint_response("native-cache"));
+                }
+                self.telemetry.cache_hits.fetch_add(1, Ordering::Relaxed);
+                self.telemetry.record_stream(
+                    video_id,
+                    &hit.resolved_id,
+                    "cache-hit",
+                    &hit.acodec,
+                    hit.abr,
+                );
+                return Ok(self.serve_cached_file(method, range_hdr, &hit, "cache-hit").await);
+            }
+        }
+
+        // 2. Resolve audio metadata & stream URLs (fast Innertube or yt-dlp)
+        let resolved = self
+            .resolve_audio(video_id, preferred_codec, format_pref, hint, force_reload)
+            .await?;
+
+        if !force_reload {
+            if let Some(hit) = self.find_existing_cached_file(&resolved, format_pref) {
+                if mse_mode {
+                    return Ok(mode_hint_response("native-cache"));
+                }
+                self.telemetry.cache_hits.fetch_add(1, Ordering::Relaxed);
+                self.telemetry.record_stream(
+                    video_id,
+                    &resolved.resolved_id,
+                    "cache-hit",
+                    &hit.acodec,
+                    hit.abr,
+                );
+                return Ok(self.serve_cached_file(method, range_hdr, &hit, "cache-hit").await);
+            }
+        }
+
+        self.telemetry.cache_misses.fetch_add(1, Ordering::Relaxed);
+
+        let ffmpeg_path = self.sidecars.binaries.read().await.ffmpeg_path.clone();
+        let ffmpeg_available = ffmpeg_path.is_some();
+        let use_fast_hls =
+            should_use_fast_hls(&resolved, format_pref, preferred_codec, ffmpeg_available);
+
+        // 2b. Ultra-fast first-chunk MSE live streaming for uncached AAC/M4A (<1s cold start)
+        if mse_mode && *method == Method::GET {
+            if resolved.ext == "webm" {
+                return Ok(mode_hint_response("native-stream"));
+            }
+            if !use_fast_hls
+                && resolved.ext == "m4a"
+                && resolved.total_size > 0
+                && resolved.total_size <= PROGRESSIVE_CACHE_THRESHOLD_BYTES
+            {
+                let state = self
+                    .start_progressive_download(
+                        resolved.clone(),
+                        preferred_codec.to_string(),
+                        format_pref.to_string(),
+                        hint.clone(),
+                        ffmpeg_available,
+                    )
+                    .await;
+
+                if let Err(err_msg) = wait_for_first_bytes(&state).await {
+                    return Ok((StatusCode::BAD_GATEWAY, err_msg).into_response());
+                }
+
+                let mut total_size = state.total_size.load(Ordering::Acquire);
+                if total_size == 0 {
+                    total_size = resolved.total_size;
+                }
+                if total_size > 0 {
+                    let codec_mime = mse_codec_mime(&resolved.acodec);
+                    let mut headers = HeaderMap::new();
+                    set_header(&mut headers, header::CONTENT_TYPE, "audio/mp4");
+                    set_header(&mut headers, header::CONTENT_LENGTH, &total_size.to_string());
+                    set_header(&mut headers, header::CACHE_CONTROL, "no-store");
+                    set_custom_header(&mut headers, "x-mymuse-mode", "mse-fmp4");
+                    set_custom_header(&mut headers, "x-mymuse-codec-mime", &codec_mime);
+                    set_custom_header(&mut headers, "x-mymuse-pipeline", "mse-live-fmp4");
+                    set_custom_header(
+                        &mut headers,
+                        "x-mymuse-codec",
+                        &format!("{} {}kbps", resolved.acodec, resolved.abr),
+                    );
+                    set_custom_header(&mut headers, "x-mymuse-resolved-id", &resolved.resolved_id);
+
+                    self.telemetry.record_stream(
+                        video_id,
+                        &resolved.resolved_id,
+                        "mse-live-fmp4",
+                        &resolved.acodec,
+                        resolved.abr,
+                    );
+                    self.telemetry.active_streams.fetch_add(1, Ordering::Relaxed);
+                    let guard = ActiveStreamGuard {
+                        telemetry: self.telemetry.clone(),
+                    };
+                    let tail = create_tailing_stream(
+                        state,
+                        0,
+                        total_size - 1,
+                        self.telemetry.clone(),
+                        guard,
+                    );
+                    return Ok((StatusCode::OK, headers, Body::from_stream(tail)).into_response());
+                }
+            }
+
+            if use_fast_hls {
+                if let Some(ref ff) = ffmpeg_path {
+                    if let Ok(resp) = self.stream_hls_live_fmp4(&resolved, ff, video_id).await {
+                        return Ok(resp);
+                    }
+                }
+            }
+        }
+
+        // 3. Fast-path HLS + faststart remux (fallback/non-MSE path)
+        if use_fast_hls {
+            if let Ok(hls_path) = self.download_fast_hls_to_cache(&resolved).await {
+                let abr = resolved.hls.as_ref().map(|h| h.abr).unwrap_or(132);
+                if let Some(meta) = self.inspect_verified_disk_file(
+                    &hls_path,
+                    "audio/mp4",
+                    "aac",
+                    abr,
+                    &resolved.resolved_id,
+                ) {
+                    let mode_label = if format_pref == "turbo" {
+                        "turbo-hls"
+                    } else {
+                        "fast-hls-remux"
+                    };
+                    self.telemetry.record_stream(
+                        video_id,
+                        &resolved.resolved_id,
+                        mode_label,
+                        "aac",
+                        abr,
+                    );
+                    return Ok(self
+                        .serve_cached_file(method, range_hdr, &meta, mode_label)
+                        .await);
+                }
+            }
+        }
+
+        // 4. Direct M4A -> parallel in-memory download + faststart remux (<= 12MB)
+        if ffmpeg_available
+            && resolved.ext == "m4a"
+            && resolved.total_size > 0
+            && resolved.total_size <= MAX_M4A_REMUX_BYTES
+        {
+            if let Ok(m4a_path) = self
+                .download_and_remux_m4a(&resolved, preferred_codec, format_pref, hint)
+                .await
+            {
+                if let Some(meta) = self.inspect_verified_disk_file(
+                    &m4a_path,
+                    &resolved.mime_type,
+                    &resolved.acodec,
+                    resolved.abr,
+                    &resolved.resolved_id,
+                ) {
+                    self.telemetry.record_stream(
+                        video_id,
+                        &resolved.resolved_id,
+                        "faststart-m4a",
+                        &resolved.acodec,
+                        resolved.abr,
+                    );
+                    return Ok(self
+                        .serve_cached_file(method, range_hdr, &meta, "faststart-m4a")
+                        .await);
+                }
+            }
+        }
+
+        // 5. Progressive cache-through tailing pipeline (Opus WebM <= 30MB)
+        //    with instant upstream Range bypass when user seeks ahead!
+        if resolved.total_size > 0
+            && resolved.total_size <= PROGRESSIVE_CACHE_THRESHOLD_BYTES
+            && resolved.ext != "m4a"
+        {
+            let state = self
+                .start_progressive_download(
+                    resolved.clone(),
+                    preferred_codec.to_string(),
+                    format_pref.to_string(),
+                    hint.clone(),
+                    false,
+                )
+                .await;
+
+            if *method != Method::HEAD {
+                if let Err(err_msg) = wait_for_first_bytes(&state).await {
+                    return Ok((StatusCode::BAD_GATEWAY, err_msg).into_response());
+                }
+            }
+
+            let mut total_size = state.total_size.load(Ordering::Relaxed);
+            if total_size == 0 {
+                total_size = resolved.total_size;
+            }
+            let parsed = parse_byte_range(range_hdr, total_size);
+            let (is_range, start, end) = match parsed {
+                ByteRange::Invalid => {
+                    return Ok((
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        [(header::CONTENT_RANGE, format!("bytes */{total_size}"))],
+                    )
+                        .into_response());
+                }
+                ByteRange::Ok {
+                    is_range,
+                    start,
+                    end,
+                } => (is_range, start, end),
+            };
+
+            let downloaded = state.downloaded_bytes.load(Ordering::Relaxed);
+            let is_done = state.done.load(Ordering::Relaxed);
+            if is_range && !is_done && start > downloaded + 64 * 1024 {
+                self.telemetry
+                    .fast_seek_bypass_count
+                    .fetch_add(1, Ordering::Relaxed);
+                return self
+                    .serve_direct_upstream_range(
+                        method,
+                        range_hdr,
+                        &resolved,
+                        start,
+                        Some(end),
+                        video_id,
+                        preferred_codec,
+                        format_pref,
+                        hint,
+                        "fast-seek-range-proxy",
+                    )
+                    .await;
+            }
+
+            let content_len = end - start + 1;
+            let mut headers = HeaderMap::new();
+            set_header(&mut headers, header::CONTENT_TYPE, &resolved.mime_type);
+            set_header(&mut headers, header::ACCEPT_RANGES, "bytes");
+            set_header(&mut headers, header::CACHE_CONTROL, "public, max-age=86400");
+            set_header(&mut headers, header::CONTENT_LENGTH, &content_len.to_string());
+            set_custom_header(&mut headers, "x-mymuse-pipeline", "live-progressive");
+            set_custom_header(
+                &mut headers,
+                "x-mymuse-codec",
+                &format!("{} {}kbps", resolved.acodec, resolved.abr),
+            );
+            set_custom_header(&mut headers, "x-mymuse-resolved-id", &resolved.resolved_id);
+
+            let status = if is_range {
+                set_header(
+                    &mut headers,
+                    header::CONTENT_RANGE,
+                    &format!("bytes {start}-{end}/{total_size}"),
+                );
+                StatusCode::PARTIAL_CONTENT
+            } else {
+                StatusCode::OK
+            };
+
+            if *method == Method::HEAD {
+                return Ok((status, headers, Body::empty()).into_response());
+            }
+
+            self.telemetry.record_stream(
+                video_id,
+                &resolved.resolved_id,
+                "live-progressive",
+                &resolved.acodec,
+                resolved.abr,
+            );
+            self.telemetry.active_streams.fetch_add(1, Ordering::Relaxed);
+            let guard = ActiveStreamGuard {
+                telemetry: self.telemetry.clone(),
+            };
+            let tail = create_tailing_stream(state, start, end, self.telemetry.clone(), guard);
+            return Ok((status, headers, Body::from_stream(tail)).into_response());
+        }
+
+        // 6. Direct Range Proxy Pipeline (> 30MB long mixes or unknown size)
+        let (start, end_opt) = if resolved.total_size > 0 {
+            match parse_byte_range(range_hdr, resolved.total_size) {
+                ByteRange::Invalid => {
+                    return Ok((
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        [(
+                            header::CONTENT_RANGE,
+                            format!("bytes */{}", resolved.total_size),
+                        )],
+                    )
+                        .into_response());
+                }
+                ByteRange::Ok { start, end, .. } => (start, Some(end)),
+            }
+        } else {
+            (0, None)
+        };
+
+        self.serve_direct_upstream_range(
+            method,
+            range_hdr,
+            &resolved,
+            start,
+            end_opt,
+            video_id,
+            preferred_codec,
+            format_pref,
+            hint,
+            "direct-range-proxy",
+        )
+        .await
+    }
+
+    async fn serve_cached_file(
+        &self,
+        method: &Method,
+        range_hdr: Option<&str>,
+        meta: &CachedFileMeta,
+        mode_label: &str,
+    ) -> Response {
+        let total_size = if meta.size > 0 {
+            meta.size
+        } else {
+            match tokio::fs::metadata(&meta.file_path).await {
+                Ok(m) => m.len(),
+                Err(_) => return StatusCode::NOT_FOUND.into_response(),
+            }
+        };
+
+        let (is_range, start, end) = match parse_byte_range(range_hdr, total_size) {
+            ByteRange::Invalid => {
+                return (
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    [(header::CONTENT_RANGE, format!("bytes */{total_size}"))],
+                )
+                    .into_response();
+            }
+            ByteRange::Ok {
+                is_range,
+                start,
+                end,
+            } => (is_range, start, end),
+        };
+
+        self.maybe_touch_disk_cache(&meta.file_path);
+
+        let content_len = end - start + 1;
+        let mut headers = HeaderMap::new();
+        set_header(&mut headers, header::CONTENT_TYPE, &meta.mime_type);
+        set_header(&mut headers, header::ACCEPT_RANGES, "bytes");
+        set_header(&mut headers, header::CACHE_CONTROL, "public, max-age=86400");
+        set_header(&mut headers, header::ETAG, &meta.etag);
+        set_header(&mut headers, header::LAST_MODIFIED, &meta.last_modified);
+        set_header(&mut headers, header::CONTENT_LENGTH, &content_len.to_string());
+        set_custom_header(&mut headers, "x-mymuse-pipeline", mode_label);
+        set_custom_header(
+            &mut headers,
+            "x-mymuse-codec",
+            &format!("{} {}kbps", meta.acodec, meta.abr),
+        );
+        set_custom_header(&mut headers, "x-mymuse-resolved-id", &meta.resolved_id);
+
+        let status = if is_range {
+            set_header(
+                &mut headers,
+                header::CONTENT_RANGE,
+                &format!("bytes {start}-{end}/{total_size}"),
+            );
+            StatusCode::PARTIAL_CONTENT
+        } else {
+            StatusCode::OK
+        };
+
+        if *method == Method::HEAD {
+            return (status, headers, Body::empty()).into_response();
+        }
+
+        let Ok(mut file) = tokio::fs::File::open(&meta.file_path).await else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+
+        self.telemetry.active_streams.fetch_add(1, Ordering::Relaxed);
+        let guard = ActiveStreamGuard {
+            telemetry: self.telemetry.clone(),
+        };
+        let limited = AsyncReadExt::take(file, content_len);
+        let reader_stream = tokio_util::io::ReaderStream::with_capacity(limited, 256 * 1024);
+        let telemetry = self.telemetry.clone();
+        let tracked = stream::unfold((reader_stream, guard), move |(mut rs, guard)| {
+            let telemetry = telemetry.clone();
+            async move {
+                use futures::StreamExt;
+                match rs.next().await {
+                    Some(Ok(bytes)) => {
+                        telemetry
+                            .bytes_streamed
+                            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                        Some((Ok::<Bytes, std::io::Error>(bytes), (rs, guard)))
+                    }
+                    Some(Err(e)) => Some((Err(e), (rs, guard))),
+                    None => {
+                        drop(guard);
+                        None
+                    }
+                }
+            }
+        });
+
+        (status, headers, Body::from_stream(tracked)).into_response()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_direct_upstream_range(
+        self: &Arc<Self>,
+        method: &Method,
+        raw_range_hdr: Option<&str>,
+        resolved: &ResolvedAudio,
+        start: u64,
+        end_opt: Option<u64>,
+        video_id: &str,
+        preferred_codec: &str,
+        format_pref: &str,
+        hint: &TrackHint,
+        mode_label: &str,
+    ) -> Result<Response, StreamError> {
+        let range_str = match end_opt {
+            Some(end) => format!("bytes={start}-{end}"),
+            None => raw_range_hdr.unwrap_or("bytes=0-").to_string(),
+        };
+
+        let mut active = resolved.clone();
+        let mut upstream = self
+            .fetch_upstream_with_retry(&active, Some(&range_str))
+            .await?;
+
+        if upstream.status().as_u16() == 403 {
+            active = self
+                .resolve_audio_with_opts(video_id, preferred_codec, format_pref, hint, true, true)
+                .await?;
+            upstream = self
+                .fetch_upstream_with_retry(&active, Some(&range_str))
+                .await?;
+        }
+
+        if !upstream.status().is_success() {
+            return Ok((
+                StatusCode::BAD_GATEWAY,
+                format!("Upstream audio returned HTTP {}", upstream.status()),
+            )
+                .into_response());
+        }
+
+        let status = if upstream.status().as_u16() == 206 {
+            StatusCode::PARTIAL_CONTENT
+        } else {
+            StatusCode::OK
+        };
+
+        let mut headers = HeaderMap::new();
+        set_header(&mut headers, header::CONTENT_TYPE, &active.mime_type);
+        set_header(&mut headers, header::ACCEPT_RANGES, "bytes");
+        set_custom_header(&mut headers, "x-mymuse-pipeline", mode_label);
+        set_custom_header(
+            &mut headers,
+            "x-mymuse-codec",
+            &format!("{} {}kbps", active.acodec, active.abr),
+        );
+        set_custom_header(&mut headers, "x-mymuse-resolved-id", &active.resolved_id);
+
+        if let Some(cr) = upstream.headers().get(header::CONTENT_RANGE) {
+            headers.insert(header::CONTENT_RANGE, cr.clone());
+        }
+        if let Some(cl) = upstream.headers().get(header::CONTENT_LENGTH) {
+            headers.insert(header::CONTENT_LENGTH, cl.clone());
+        }
+
+        self.telemetry.record_stream(
+            video_id,
+            &active.resolved_id,
+            mode_label,
+            &active.acodec,
+            active.abr,
+        );
+
+        if *method == Method::HEAD {
+            return Ok((status, headers, Body::empty()).into_response());
+        }
+
+        self.telemetry.active_streams.fetch_add(1, Ordering::Relaxed);
+        let guard = ActiveStreamGuard {
+            telemetry: self.telemetry.clone(),
+        };
+        let byte_stream = upstream.bytes_stream();
+        let telemetry = self.telemetry.clone();
+
+        let wrapped = stream::unfold((byte_stream, guard), move |(mut bs, guard)| {
+            let telemetry = telemetry.clone();
+            async move {
+                use futures::StreamExt;
+                match bs.next().await {
+                    Some(Ok(chunk)) => {
+                        telemetry
+                            .bytes_streamed
+                            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                        Some((Ok::<Bytes, std::io::Error>(chunk), (bs, guard)))
+                    }
+                    Some(Err(e)) => Some((
+                        Err(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())),
+                        (bs, guard),
+                    )),
+                    None => {
+                        drop(guard);
+                        None
+                    }
+                }
+            }
+        });
+
+        Ok((status, headers, Body::from_stream(wrapped)).into_response())
+    }
+
+    async fn fetch_upstream_with_retry(
+        &self,
+        resolved: &ResolvedAudio,
+        range_header: Option<&str>,
+    ) -> Result<reqwest::Response, StreamError> {
+        wait_until_ms(resolved.available_at_ms).await;
+        let mut req = self.http.get(&resolved.url).timeout(Duration::from_secs(20));
+        for (k, v) in &resolved.headers {
+            req = req.header(k, v);
+        }
+        if let Some(range) = range_header {
+            req = req.header(header::RANGE, range);
+        }
+        req.send()
+            .await
+            .map_err(|e| StreamError::internal(format!("Upstream fetch failed: {e}")))
+    }
+
+    async fn download_fast_hls_to_cache(
+        self: &Arc<Self>,
+        resolved: &ResolvedAudio,
+    ) -> Result<PathBuf, String> {
+        let Some(hls) = resolved.hls.clone() else {
+            return Err("No HLS stream available".to_string());
+        };
+        let Some(ffmpeg_path) = self.sidecars.binaries.read().await.ffmpeg_path.clone() else {
+            return Err("ffmpeg unavailable".to_string());
+        };
+
+        let final_path = self.audio_disk_cache.file_path(&hls.cache_filename);
+        if final_path.exists() && !is_fragmented_mp4(&final_path) {
+            return Ok(final_path);
+        }
+
+        let mut rx_opt = None;
+        {
+            let mut guard = self
+                .active_downloads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get(&final_path) {
+                if let ActiveDownloadEntry::Batch(tx) = entry {
+                    rx_opt = Some(tx.subscribe());
+                }
+            }
+            if rx_opt.is_none() {
+                let (tx, _) = broadcast::channel(1);
+                guard.insert(final_path.clone(), ActiveDownloadEntry::Batch(tx));
+            }
+        }
+        if let Some(mut rx) = rx_opt {
+            return rx.recv().await.map_err(|_| "HLS waiter dropped".to_string())?;
+        }
+
+        let batch_guard = ActiveBatchGuard {
+            map: &self.active_downloads,
+            key: final_path.clone(),
+            done: false,
+        };
+        let res = self
+            .run_fast_hls_download(&hls, &final_path, &ffmpeg_path)
+            .await;
+        batch_guard.complete(&res);
+        self.process_prefetch_queue();
+        res
+    }
+
+    async fn stream_hls_live_fmp4(
+        self: &Arc<Self>,
+        resolved: &ResolvedAudio,
+        ffmpeg_path: &Path,
+        video_id: &str,
+    ) -> Result<Response, String> {
+        let hls = resolved
+            .hls
+            .as_ref()
+            .ok_or_else(|| "No HLS stream".to_string())?
+            .clone();
+        let final_path = self.audio_disk_cache.file_path(&hls.cache_filename);
+        wait_until_ms(hls.available_at_ms).await;
+
+        let seg_urls: Vec<String> = if !hls.seg_urls.is_empty() {
+            hls.seg_urls.clone()
+        } else {
+            let mut req = self.http.get(&hls.url).timeout(Duration::from_secs(10));
+            for (k, v) in &hls.headers {
+                req = req.header(k, v);
+            }
+            let m3u8_res = req.send().await.map_err(|e| format!("HLS playlist: {e}"))?;
+            if !m3u8_res.status().is_success() {
+                return Err(format!("HLS playlist HTTP {}", m3u8_res.status()));
+            }
+            let m3u8_text = m3u8_res
+                .text()
+                .await
+                .map_err(|e| format!("HLS playlist body: {e}"))?;
+            let base_url = Url::parse(&hls.url).ok();
+            m3u8_text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .filter_map(|l| {
+                    if l.starts_with("http://") || l.starts_with("https://") {
+                        Some(l.to_string())
+                    } else {
+                        base_url.as_ref()?.join(l).ok().map(|u| u.to_string())
+                    }
+                })
+                .collect()
+        };
+        if seg_urls.is_empty() {
+            return Err("HLS playlist empty".to_string());
+        }
+
+        let mut cmd = tokio::process::Command::new(ffmpeg_path);
+        cmd.kill_on_drop(true);
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "aac",
+            "-i",
+            "pipe:0",
+            "-c:a",
+            "copy",
+            "-f",
+            "mp4",
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof",
+            "-frag_duration",
+            "1500000",
+            "pipe:1",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+        configure_background_command(&mut cmd);
+
+        let mut child = cmd.spawn().map_err(|e| format!("ffmpeg spawn: {e}"))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "ffmpeg stdin missing".to_string())?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "ffmpeg stdout missing".to_string())?;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_out = cancelled.clone();
+        let tx_out = tx.clone();
+
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 32 * 1024];
+            loop {
+                if cancelled_out.load(Ordering::Relaxed) {
+                    break;
+                }
+                match stdout.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx_out
+                            .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                            .await
+                            .is_err()
+                        {
+                            cancelled_out.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx_out.send(Err(e)).await;
+                        break;
+                    }
+                }
+            }
+            let _ = child.kill().await;
+        });
+
+        let pipeline = self.clone();
+        let ff_path = ffmpeg_path.to_path_buf();
+        let hls_headers = hls.headers.clone();
+        let cancelled_feed = cancelled.clone();
+        let stamp = now_ms();
+        let raw_tmp = PathBuf::from(format!("{}.{stamp}.live.raw.aac", final_path.display()));
+        let part_m4a = PathBuf::from(format!("{}.{stamp}.live.part.m4a", final_path.display()));
+        let final_clone = final_path.clone();
+
+        tokio::spawn(async move {
+            let total_segs = seg_urls.len();
+            let seg_urls = Arc::new(seg_urls);
+            let ready_map: Arc<Mutex<HashMap<usize, Bytes>>> = Arc::new(Mutex::new(HashMap::new()));
+            let next_fetch = Arc::new(AtomicUsize::new(0));
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let fetch_err: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+            let workers_n = total_segs.min(5);
+
+            let mut workers = Vec::with_capacity(workers_n);
+            for _ in 0..workers_n {
+                let http = pipeline.http.clone();
+                let hdrs = hls_headers.clone();
+                let urls = seg_urls.clone();
+                let rm = ready_map.clone();
+                let nf = next_fetch.clone();
+                let ntf = notify.clone();
+                let fe = fetch_err.clone();
+                let canc = cancelled_feed.clone();
+                workers.push(tokio::spawn(async move {
+                    loop {
+                        if canc.load(Ordering::Relaxed)
+                            || fe.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                        {
+                            break;
+                        }
+                        let idx = nf.fetch_add(1, Ordering::Relaxed);
+                        if idx >= urls.len() {
+                            break;
+                        }
+                        match fetch_segment_with_retry(&http, &urls[idx], &hdrs).await {
+                            Ok(bytes) => {
+                                rm.lock().await.insert(idx, bytes);
+                                ntf.notify_one();
+                            }
+                            Err(e) => {
+                                let mut g = fe.lock().unwrap_or_else(|err| err.into_inner());
+                                if g.is_none() {
+                                    *g = Some(e);
+                                }
+                                ntf.notify_one();
+                                break;
+                            }
+                        }
+                    }
+                }));
+            }
+
+            let mut raw_file = tokio::fs::File::create(&raw_tmp).await.ok();
+            let mut next_feed = 0usize;
+            let mut all_ok = true;
+
+            while next_feed < total_segs {
+                if cancelled_feed.load(Ordering::Relaxed) {
+                    all_ok = false;
+                    break;
+                }
+                let maybe_seg = ready_map.lock().await.remove(&next_feed);
+                if let Some(seg) = maybe_seg {
+                    if let Some(ref mut rf) = raw_file {
+                        if rf.write_all(&seg).await.is_err() {
+                            raw_file = None;
+                        }
+                    }
+                    if stdin.write_all(&seg).await.is_err() {
+                        all_ok = false;
+                        break;
+                    }
+                    next_feed += 1;
+                    continue;
+                }
+                let err_opt = {
+                    let guard = fetch_err.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.clone()
+                };
+                if let Some(err) = err_opt {
+                    let _ = tx
+                        .send(Err(std::io::Error::new(std::io::ErrorKind::Other, err)))
+                        .await;
+                    all_ok = false;
+                    break;
+                }
+                notify.notified().await;
+            }
+
+            drop(stdin);
+            for w in workers {
+                let _ = w.await;
+            }
+
+            if all_ok {
+                if let Some(mut rf) = raw_file {
+                    if rf.flush().await.is_ok() {
+                        drop(rf);
+                        if remux_to_faststart_m4a(&ff_path, &raw_tmp, &part_m4a)
+                            .await
+                            .is_ok()
+                            && tokio::fs::rename(&part_m4a, &final_clone).await.is_ok()
+                        {
+                            pipeline
+                                .verified_cache_meta
+                                .delete(&final_clone.to_string_lossy());
+                            pipeline
+                                .telemetry
+                                .fast_hls_count
+                                .fetch_add(1, Ordering::Relaxed);
+                            let cache = pipeline.audio_disk_cache.clone();
+                            tokio::spawn(async move { cache.prune_if_needed().await });
+                        }
+                    }
+                }
+            }
+            let _ = tokio::fs::remove_file(&raw_tmp).await;
+            let _ = tokio::fs::remove_file(&part_m4a).await;
+        });
+
+        let first_chunk = match timeout(Duration::from_secs(12), rx.recv()).await {
+            Ok(Some(Ok(bytes))) if !bytes.is_empty() => bytes,
+            Ok(Some(Err(e))) => {
+                cancelled.store(true, Ordering::Relaxed);
+                return Err(format!("Live HLS transcode: {e}"));
+            }
+            _ => {
+                cancelled.store(true, Ordering::Relaxed);
+                return Err("Live HLS timed out before first audio chunk".to_string());
+            }
+        };
+
+        let mut headers = HeaderMap::new();
+        set_header(&mut headers, header::CONTENT_TYPE, "audio/mp4");
+        set_header(&mut headers, header::CACHE_CONTROL, "no-store");
+        set_custom_header(&mut headers, "x-mymuse-mode", "mse-fmp4");
+        set_custom_header(
+            &mut headers,
+            "x-mymuse-codec-mime",
+            "audio/mp4; codecs=\"mp4a.40.2\"",
+        );
+        set_custom_header(&mut headers, "x-mymuse-pipeline", "mse-hls-live");
+        set_custom_header(
+            &mut headers,
+            "x-mymuse-codec",
+            &format!("aac {}kbps", hls.abr),
+        );
+        set_custom_header(&mut headers, "x-mymuse-resolved-id", &resolved.resolved_id);
+
+        self.telemetry
+            .record_stream(video_id, &resolved.resolved_id, "mse-hls-live", "aac", hls.abr);
+        self.telemetry.active_streams.fetch_add(1, Ordering::Relaxed);
+        let guard = ActiveStreamGuard {
+            telemetry: self.telemetry.clone(),
+        };
+
+        struct HlsStreamState {
+            rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+            cancelled: Arc<AtomicBool>,
+            _guard: ActiveStreamGuard,
+        }
+        impl Drop for HlsStreamState {
+            fn drop(&mut self) {
+                self.cancelled.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let telemetry = self.telemetry.clone();
+        telemetry
+            .bytes_streamed
+            .fetch_add(first_chunk.len() as u64, Ordering::Relaxed);
+        let state = HlsStreamState {
+            rx,
+            cancelled,
+            _guard: guard,
+        };
+        let rest_stream = stream::unfold(state, move |mut st| {
+            let tel = telemetry.clone();
+            async move {
+                match st.rx.recv().await {
+                    Some(Ok(chunk)) => {
+                        tel.bytes_streamed
+                            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                        Some((Ok(chunk), st))
+                    }
+                    Some(Err(e)) => Some((Err(e), st)),
+                    None => None,
+                }
+            }
+        });
+
+        use futures::StreamExt;
+        let combined =
+            futures::stream::once(async move { Ok::<Bytes, std::io::Error>(first_chunk) })
+                .chain(rest_stream);
+        Ok((StatusCode::OK, headers, Body::from_stream(combined)).into_response())
+    }
+
+    async fn run_fast_hls_download(
+        &self,
+        hls: &HlsInfo,
+        final_path: &Path,
+        ffmpeg_path: &Path,
+    ) -> Result<PathBuf, String> {
+        wait_until_ms(hls.available_at_ms).await;
+
+        let seg_urls: Vec<String> = if !hls.seg_urls.is_empty() {
+            hls.seg_urls.clone()
+        } else {
+            let mut req = self.http.get(&hls.url).timeout(Duration::from_secs(10));
+            for (k, v) in &hls.headers {
+                req = req.header(k, v);
+            }
+            let m3u8_res = req.send().await.map_err(|e| format!("HLS playlist: {e}"))?;
+            if !m3u8_res.status().is_success() {
+                return Err(format!("HLS playlist HTTP {}", m3u8_res.status()));
+            }
+            let m3u8_text = m3u8_res
+                .text()
+                .await
+                .map_err(|e| format!("HLS playlist body: {e}"))?;
+            let base_url = Url::parse(&hls.url).ok();
+            m3u8_text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .filter_map(|l| {
+                    if l.starts_with("http://") || l.starts_with("https://") {
+                        Some(l.to_string())
+                    } else {
+                        base_url.as_ref()?.join(l).ok().map(|u| u.to_string())
+                    }
+                })
+                .collect()
+        };
+        if seg_urls.is_empty() {
+            return Err("HLS playlist empty".to_string());
+        }
+
+        let total_segs = seg_urls.len();
+        let seg_urls = Arc::new(seg_urls);
+        let buffers: Arc<Vec<StdMutex<Option<Bytes>>>> =
+            Arc::new((0..total_segs).map(|_| StdMutex::new(None)).collect());
+        let cursor = Arc::new(AtomicUsize::new(0));
+        let concurrency = total_segs.min(6);
+
+        let mut workers = Vec::with_capacity(concurrency);
+        for _ in 0..concurrency {
+            let http = self.http.clone();
+            let headers = hls.headers.clone();
+            let urls = seg_urls.clone();
+            let bufs = buffers.clone();
+            let cur = cursor.clone();
+            workers.push(tokio::spawn(async move {
+                loop {
+                    let idx = cur.fetch_add(1, Ordering::Relaxed);
+                    if idx >= urls.len() {
+                        break;
+                    }
+                    let data = fetch_segment_with_retry(&http, &urls[idx], &headers).await?;
+                    *bufs[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(data);
+                }
+                Ok::<(), String>(())
+            }));
+        }
+
+        for w in workers {
+            w.await.map_err(|e| format!("HLS worker join: {e}"))??;
+        }
+
+        let stamp = now_ms();
+        let raw_tmp = PathBuf::from(format!("{}.{stamp}.raw.aac", final_path.display()));
+        let part_m4a = PathBuf::from(format!("{}.{stamp}.part.m4a", final_path.display()));
+
+        let write_res: Result<(), String> = async {
+            let mut total_len = 0usize;
+            let mut chunks = Vec::with_capacity(total_segs);
+            for slot in buffers.iter() {
+                if let Some(chunk) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    total_len += chunk.len();
+                    chunks.push(chunk);
+                }
+            }
+            let mut joined = Vec::with_capacity(total_len);
+            for chunk in chunks {
+                joined.extend_from_slice(&chunk);
+            }
+            tokio::fs::write(&raw_tmp, &joined)
+                .await
+                .map_err(|e| format!("raw.aac write: {e}"))?;
+            drop(joined);
+
+            remux_to_faststart_m4a(ffmpeg_path, &raw_tmp, &part_m4a).await?;
+            tokio::fs::rename(&part_m4a, final_path)
+                .await
+                .map_err(|e| format!("HLS rename failed: {e}"))?;
+            Ok(())
+        }
+        .await;
+
+        let _ = tokio::fs::remove_file(&raw_tmp).await;
+        let _ = tokio::fs::remove_file(&part_m4a).await;
+        write_res?;
+
+        self.verified_cache_meta
+            .delete(&final_path.to_string_lossy());
+        self.telemetry
+            .fast_hls_count
+            .fetch_add(1, Ordering::Relaxed);
+        let cache = self.audio_disk_cache.clone();
+        tokio::spawn(async move { cache.prune_if_needed().await });
+        Ok(final_path.to_path_buf())
+    }
+
+    async fn download_and_remux_m4a(
+        self: &Arc<Self>,
+        resolved: &ResolvedAudio,
+        preferred_codec: &str,
+        format_pref: &str,
+        hint: &TrackHint,
+    ) -> Result<PathBuf, String> {
+        let Some(ffmpeg_path) = self.sidecars.binaries.read().await.ffmpeg_path.clone() else {
+            return Err("ffmpeg unavailable".to_string());
+        };
+
+        let final_path = self.audio_disk_cache.file_path(&resolved.cache_filename);
+        if final_path.exists() && !is_fragmented_mp4(&final_path) {
+            return Ok(final_path);
+        }
+
+        let mut rx_opt = None;
+        {
+            let mut guard = self
+                .active_downloads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ActiveDownloadEntry::Batch(tx)) = guard.get(&final_path) {
+                rx_opt = Some(tx.subscribe());
+            }
+            if rx_opt.is_none() {
+                let (tx, _) = broadcast::channel(1);
+                guard.insert(final_path.clone(), ActiveDownloadEntry::Batch(tx));
+            }
+        }
+        if let Some(mut rx) = rx_opt {
+            return rx.recv().await.map_err(|_| "M4A waiter dropped".to_string())?;
+        }
+
+        let batch_guard = ActiveBatchGuard {
+            map: &self.active_downloads,
+            key: final_path.clone(),
+            done: false,
+        };
+
+        let stamp = now_ms();
+        let raw_part = PathBuf::from(format!("{}.{stamp}.frag.m4a", final_path.display()));
+        let fast_part = PathBuf::from(format!("{}.{stamp}.fast.m4a", final_path.display()));
+
+        let res: Result<PathBuf, String> = async {
+            let raw_bytes = self
+                .download_parallel_to_bytes(resolved, preferred_codec, format_pref, hint)
+                .await?;
+            tokio::fs::write(&raw_part, &raw_bytes)
+                .await
+                .map_err(|e| format!("M4A temp write: {e}"))?;
+            drop(raw_bytes);
+            remux_to_faststart_m4a(&ffmpeg_path, &raw_part, &fast_part).await?;
+            tokio::fs::rename(&fast_part, &final_path)
+                .await
+                .map_err(|e| format!("M4A rename: {e}"))?;
+            self.verified_cache_meta
+                .delete(&final_path.to_string_lossy());
+            let cache = self.audio_disk_cache.clone();
+            tokio::spawn(async move { cache.prune_if_needed().await });
+            Ok(final_path.clone())
+        }
+        .await;
+
+        let _ = tokio::fs::remove_file(&raw_part).await;
+        let _ = tokio::fs::remove_file(&fast_part).await;
+
+        batch_guard.complete(&res);
+        self.process_prefetch_queue();
+        res
+    }
+
+    async fn download_parallel_to_bytes(
+        self: &Arc<Self>,
+        resolved: &ResolvedAudio,
+        preferred_codec: &str,
+        format_pref: &str,
+        hint: &TrackHint,
+    ) -> Result<Vec<u8>, String> {
+        const CONCURRENCY: usize = 6;
+
+        let mut current = resolved.clone();
+        let mut failed_clients: Vec<String> = Vec::new();
+        for attempt in 1..=3 {
+            wait_until_ms(current.available_at_ms).await;
+            let total_size = if current.total_size > 0 {
+                current.total_size
+            } else {
+                extract_clen_from_url(&current.url)
+            };
+
+            if total_size == 0 || total_size <= 512 * 1024 {
+                let range = if total_size > 0 {
+                    Some(format!("bytes=0-{}", total_size - 1))
+                } else {
+                    None
+                };
+                let res = self
+                    .fetch_upstream_with_retry(&current, range.as_deref())
+                    .await
+                    .map_err(|e| e.message)?;
+                if res.status().as_u16() == 403 && attempt < 3 {
+                    self.innertube.mark_client_download_403(&current.client_used);
+                    if !current.client_used.is_empty() && !failed_clients.contains(&current.client_used) {
+                        failed_clients.push(current.client_used.clone());
+                    }
+                    let excl: Vec<&str> = failed_clients.iter().map(String::as_str).collect();
+                    let bypass_fast = current.client_used == "ytdlp" || current.client_used.is_empty();
+                    current = self
+                        .resolve_audio_internal(
+                            &current.original_id,
+                            preferred_codec,
+                            format_pref,
+                            hint,
+                            true,
+                            bypass_fast,
+                            &excl,
+                            true,
+                        )
+                        .await
+                        .map_err(|e| e.message)?;
+                    continue;
+                }
+                if !res.status().is_success() {
+                    return Err(format!("Upstream HTTP {}", res.status()));
+                }
+                let bytes = res
+                    .bytes()
+                    .await
+                    .map_err(|e| format!("Stream read: {e}"))?;
+                return Ok(bytes.to_vec());
+            }
+
+            let chunk_size = (total_size / CONCURRENCY as u64).clamp(256 * 1024, 512 * 1024);
+            let mut chunks = Vec::new();
+            let mut start = 0u64;
+            while start < total_size {
+                let end = (start + chunk_size - 1).min(total_size - 1);
+                chunks.push((start, end));
+                start += chunk_size;
+            }
+
+            let num_chunks = chunks.len();
+            let slot_buffers: Arc<Vec<StdMutex<Option<Bytes>>>> =
+                Arc::new((0..num_chunks).map(|_| StdMutex::new(None)).collect());
+            let shared_chunks = Arc::new(chunks);
+            let cursor = Arc::new(AtomicUsize::new(0));
+            let saw_403 = Arc::new(AtomicBool::new(false));
+            let workers_n = num_chunks.min(CONCURRENCY);
+
+            let mut workers = Vec::with_capacity(workers_n);
+            for _ in 0..workers_n {
+                let http = self.http.clone();
+                let url = current.url.clone();
+                let headers = current.headers.clone();
+                let sb = slot_buffers.clone();
+                let sc = shared_chunks.clone();
+                let cur = cursor.clone();
+                let flag_403 = saw_403.clone();
+
+                workers.push(tokio::spawn(async move {
+                    loop {
+                        if flag_403.load(Ordering::Relaxed) {
+                            return Err("Upstream HTTP 403".to_string());
+                        }
+                        let idx = cur.fetch_add(1, Ordering::Relaxed);
+                        if idx >= sc.len() {
+                            break;
+                        }
+                        let (s, e) = sc[idx];
+                        let mut req = http.get(&url).timeout(Duration::from_secs(15));
+                        for (k, v) in &headers {
+                            req = req.header(k, v);
+                        }
+                        req = req.header(header::RANGE, format!("bytes={s}-{e}"));
+                        let res = req.send().await.map_err(|err| format!("Chunk fetch: {err}"))?;
+                        if res.status().as_u16() == 403 {
+                            flag_403.store(true, Ordering::Relaxed);
+                            return Err("Upstream HTTP 403".to_string());
+                        }
+                        if !res.status().is_success() {
+                            return Err(format!("Upstream HTTP {}", res.status()));
+                        }
+                        let bytes = res.bytes().await.map_err(|err| format!("Chunk bytes: {err}"))?;
+                        *sb[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes);
+                    }
+                    Ok::<(), String>(())
+                }));
+            }
+
+            let mut batch_err: Option<String> = None;
+            for w in workers {
+                match w.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        if batch_err.is_none() {
+                            batch_err = Some(e);
+                        }
+                    }
+                    Err(e) => {
+                        if batch_err.is_none() {
+                            batch_err = Some(format!("Join error: {e}"));
+                        }
+                    }
+                }
+            }
+
+            if let Some(err) = batch_err {
+                if attempt < 3 && err == "Upstream HTTP 403" {
+                    self.innertube.mark_client_download_403(&current.client_used);
+                    if !current.client_used.is_empty() && !failed_clients.contains(&current.client_used) {
+                        failed_clients.push(current.client_used.clone());
+                    }
+                    let excl: Vec<&str> = failed_clients.iter().map(String::as_str).collect();
+                    let bypass_fast = current.client_used == "ytdlp" || current.client_used.is_empty();
+                    current = self
+                        .resolve_audio_internal(
+                            &current.original_id,
+                            preferred_codec,
+                            format_pref,
+                            hint,
+                            true,
+                            bypass_fast,
+                            &excl,
+                            true,
+                        )
+                        .await
+                        .map_err(|e| e.message)?;
+                    continue;
+                }
+                return Err(err);
+            }
+
+            let mut out = Vec::with_capacity(total_size as usize);
+            for slot in slot_buffers.iter() {
+                if let Some(b) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    out.extend_from_slice(&b);
+                }
+            }
+            return Ok(out);
+        }
+
+        Err("Parallel download retries exhausted".to_string())
+    }
+
+    async fn start_progressive_download(
+        self: &Arc<Self>,
+        resolved: ResolvedAudio,
+        preferred_codec: String,
+        format_pref: String,
+        hint: TrackHint,
+        needs_remux: bool,
+    ) -> Arc<ProgressiveState> {
+        let final_path = self.audio_disk_cache.file_path(&resolved.cache_filename);
+        {
+            let guard = self
+                .active_downloads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ActiveDownloadEntry::Progressive(existing)) = guard.get(&final_path) {
+                if existing.error.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+                    return existing.clone();
+                }
+            }
+        }
+
+        let part_path = PathBuf::from(format!("{}.{}.part", final_path.display(), now_ms()));
+        let (progress_tx, _) = watch::channel((0u64, false, None));
+        let state = Arc::new(ProgressiveState {
+            final_path: final_path.clone(),
+            part_path: part_path.clone(),
+            needs_remux,
+            remux_done: AtomicBool::new(!needs_remux),
+            total_size: AtomicU64::new(resolved.total_size),
+            downloaded_bytes: AtomicU64::new(0),
+            done: AtomicBool::new(false),
+            active_readers: AtomicUsize::new(0),
+            error: StdMutex::new(None),
+            mem_buf: StdMutex::new(Some(Vec::with_capacity(
+                (resolved.total_size as usize).min(256 * 1024),
+            ))),
+            progress_tx,
+        });
+
+        {
+            let mut guard = self
+                .active_downloads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.insert(
+                final_path.clone(),
+                ActiveDownloadEntry::Progressive(state.clone()),
+            );
+        }
+
+        let pipeline = self.clone();
+        let st = state.clone();
+        tokio::spawn(async move {
+            let mut current = resolved;
+            let mut failed_clients: Vec<String> = Vec::new();
+            for attempt in 1..=3 {
+                let run_res: Result<(), String> = async {
+                    let mut total_size = current.total_size;
+                    if total_size == 0 {
+                        total_size = extract_clen_from_url(&current.url);
+                    }
+                    let head_limit = if total_size > 512 * 1024 {
+                        64 * 1024
+                    } else {
+                        0
+                    };
+                    let first_range = if head_limit > 0 {
+                        Some(format!("bytes=0-{}", head_limit - 1))
+                    } else if total_size > 0 {
+                        Some(format!("bytes=0-{}", total_size - 1))
+                    } else {
+                        None
+                    };
+
+                    let head_res = pipeline
+                        .fetch_upstream_with_retry(&current, first_range.as_deref())
+                        .await
+                        .map_err(|e| e.message)?;
+
+                    if head_res.status().as_u16() == 403 {
+                        return Err("Upstream HTTP 403".to_string());
+                    }
+                    if !head_res.status().is_success() {
+                        return Err(format!("Upstream HTTP {}", head_res.status()));
+                    }
+
+                    if st.total_size.load(Ordering::Relaxed) == 0 {
+                        let parsed_len = head_res
+                            .headers()
+                            .get(header::CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|cr| cr.rsplit('/').next())
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .or_else(|| {
+                                head_res
+                                    .headers()
+                                    .get(header::CONTENT_LENGTH)
+                                    .and_then(|v| v.to_str().ok())
+                                    .and_then(|s| s.parse::<u64>().ok())
+                            })
+                            .unwrap_or(0);
+                        if parsed_len > 0 {
+                            st.total_size.store(parsed_len, Ordering::Relaxed);
+                        }
+                    }
+
+                    let mut file = tokio::fs::File::create(&st.part_path)
+                        .await
+                        .map_err(|e| format!("Create part file: {e}"))?;
+                    let mut head_stream = head_res.bytes_stream();
+                    use futures::StreamExt;
+                    while let Some(chunk_res) = head_stream.next().await {
+                        let chunk = chunk_res.map_err(|e| format!("Head read: {e}"))?;
+                        // Commit to RAM buffer + wake streaming reader BEFORE disk I/O
+                        {
+                            let mut mem = st.mem_buf.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(buf) = mem.as_mut() {
+                                buf.extend_from_slice(&chunk);
+                            }
+                        }
+                        let now_bytes = st
+                            .downloaded_bytes
+                            .fetch_add(chunk.len() as u64, Ordering::Relaxed)
+                            + chunk.len() as u64;
+                        let _ = st.progress_tx.send((now_bytes, false, None));
+                        file.write_all(&chunk)
+                            .await
+                            .map_err(|e| format!("Part write: {e}"))?;
+                    }
+
+                    let known_total = st.total_size.load(Ordering::Relaxed);
+                    let downloaded_so_far = st.downloaded_bytes.load(Ordering::Relaxed);
+                    if head_limit > 0 && known_total > downloaded_so_far {
+                        let chunk_size = 512 * 1024u64;
+                        let mut ranges = Vec::new();
+                        let mut s = downloaded_so_far;
+                        while s < known_total {
+                            let e = (s + chunk_size - 1).min(known_total - 1);
+                            ranges.push((s, e));
+                            s += chunk_size;
+                        }
+
+                        let ready_chunks: Arc<Mutex<HashMap<usize, Bytes>>> =
+                            Arc::new(Mutex::new(HashMap::new()));
+                        let next_to_fetch = Arc::new(AtomicUsize::new(0));
+                        let next_to_commit = Arc::new(AtomicUsize::new(0));
+                        let commit_lock = Arc::new(Mutex::new(()));
+                        let shared_file = Arc::new(Mutex::new(file));
+                        let shared_ranges = Arc::new(ranges);
+                        let workers_n = shared_ranges.len().min(5);
+
+                        let mut workers = Vec::with_capacity(workers_n);
+                        for _ in 0..workers_n {
+                            let http = pipeline.http.clone();
+                            let url = current.url.clone();
+                            let headers = current.headers.clone();
+                            let sr = shared_ranges.clone();
+                            let rc = ready_chunks.clone();
+                            let ntf = next_to_fetch.clone();
+                            let ntc = next_to_commit.clone();
+                            let cl = commit_lock.clone();
+                            let sf = shared_file.clone();
+                            let st_ref = st.clone();
+
+                            workers.push(tokio::spawn(async move {
+                                loop {
+                                    let idx = ntf.fetch_add(1, Ordering::Relaxed);
+                                    if idx >= sr.len() {
+                                        break;
+                                    }
+                                    let (rs, re) = sr[idx];
+                                    let mut req = http.get(&url).timeout(Duration::from_secs(15));
+                                    for (k, v) in &headers {
+                                        req = req.header(k, v);
+                                    }
+                                    req = req.header(header::RANGE, format!("bytes={rs}-{re}"));
+                                    let res = req.send().await.map_err(|e| format!("Range chunk: {e}"))?;
+                                    if res.status().as_u16() == 403 {
+                                        return Err("Upstream HTTP 403".to_string());
+                                    }
+                                    if !res.status().is_success() {
+                                        return Err(format!("Upstream HTTP {}", res.status()));
+                                    }
+                                    let bytes = res
+                                        .bytes()
+                                        .await
+                                        .map_err(|e| format!("Range bytes: {e}"))?;
+                                    {
+                                        let mut map = rc.lock().await;
+                                        map.insert(idx, bytes);
+                                    }
+
+                                    // Commit sequential chunks to RAM buffer + disk file
+                                    let _commit_guard = cl.lock().await;
+                                    loop {
+                                        let target_idx = ntc.load(Ordering::Relaxed);
+                                        let maybe_buf = {
+                                            let mut map = rc.lock().await;
+                                            map.remove(&target_idx)
+                                        };
+                                        let Some(buf) = maybe_buf else {
+                                            break;
+                                        };
+                                        {
+                                            let mut mem = st_ref.mem_buf.lock().unwrap_or_else(|e| e.into_inner());
+                                            if let Some(mem_vec) = mem.as_mut() {
+                                                mem_vec.extend_from_slice(&buf);
+                                            }
+                                        }
+                                        let now_b = st_ref
+                                            .downloaded_bytes
+                                            .fetch_add(buf.len() as u64, Ordering::Relaxed)
+                                            + buf.len() as u64;
+                                        let _ = st_ref.progress_tx.send((now_b, false, None));
+                                        ntc.fetch_add(1, Ordering::Relaxed);
+                                        {
+                                            let mut fh = sf.lock().await;
+                                            fh.write_all(&buf)
+                                                .await
+                                                .map_err(|e| format!("Part write: {e}"))?;
+                                        }
+                                    }
+                                }
+                                Ok::<(), String>(())
+                            }));
+                        }
+
+                        let mut batch_err: Option<String> = None;
+                        for w in workers {
+                            match w.await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => {
+                                    if batch_err.is_none() {
+                                        batch_err = Some(e);
+                                    }
+                                }
+                                Err(e) => {
+                                    if batch_err.is_none() {
+                                        batch_err = Some(format!("Worker join: {e}"));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(err) = batch_err {
+                            drop(shared_file);
+                            return Err(err);
+                        }
+                        {
+                            let mut fh = shared_file.lock().await;
+                            fh.flush().await.map_err(|e| format!("Final flush: {e}"))?;
+                        }
+                        drop(shared_file);
+                    } else {
+                        file.flush().await.map_err(|e| format!("Final flush: {e}"))?;
+                        drop(file);
+                    }
+
+                    if st.needs_remux {
+                        let final_bytes = st.downloaded_bytes.load(Ordering::Relaxed);
+                        st.total_size.store(final_bytes, Ordering::Relaxed);
+                        st.done.store(true, Ordering::Release);
+                        let _ = st.progress_tx.send((final_bytes, true, None));
+
+                        if let Some(ff_path) =
+                            pipeline.sidecars.binaries.read().await.ffmpeg_path.clone()
+                        {
+                            let fast_part =
+                                PathBuf::from(format!("{}.{}.fast.m4a", st.final_path.display(), now_ms()));
+                            if remux_to_faststart_m4a(&ff_path, &st.part_path, &fast_part)
+                                .await
+                                .is_ok()
+                            {
+                                let _ = rename_part_to_final(&fast_part, &st.final_path).await;
+                            } else {
+                                let _ = tokio::fs::remove_file(&fast_part).await;
+                            }
+                        }
+                        st.remux_done.store(true, Ordering::Release);
+                        pipeline
+                            .verified_cache_meta
+                            .delete(&st.final_path.to_string_lossy());
+                        maybe_cleanup_progressive_artifacts(&st);
+                    } else {
+                        rename_part_to_final(&st.part_path, &st.final_path).await?;
+                        pipeline
+                            .verified_cache_meta
+                            .delete(&st.final_path.to_string_lossy());
+                        let final_bytes = st.downloaded_bytes.load(Ordering::Relaxed);
+                        st.total_size.store(final_bytes, Ordering::Relaxed);
+                        st.done.store(true, Ordering::Release);
+                        let _ = st.progress_tx.send((final_bytes, true, None));
+                        maybe_cleanup_progressive_artifacts(&st);
+                    }
+                    let cache = pipeline.audio_disk_cache.clone();
+                    tokio::spawn(async move { cache.prune_if_needed().await });
+                    Ok(())
+                }
+                .await;
+
+                match run_res {
+                    Ok(()) => break,
+                    Err(err) => {
+                        let _ = tokio::fs::remove_file(&st.part_path).await;
+                        if attempt < 3 && err == "Upstream HTTP 403" {
+                            pipeline.innertube.mark_client_download_403(&current.client_used);
+                            if !current.client_used.is_empty()
+                                && !failed_clients.contains(&current.client_used)
+                            {
+                                failed_clients.push(current.client_used.clone());
+                            }
+                            let excl: Vec<&str> = failed_clients.iter().map(String::as_str).collect();
+                            let bypass_fast =
+                                current.client_used == "ytdlp" || current.client_used.is_empty();
+                            st.downloaded_bytes.store(0, Ordering::Relaxed);
+                            {
+                                let mut mem = st.mem_buf.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(buf) = mem.as_mut() {
+                                    buf.clear();
+                                }
+                            }
+                            if let Ok(refreshed) = pipeline
+                                .resolve_audio_internal(
+                                    &current.original_id,
+                                    &preferred_codec,
+                                    &format_pref,
+                                    &hint,
+                                    true,
+                                    bypass_fast,
+                                    &excl,
+                                    true,
+                                )
+                                .await
+                            {
+                                current = refreshed;
+                                continue;
+                            }
+                        }
+                        *st.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err.clone());
+                        let b = st.downloaded_bytes.load(Ordering::Relaxed);
+                        let _ = st.progress_tx.send((b, false, Some(err)));
+                        break;
+                    }
+                }
+            }
+
+            {
+                let mut guard = pipeline
+                    .active_downloads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(ActiveDownloadEntry::Progressive(active)) = guard.get(&st.final_path) {
+                    if Arc::ptr_eq(active, &st) {
+                        guard.remove(&st.final_path);
+                    }
+                }
+            }
+            pipeline.process_prefetch_queue();
+        });
+
+        state
+    }
+
+    pub fn prefetch_track(
+        self: &Arc<Self>,
+        video_id: &str,
+        format_pref: &str,
+        user_agent: &str,
+        hint: TrackHint,
+        mode: PrefetchMode,
+    ) -> bool {
+        if !is_valid_video_id(video_id) {
+            return false;
+        }
+        let preferred_codec = detect_preferred_codec(format_pref, user_agent);
+        if self
+            .find_disk_cached_by_video_id(video_id, preferred_codec, format_pref)
+            .is_some()
+        {
+            return true;
+        }
+
+        let mode_label = match mode {
+            PrefetchMode::Full => "full",
+            PrefetchMode::Resolve => "resolve",
+        };
+        let key = format!("{mode_label}:{video_id}:{preferred_codec}");
+        {
+            let seen = self.prefetch_seen.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.contains(&key) {
+                return true;
+            }
+        }
+
+        let mode_bucket = if format_pref == "turbo" { "turbo" } else { "std" };
+        if let Some(existing) = self
+            .resolved_cache
+            .get(&format!("{video_id}:{preferred_codec}:{mode_bucket}"))
+        {
+            if mode == PrefetchMode::Resolve
+                || self.find_existing_cached_file(&existing, format_pref).is_some()
+            {
+                return true;
+            }
+        }
+
+        {
+            let mut q = self.prefetch_queue.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() > 20 {
+                return false;
+            }
+            let mut seen = self.prefetch_seen.lock().unwrap_or_else(|e| e.into_inner());
+            seen.insert(key);
+            q.push_back(PrefetchItem {
+                video_id: video_id.to_string(),
+                preferred_codec: preferred_codec.to_string(),
+                format_pref: format_pref.to_string(),
+                hint,
+                mode,
+            });
+        }
+
+        self.process_prefetch_queue();
+        true
+    }
+
+    fn process_prefetch_queue(self: &Arc<Self>) {
+        loop {
+            if self.active_prefetches.load(Ordering::Relaxed) >= PREFETCH_CONCURRENCY {
+                return;
+            }
+            // Never contend with active foreground playback extraction or downloading
+            let foreground_busy = {
+                let resolves_busy = !self
+                    .inflight_resolves
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty();
+                let downloads_busy = !self
+                    .active_downloads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty();
+                resolves_busy || downloads_busy
+            };
+            if foreground_busy {
+                return;
+            }
+            let next_item = {
+                let mut q = self.prefetch_queue.lock().unwrap_or_else(|e| e.into_inner());
+                q.pop_front()
+            };
+            let Some(item) = next_item else {
+                return;
+            };
+
+            let pipeline = self.clone();
+            self.active_prefetches.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                // Re-check foreground busy state inside task before fetching
+                let busy = {
+                    let resolves_busy = !pipeline
+                        .inflight_resolves
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty();
+                    let downloads_busy = !pipeline
+                        .active_downloads
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty();
+                    resolves_busy || downloads_busy
+                };
+                if busy {
+                    let mut q = pipeline
+                        .prefetch_queue
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    q.push_front(item);
+                    pipeline.active_prefetches.fetch_sub(1, Ordering::Relaxed);
+                    return;
+                }
+
+                let mode_label = match item.mode {
+                    PrefetchMode::Full => "full",
+                    PrefetchMode::Resolve => "resolve",
+                };
+                let seen_key = format!(
+                    "{mode_label}:{}:{}",
+                    item.video_id, item.preferred_codec
+                );
+
+                let resolve_res = if item.mode == PrefetchMode::Resolve {
+                    pipeline
+                        .resolve_audio_fast_only(
+                            &item.video_id,
+                            &item.preferred_codec,
+                            &item.format_pref,
+                            &item.hint,
+                        )
+                        .await
+                } else {
+                    pipeline
+                        .resolve_audio(
+                            &item.video_id,
+                            &item.preferred_codec,
+                            &item.format_pref,
+                            &item.hint,
+                            false,
+                        )
+                        .await
+                };
+
+                if let Ok(resolved) = resolve_res {
+                    let ffmpeg_available =
+                        pipeline.sidecars.binaries.read().await.ffmpeg_path.is_some();
+                    let use_fast_hls = should_use_fast_hls(
+                        &resolved,
+                        &item.format_pref,
+                        &item.preferred_codec,
+                        ffmpeg_available,
+                    );
+                    if item.mode == PrefetchMode::Full
+                        && pipeline
+                            .find_existing_cached_file(&resolved, &item.format_pref)
+                            .is_none()
+                    {
+                        if use_fast_hls {
+                            let _ = pipeline.download_fast_hls_to_cache(&resolved).await;
+                        } else if resolved.ext == "m4a"
+                            && ffmpeg_available
+                            && resolved.total_size > 0
+                            && resolved.total_size <= MAX_M4A_REMUX_BYTES
+                        {
+                            let _ = pipeline
+                                .download_and_remux_m4a(
+                                    &resolved,
+                                    &item.preferred_codec,
+                                    &item.format_pref,
+                                    &item.hint,
+                                )
+                                .await;
+                        } else if resolved.ext != "m4a"
+                            && resolved.total_size > 0
+                            && resolved.total_size <= PROGRESSIVE_CACHE_THRESHOLD_BYTES
+                        {
+                            let state = pipeline
+                                .start_progressive_download(
+                                    resolved,
+                                    item.preferred_codec.clone(),
+                                    item.format_pref.clone(),
+                                    item.hint.clone(),
+                                    false,
+                                )
+                                .await;
+                            let mut rx = state.progress_tx.subscribe();
+                            loop {
+                                let (_, done, err) = rx.borrow_and_update().clone();
+                                if done || err.is_some() {
+                                    break;
+                                }
+                                if rx.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    pipeline
+                        .telemetry
+                        .prefetched_count
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+
+                {
+                    let mut seen = pipeline
+                        .prefetch_seen
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    seen.remove(&seen_key);
+                }
+                pipeline.active_prefetches.fetch_sub(1, Ordering::Relaxed);
+                pipeline.process_prefetch_queue();
+            });
+        }
+    }
+
+    pub async fn ensure_audio_file_for_mp3(
+        self: &Arc<Self>,
+        video_id: &str,
+        hint: &TrackHint,
+    ) -> Result<(PathBuf, ResolvedAudio, bool), StreamError> {
+        if let Some(hit) = self.find_disk_cached_by_video_id(video_id, "opus", "auto") {
+            let resolved = self
+                .resolved_cache
+                .get(&format!("{video_id}:opus:std"))
+                .unwrap_or_else(|| ResolvedAudio {
+                    original_id: video_id.to_string(),
+                    resolved_id: hit.resolved_id.clone(),
+                    used_fallback: false,
+                    title: hint.title.clone().unwrap_or_default(),
+                    artist: hint.artist.clone().unwrap_or_default(),
+                    album: String::new(),
+                    duration: hint.duration_seconds.unwrap_or(0),
+                    thumbnail: String::new(),
+                    format_id: String::new(),
+                    ext: String::new(),
+                    acodec: hit.acodec.clone(),
+                    abr: hit.abr,
+                    asr: 48000,
+                    mime_type: hit.mime_type.clone(),
+                    total_size: hit.size,
+                    url: String::new(),
+                    headers: HashMap::new(),
+                    available_at_ms: 0,
+                    expires_at_ms: 0,
+                    cache_filename: String::new(),
+                    hls: None,
+                    client_used: String::new(),
+                });
+            return Ok((hit.file_path, resolved, false));
+        }
+
+        let resolved = self
+            .resolve_audio(video_id, "opus", "auto", hint, false)
+            .await?;
+        if let Some(existing) = self.find_existing_cached_file(&resolved, "auto") {
+            self.audio_disk_cache.touch(&existing.file_path).await;
+            return Ok((existing.file_path, resolved, false));
+        }
+
+        if resolved.hls.is_some()
+            && resolved.available_at_ms.saturating_sub(now_ms()) > 1500
+            && (resolved.duration == 0 || resolved.duration <= 1500)
+        {
+            if let Ok(hls_file) = self.download_fast_hls_to_cache(&resolved).await {
+                return Ok((hls_file, resolved, false));
+            }
+        }
+
+        if resolved.total_size > 0 && resolved.total_size <= PROGRESSIVE_CACHE_THRESHOLD_BYTES {
+            let state = self
+                .start_progressive_download(
+                    resolved.clone(),
+                    "opus".to_string(),
+                    "auto".to_string(),
+                    hint.clone(),
+                    false,
+                )
+                .await;
+            let mut rx = state.progress_tx.subscribe();
+            loop {
+                let (_, done, err) = rx.borrow_and_update().clone();
+                if done {
+                    return Ok((state.final_path.clone(), resolved, false));
+                }
+                if let Some(msg) = err {
+                    return Err(StreamError::internal(msg));
+                }
+                if rx.changed().await.is_err() {
+                    return Err(StreamError::internal("Download aborted"));
+                }
+            }
+        }
+
+        let temp_path = self.cfg.audio_cache_dir.join(format!(
+            "mp3src_{}_{}.{}",
+            sanitize_token(&resolved.resolved_id, "src"),
+            now_ms(),
+            sanitize_token(&resolved.ext, "webm")
+        ));
+        let upstream = self.fetch_upstream_with_retry(&resolved, None).await?;
+        if !upstream.status().is_success() {
+            return Err(StreamError::internal(format!(
+                "Failed to fetch source audio (HTTP {})",
+                upstream.status()
+            )));
+        }
+        let mut file = tokio::fs::File::create(&temp_path)
+            .await
+            .map_err(|e| StreamError::internal(format!("Create temp audio: {e}")))?;
+        let mut bs = upstream.bytes_stream();
+        use futures::StreamExt;
+        while let Some(chunk_res) = bs.next().await {
+            let chunk = chunk_res
+                .map_err(|e| StreamError::internal(format!("Source audio read: {e}")))?;
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| StreamError::internal(format!("Temp audio write: {e}")))?;
+        }
+        file.flush()
+            .await
+            .map_err(|e| StreamError::internal(format!("Temp audio flush: {e}")))?;
+
+        Ok((temp_path, resolved, true))
+    }
+
+    pub async fn clear_audio_cache(&self) -> ClearCacheStats {
+        self.resolved_cache.clear();
+        self.fallback_id_map.clear();
+        self.verified_cache_meta.clear();
+        {
+            self.last_touch_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.prefetch_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.prefetch_seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+
+        let mut exclude_paths = HashSet::new();
+        {
+            let guard = self
+                .active_downloads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (final_path, entry) in guard.iter() {
+                exclude_paths.insert(final_path.clone());
+                if let ActiveDownloadEntry::Progressive(st) = entry {
+                    exclude_paths.insert(st.part_path.clone());
+                }
+            }
+        }
+        self.audio_disk_cache.clear_all(&exclude_paths).await
+    }
+
+    pub async fn get_stats(&self) -> PipelineStats {
+        let audio_disk_cache = self.audio_disk_cache.get_stats().await;
+        let last_streams: Vec<StreamLogEntry> = self
+            .telemetry
+            .last_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        let prefetch_queue_length = self
+            .prefetch_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        let active_downloads = self
+            .active_downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+
+        PipelineStats {
+            cache_hits: self.telemetry.cache_hits.load(Ordering::Relaxed),
+            cache_misses: self.telemetry.cache_misses.load(Ordering::Relaxed),
+            fast_hls_count: self.telemetry.fast_hls_count.load(Ordering::Relaxed),
+            fast_seek_bypass_count: self.telemetry.fast_seek_bypass_count.load(Ordering::Relaxed),
+            prefetched_count: self.telemetry.prefetched_count.load(Ordering::Relaxed),
+            fallbacks_used: self.telemetry.fallbacks_used.load(Ordering::Relaxed),
+            bytes_streamed: self.telemetry.bytes_streamed.load(Ordering::Relaxed),
+            active_streams: self.telemetry.active_streams.load(Ordering::Relaxed),
+            last_streams,
+            prefetch_queue_length,
+            active_prefetches: self.active_prefetches.load(Ordering::Relaxed),
+            active_downloads,
+            worker_running: self.ytdlp.is_ready().await,
+            resolved_cache: self.resolved_cache.stats(),
+            audio_disk_cache,
+        }
+    }
+
+    fn maybe_touch_disk_cache(&self, file_path: &Path) {
+        let now = now_ms();
+        let should_touch = {
+            let mut guard = self.last_touch_at.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = guard.get(file_path).copied().unwrap_or(0);
+            if now.saturating_sub(prev) > 60_000 {
+                guard.insert(file_path.to_path_buf(), now);
+                true
+            } else {
+                false
+            }
+        };
+        if should_touch {
+            let cache = self.audio_disk_cache.clone();
+            let owned = file_path.to_path_buf();
+            tokio::spawn(async move {
+                cache.touch(&owned).await;
+            });
+        }
+    }
+}
+
+fn mode_hint_response(mode: &str) -> Response {
+    let mut headers = HeaderMap::new();
+    set_custom_header(&mut headers, "x-mymuse-mode", mode);
+    set_header(&mut headers, header::CACHE_CONTROL, "no-store");
+    (StatusCode::NO_CONTENT, headers, Body::empty()).into_response()
+}
+
+fn mse_codec_mime(acodec: &str) -> String {
+    let trimmed = acodec.trim();
+    if trimmed.starts_with("mp4a.") {
+        format!("audio/mp4; codecs=\"{trimmed}\"")
+    } else {
+        "audio/mp4; codecs=\"mp4a.40.2\"".to_string()
+    }
+}
+
+async fn wait_for_first_bytes(state: &Arc<ProgressiveState>) -> Result<(), String> {
+    let mut rx = state.progress_tx.subscribe();
+    let res = timeout(Duration::from_secs(15), async {
+        loop {
+            let (bytes, done, err) = rx.borrow_and_update().clone();
+            if let Some(msg) = err {
+                return Err(msg);
+            }
+            if bytes > 0 {
+                return Ok(());
+            }
+            if done {
+                return Err("Upstream returned empty stream".to_string());
+            }
+            if rx.changed().await.is_err() {
+                return Err("Progressive download aborted".to_string());
+            }
+        }
+    })
+    .await;
+
+    match res {
+        Ok(inner) => inner,
+        Err(_) => Err("Timed out waiting for initial audio bytes".to_string()),
+    }
+}
+
+fn maybe_cleanup_progressive_artifacts(state: &Arc<ProgressiveState>) {
+    if state.done.load(Ordering::Acquire) && state.active_readers.load(Ordering::Acquire) == 0 {
+        *state.mem_buf.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if state.needs_remux && state.remux_done.load(Ordering::Acquire) {
+            let part = state.part_path.clone();
+            tokio::spawn(async move {
+                let _ = tokio::fs::remove_file(&part).await;
+            });
+        }
+    }
+}
+
+fn create_tailing_stream(
+    state: Arc<ProgressiveState>,
+    start: u64,
+    end: u64,
+    telemetry: Arc<TelemetryState>,
+    guard: ActiveStreamGuard,
+) -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    struct TailCtx {
+        state: Arc<ProgressiveState>,
+        rx: watch::Receiver<(u64, bool, Option<String>)>,
+        cursor: u64,
+        end: u64,
+        file: Option<(tokio::fs::File, bool)>,
+        telemetry: Arc<TelemetryState>,
+        _guard: ActiveStreamGuard,
+    }
+
+    impl Drop for TailCtx {
+        fn drop(&mut self) {
+            self.state.active_readers.fetch_sub(1, Ordering::AcqRel);
+            maybe_cleanup_progressive_artifacts(&self.state);
+        }
+    }
+
+    state.active_readers.fetch_add(1, Ordering::AcqRel);
+    let rx = state.progress_tx.subscribe();
+    let ctx = TailCtx {
+        state,
+        rx,
+        cursor: start,
+        end,
+        file: None,
+        telemetry,
+        _guard: guard,
+    };
+
+    stream::unfold(Some(ctx), |opt_ctx| async move {
+        let mut ctx = opt_ctx?;
+        loop {
+            if ctx.cursor > ctx.end {
+                return None;
+            }
+
+            let (avail, done, err) = ctx.rx.borrow_and_update().clone();
+            if let Some(msg) = err {
+                return Some((
+                    Err(std::io::Error::new(std::io::ErrorKind::Other, msg)),
+                    None,
+                ));
+            }
+
+            if avail > ctx.cursor {
+                // Fast RAM-backed read while download is live
+                let ram_slice: Option<Bytes> = {
+                    let mem_guard = ctx.state.mem_buf.lock().unwrap_or_else(|e| e.into_inner());
+                    mem_guard.as_ref().and_then(|buf| {
+                        let start = ctx.cursor as usize;
+                        if start < buf.len() {
+                            let remaining = (ctx.end - ctx.cursor + 1) as usize;
+                            let end = (start + remaining.min(128 * 1024)).min(buf.len());
+                            Some(Bytes::copy_from_slice(&buf[start..end]))
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some(chunk) = ram_slice {
+                    let n = chunk.len() as u64;
+                    ctx.cursor += n;
+                    ctx.telemetry.bytes_streamed.fetch_add(n, Ordering::Relaxed);
+                    return Some((Ok(chunk), Some(ctx)));
+                }
+
+                let need_reopen = match &ctx.file {
+                    None => true,
+                    Some((_, is_final)) => !ctx.state.needs_remux && done && !*is_final,
+                };
+                if need_reopen {
+                    ctx.file = None;
+                    if ctx.state.needs_remux {
+                        // When remuxing to faststart M4A for cache, preserve exact fMP4 offsets via part_path
+                        if let Ok(fh) = open_shared_reader(&ctx.state.part_path).await {
+                            ctx.file = Some((fh, false));
+                        } else {
+                            return Some((
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::NotFound,
+                                    "Progressive file unavailable",
+                                )),
+                                None,
+                            ));
+                        }
+                    } else {
+                        let prefer_final = done || ctx.state.final_path.exists();
+                        let primary = if prefer_final {
+                            &ctx.state.final_path
+                        } else {
+                            &ctx.state.part_path
+                        };
+                        let secondary = if prefer_final {
+                            &ctx.state.part_path
+                        } else {
+                            &ctx.state.final_path
+                        };
+                        if let Ok(fh) = open_shared_reader(primary).await {
+                            ctx.file = Some((fh, primary == &ctx.state.final_path));
+                        } else if let Ok(fh) = open_shared_reader(secondary).await {
+                            ctx.file = Some((fh, secondary == &ctx.state.final_path));
+                        } else {
+                            return Some((
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::NotFound,
+                                    "Progressive file unavailable",
+                                )),
+                                None,
+                            ));
+                        }
+                    }
+                }
+
+                let available = avail - ctx.cursor;
+                let remaining = ctx.end - ctx.cursor + 1;
+                let to_read = available.min(remaining).min(128 * 1024) as usize;
+                let mut buf = vec![0u8; to_read];
+
+                if let Some((fh, _)) = ctx.file.as_mut() {
+                    if let Err(e) = fh.seek(std::io::SeekFrom::Start(ctx.cursor)).await {
+                        return Some((Err(e), None));
+                    }
+                    match fh.read(&mut buf).await {
+                        Ok(0) => {
+                            if !done {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        }
+                        Ok(n) => {
+                            buf.truncate(n);
+                            ctx.cursor += n as u64;
+                            ctx.telemetry
+                                .bytes_streamed
+                                .fetch_add(n as u64, Ordering::Relaxed);
+                            return Some((Ok(Bytes::from(buf)), Some(ctx)));
+                        }
+                        Err(e) => return Some((Err(e), None)),
+                    }
+                }
+            }
+
+            if done {
+                return None;
+            }
+            if ctx.rx.changed().await.is_err() {
+                return None;
+            }
+        }
+    })
+}
+
+async fn open_shared_reader(path: &Path) -> std::io::Result<tokio::fs::File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let owned = path.to_path_buf();
+        let std_file = tokio::task::spawn_blocking(move || {
+            // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE allows atomic rename while streaming
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0x0000_0001 | 0x0000_0002 | 0x0000_0004)
+                .open(owned)
+        })
+        .await
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))??;
+        Ok(tokio::fs::File::from_std(std_file))
+    }
+    #[cfg(not(windows))]
+    {
+        tokio::fs::File::open(path).await
+    }
+}
+
+async fn rename_part_to_final(part_path: &Path, final_path: &Path) -> Result<(), String> {
+    if tokio::fs::rename(part_path, final_path).await.is_ok() {
+        return Ok(());
+    }
+    // Fallback copy+remove in case cross-handle sharing prevented direct rename
+    tokio::fs::copy(part_path, final_path)
+        .await
+        .map_err(|e| format!("Final copy failed: {e}"))?;
+    let _ = tokio::fs::remove_file(part_path).await;
+    Ok(())
+}
+
+async fn fetch_segment_with_retry(
+    http: &Client,
+    url: &str,
+    headers: &HashMap<String, String>,
+) -> Result<Bytes, String> {
+    let mut last_err = String::from("HLS segment failed");
+    for _ in 0..2 {
+        let mut req = http.get(url).timeout(Duration::from_secs(10));
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        match req.send().await {
+            Ok(res) if res.status().is_success() => match res.bytes().await {
+                Ok(b) => return Ok(b),
+                Err(e) => last_err = format!("HLS segment bytes: {e}"),
+            },
+            Ok(res) => last_err = format!("HLS segment HTTP {}", res.status()),
+            Err(e) => last_err = format!("HLS segment fetch: {e}"),
+        }
+    }
+    Err(last_err)
+}
+
+async fn remux_to_faststart_m4a(
+    ffmpeg_path: &Path,
+    input_path: &Path,
+    output_path: &Path,
+) -> Result<(), String> {
+    let mut cmd = tokio::process::Command::new(ffmpeg_path);
+    cmd.kill_on_drop(true);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(input_path)
+        .args(["-c:a", "copy", "-movflags", "+faststart"])
+        .arg(output_path);
+    configure_background_command(&mut cmd);
+
+    let output = timeout(Duration::from_secs(60), cmd.output())
+        .await
+        .map_err(|_| "Remux faststart timed out".to_string())?
+        .map_err(|e| format!("Remux spawn failed: {e}"))?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(format!(
+            "Remux faststart failed ({}): {stderr}",
+            output.status
+        ))
+    }
+}
+
+pub fn is_valid_video_id(id: &str) -> bool {
+    static VIDEO_ID_RE: once_cell::sync::Lazy<Regex> =
+        once_cell::sync::Lazy::new(|| Regex::new(r"^[a-zA-Z0-9_-]{6,20}$").unwrap());
+    VIDEO_ID_RE.is_match(id)
+}
+
+pub fn detect_preferred_codec(format_pref: &str, user_agent: &str) -> &'static str {
+    if format_pref == "opus" {
+        return "opus";
+    }
+    if format_pref == "aac" {
+        return "aac";
+    }
+    let ua_lower = user_agent.to_ascii_lowercase();
+    let is_chromium_or_fx = ua_lower.contains("chrome")
+        || ua_lower.contains("chromium")
+        || ua_lower.contains("edg")
+        || ua_lower.contains("firefox")
+        || ua_lower.contains("opr");
+    let is_apple_webkit = ua_lower.contains("safari")
+        || (ua_lower.contains("applewebkit") && ua_lower.contains("macintosh"));
+
+    if is_apple_webkit && !is_chromium_or_fx {
+        "aac"
+    } else if cfg!(target_os = "macos") && !is_chromium_or_fx {
+        "aac"
+    } else {
+        "opus"
+    }
+}
+
+pub fn should_use_fast_hls(
+    resolved: &ResolvedAudio,
+    format_pref: &str,
+    preferred_codec: &str,
+    ffmpeg_available: bool,
+) -> bool {
+    if !ffmpeg_available {
+        return false;
+    }
+    let Some(_hls) = resolved.hls.as_ref() else {
+        return false;
+    };
+    let normal_duration = resolved.duration == 0 || resolved.duration <= 1500;
+    if !normal_duration {
+        return false;
+    }
+
+    let gate_remaining = resolved.available_at_ms.saturating_sub(now_ms());
+    if format_pref == "turbo" {
+        if preferred_codec == "opus" && resolved.ext == "webm" && gate_remaining <= 900 {
+            return false;
+        }
+        return resolved.ext != "m4a" || resolved.total_size == 0 || gate_remaining > 1000;
+    }
+
+    (format_pref == "auto" || preferred_codec == "aac")
+        && (resolved.ext != "m4a" || resolved.total_size == 0 || gate_remaining > 1000)
+}
+
+fn pick_audio_formats_for_mode(
+    formats: &[AudioFormatInfo],
+    preferred_codec: &str,
+    format_pref: &str,
+) -> (Option<AudioFormatInfo>, Option<AudioFormatInfo>) {
+    if formats.is_empty() {
+        return (None, None);
+    }
+
+    let prefer_fast_bitrate = format_pref == "turbo";
+    let by_best_quality = |a: &&AudioFormatInfo, b: &&AudioFormatInfo| {
+        if prefer_fast_bitrate {
+            // In Turbo mode, prefer crisp 110-165kbps streams over heavy 256kbps to cut download time in half
+            let a_fast = a.abr >= 100.0 && a.abr <= 170.0;
+            let b_fast = b.abr >= 100.0 && b.abr <= 170.0;
+            if a_fast != b_fast {
+                return b_fast.cmp(&a_fast);
+            }
+        }
+        let abr_diff = (b.abr - a.abr).abs();
+        if abr_diff >= 3.0 {
+            return b.abr.partial_cmp(&a.abr).unwrap_or(std::cmp::Ordering::Equal);
+        }
+        match a.is_drc.cmp(&b.is_drc) {
+            std::cmp::Ordering::Equal => {}
+            ord => return ord, // non-DRC (false) beats DRC (true)
+        }
+        match b.asr.cmp(&a.asr) {
+            std::cmp::Ordering::Equal => {}
+            ord => return ord,
+        }
+        b.abr
+            .partial_cmp(&a.abr)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.filesize.cmp(&a.filesize))
+    };
+
+    let mut direct_list: Vec<&AudioFormatInfo> = formats
+        .iter()
+        .filter(|f| f.protocol != "m3u8_native")
+        .collect();
+    let mut hls_list: Vec<&AudioFormatInfo> = formats
+        .iter()
+        .filter(|f| f.protocol == "m3u8_native")
+        .collect();
+    hls_list.sort_by(by_best_quality);
+
+    let is_opus = |f: &&AudioFormatInfo| f.ext == "webm" || f.acodec.contains("opus");
+    let is_aac = |f: &&AudioFormatInfo| f.ext == "m4a" || f.acodec.contains("mp4a") || f.acodec.contains("aac");
+
+    let mut opus: Vec<&AudioFormatInfo> = direct_list.iter().copied().filter(is_opus).collect();
+    let mut aac: Vec<&AudioFormatInfo> = direct_list.iter().copied().filter(is_aac).collect();
+
+    opus.sort_by(by_best_quality);
+    aac.sort_by(by_best_quality);
+    direct_list.sort_by(by_best_quality);
+
+    let direct = if preferred_codec == "aac" {
+        aac.first()
+            .or_else(|| opus.first())
+            .or_else(|| direct_list.first())
+            .copied()
+            .cloned()
+    } else {
+        opus.first()
+            .or_else(|| aac.first())
+            .or_else(|| direct_list.first())
+            .copied()
+            .cloned()
+    };
+
+    (direct, hls_list.first().copied().cloned())
+}
+
+#[cfg(test)]
+fn pick_audio_formats(
+    formats: &[AudioFormatInfo],
+    preferred_codec: &str,
+) -> (Option<AudioFormatInfo>, Option<AudioFormatInfo>) {
+    pick_audio_formats_for_mode(formats, preferred_codec, "aac")
+}
+
+fn get_mime_type(ext: &str, acodec: &str) -> String {
+    if ext == "webm" || acodec.contains("opus") {
+        "audio/webm".to_string()
+    } else if ext == "m4a" || acodec.contains("mp4a") || acodec.contains("aac") {
+        "audio/mp4".to_string()
+    } else {
+        "application/octet-stream".to_string()
+    }
+}
+
+pub fn sanitize_token(val: &str, fallback: &str) -> String {
+    let cleaned: String = val
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn get_stream_cache_filename(resolved_id: &str, format_id: &str, ext: &str) -> String {
+    format!(
+        "{}_{}.{}",
+        sanitize_token(resolved_id, "track"),
+        sanitize_token(format_id, "audio"),
+        sanitize_token(ext, "webm")
+    )
+}
+
+fn is_fragmented_mp4(path: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    use std::io::Read;
+    let mut buf = [0u8; 2048];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    buf[..n].windows(4).any(|w| w == b"mvex")
+}
+
+fn extract_clen_from_url(raw_url: &str) -> u64 {
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return 0;
+    };
+    parsed
+        .query_pairs()
+        .find(|(k, _)| k == "clen")
+        .and_then(|(_, v)| v.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn compute_expiry_duration(raw_url: &str) -> Duration {
+    if let Ok(parsed) = Url::parse(raw_url) {
+        if let Some(exp_sec) = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "expire")
+            .and_then(|(_, v)| v.parse::<u64>().ok())
+        {
+            let exp_ms = exp_sec.saturating_mul(1000);
+            let now = now_ms();
+            let buffer = 5 * 60 * 1000;
+            if exp_ms > now + buffer + 10_000 {
+                let ttl_ms = (exp_ms - now - buffer).min(DEFAULT_STREAM_TTL.as_millis() as u64);
+                return Duration::from_millis(ttl_ms);
+            }
+        }
+    }
+    DEFAULT_STREAM_TTL
+}
+
+enum ByteRange {
+    Ok {
+        is_range: bool,
+        start: u64,
+        end: u64,
+    },
+    Invalid,
+}
+
+fn parse_byte_range(range_hdr: Option<&str>, total_size: u64) -> ByteRange {
+    let Some(raw) = range_hdr else {
+        return if total_size == 0 {
+            ByteRange::Invalid
+        } else {
+            ByteRange::Ok {
+                is_range: false,
+                start: 0,
+                end: total_size - 1,
+            }
+        };
+    };
+
+    static RANGE_RE: once_cell::sync::Lazy<Regex> =
+        once_cell::sync::Lazy::new(|| Regex::new(r"bytes=(\d*)-(\d*)").unwrap());
+    let Some(caps) = RANGE_RE.captures(raw) else {
+        return ByteRange::Invalid;
+    };
+
+    if total_size == 0 {
+        return ByteRange::Invalid;
+    }
+
+    let s_str = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+    let e_str = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+
+    let (start, mut end) = if s_str.is_empty() && !e_str.is_empty() {
+        let Ok(suffix) = e_str.parse::<u64>() else {
+            return ByteRange::Invalid;
+        };
+        if suffix == 0 {
+            return ByteRange::Invalid;
+        }
+        (total_size.saturating_sub(suffix), total_size - 1)
+    } else if !s_str.is_empty() {
+        let Ok(s) = s_str.parse::<u64>() else {
+            return ByteRange::Invalid;
+        };
+        let e = if e_str.is_empty() {
+            total_size - 1
+        } else {
+            let Ok(parsed_e) = e_str.parse::<u64>() else {
+                return ByteRange::Invalid;
+            };
+            parsed_e
+        };
+        (s, e)
+    } else {
+        return ByteRange::Invalid;
+    };
+
+    if start > end || start >= total_size {
+        return ByteRange::Invalid;
+    }
+    end = end.min(total_size - 1);
+    ByteRange::Ok {
+        is_range: true,
+        start,
+        end,
+    }
+}
+
+async fn wait_until_ms(target_ms: u64) {
+    let now = now_ms();
+    if target_ms > now {
+        tokio::time::sleep(Duration::from_millis(target_ms - now)).await;
+    }
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn set_header(headers: &mut HeaderMap, name: header::HeaderName, value: &str) {
+    if let Ok(val) = HeaderValue::from_str(value) {
+        headers.insert(name, val);
+    }
+}
+
+fn set_custom_header(headers: &mut HeaderMap, name: &'static str, value: &str) {
+    if let Ok(val) = HeaderValue::from_str(value) {
+        headers.insert(header::HeaderName::from_static(name), val);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_video_ids_and_detects_codec() {
+        assert!(is_valid_video_id("UoXllQoqEBY"));
+        assert!(!is_valid_video_id("../etc/passwd"));
+        assert!(!is_valid_video_id("ab"));
+
+        let safari_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15";
+        let chrome_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
+        assert_eq!(detect_preferred_codec("auto", safari_ua), "aac");
+        assert_eq!(detect_preferred_codec("auto", chrome_ua), "opus");
+        assert_eq!(detect_preferred_codec("turbo", safari_ua), "aac");
+        assert_eq!(detect_preferred_codec("turbo", chrome_ua), "opus");
+        assert_eq!(detect_preferred_codec("opus", safari_ua), "opus");
+        assert_eq!(detect_preferred_codec("aac", chrome_ua), "aac");
+    }
+
+    #[test]
+    fn picks_highest_bitrate_and_prefers_non_drc() {
+        let mk = |id: &str, ext: &str, acodec: &str, abr: f64, is_drc: bool| AudioFormatInfo {
+            format_id: id.to_string(),
+            ext: ext.to_string(),
+            acodec: acodec.to_string(),
+            abr,
+            asr: 48000,
+            filesize: 1000,
+            filesize_approx: 0,
+            protocol: "https".to_string(),
+            url: "https://example.com".to_string(),
+            available_at: 0,
+            http_headers: HashMap::new(),
+            is_drc,
+            hls_segments: Vec::new(),
+        };
+        let formats = vec![
+            mk("140-drc", "m4a", "mp4a.40.2", 131.0, true),
+            mk("140", "m4a", "mp4a.40.2", 130.0, false),
+            mk("141", "m4a", "mp4a.40.2", 256.0, false),
+            mk("251", "webm", "opus", 160.0, false),
+        ];
+        let (aac_best, _) = pick_audio_formats(&formats, "aac");
+        assert_eq!(aac_best.unwrap().format_id, "141");
+
+        let (turbo_fast, _) = pick_audio_formats_for_mode(&formats, "aac", "turbo");
+        assert_eq!(turbo_fast.unwrap().format_id, "140");
+
+        let no_premium = vec![
+            mk("140-drc", "m4a", "mp4a.40.2", 131.0, true),
+            mk("140", "m4a", "mp4a.40.2", 130.0, false),
+        ];
+        let (non_drc, _) = pick_audio_formats(&no_premium, "aac");
+        assert_eq!(non_drc.unwrap().format_id, "140");
+    }
+
+    #[test]
+    fn parses_byte_ranges_accurately() {
+        match parse_byte_range(None, 1000) {
+            ByteRange::Ok {
+                is_range,
+                start,
+                end,
+            } => {
+                assert!(!is_range);
+                assert_eq!(start, 0);
+                assert_eq!(end, 999);
+            }
+            ByteRange::Invalid => panic!("expected full range"),
+        }
+
+        match parse_byte_range(Some("bytes=100-199"), 1000) {
+            ByteRange::Ok {
+                is_range,
+                start,
+                end,
+            } => {
+                assert!(is_range);
+                assert_eq!(start, 100);
+                assert_eq!(end, 199);
+            }
+            ByteRange::Invalid => panic!("expected valid range"),
+        }
+
+        match parse_byte_range(Some("bytes=-200"), 1000) {
+            ByteRange::Ok {
+                is_range,
+                start,
+                end,
+            } => {
+                assert!(is_range);
+                assert_eq!(start, 800);
+                assert_eq!(end, 999);
+            }
+            ByteRange::Invalid => panic!("expected valid suffix range"),
+        }
+
+        assert!(matches!(
+            parse_byte_range(Some("bytes=1200-"), 1000),
+            ByteRange::Invalid
+        ));
+    }
+}

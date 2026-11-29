@@ -1,0 +1,1 @@
+# Sidecar binaries (yt-dlp, ffmpeg, qjs/deno) placed here by scripts/fetch-sidecars.* are bundled into the release package.
