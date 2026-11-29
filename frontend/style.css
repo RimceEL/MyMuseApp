@@ -248,7 +248,13 @@ select {
   --sb-rgb: 236, 240, 246;
 }
 
-/* Auto-hiding Slim Overlay Scrollbars */
+/* Auto-hiding Slim Overlay Scrollbars (smooth fade driven per active container) */
+@property --sb-alpha {
+  syntax: '<number>';
+  inherits: false;
+  initial-value: 0;
+}
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -258,16 +264,16 @@ select {
   background: transparent;
 }
 
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
 ::-webkit-scrollbar-thumb {
-  background: rgba(var(--sb-rgb, 24, 24, 27), 0);
+  background: rgba(var(--sb-rgb, 24, 24, 27), var(--sb-alpha, 0));
   border-radius: 999px;
 }
 
-.is-scrolling::-webkit-scrollbar-thumb {
-  background: rgba(var(--sb-rgb, 24, 24, 27), 0.34);
-}
-
-::-webkit-scrollbar-thumb:hover {
+.is-scrolling::-webkit-scrollbar-thumb:hover {
   background: rgba(var(--sb-rgb, 24, 24, 27), 0.52);
 }
 
@@ -913,6 +919,189 @@ body.zen-open .workspace {
   text-overflow: ellipsis;
 }
 
+.mini-card-plays {
+  opacity: 0.82;
+}
+
+/* Horizontal Scrollable Shelves (Listen Again, Today's Hits, Music by Topic, Artists) */
+.card-shelf-row,
+.artist-shelf-row {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 14px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 2px 2px 10px;
+}
+
+.card-shelf-row > .mini-card {
+  flex: 0 0 156px;
+  width: 156px;
+}
+
+.artist-shelf-row > .artist-card {
+  flex: 0 0 144px;
+  width: 144px;
+}
+
+.shelf-end-loader {
+  flex: 0 0 56px;
+  display: grid;
+  place-items: center;
+  min-height: 120px;
+  color: var(--text-muted);
+}
+
+.shelf-end-loader .spinner {
+  width: 20px;
+  height: 20px;
+  border-width: 2px;
+}
+
+/* Topic Filter Pills (horizontal row with add/remove tag chips) */
+.topic-pills {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  margin-bottom: 10px;
+  padding: 2px 2px 8px;
+}
+
+.topic-chip {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 3px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  padding: 2px 6px 2px 12px;
+  border-radius: var(--radius-pill);
+  transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+}
+
+.topic-chip:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.topic-chip.active {
+  background: var(--accent);
+  color: var(--accent-contrast);
+  border-color: var(--accent);
+}
+
+.topic-chip-label {
+  border: none;
+  background: transparent;
+  color: inherit;
+  padding: 4px 2px;
+  font-size: 0.77rem;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.topic-chip.active .vibe-chip-remove {
+  color: var(--accent-contrast);
+  opacity: 0.72;
+}
+
+.topic-chip.active .vibe-chip-remove:hover {
+  opacity: 1;
+  background: color-mix(in srgb, var(--accent-contrast) 16%, transparent);
+}
+
+.topic-pills .vibe-add-btn,
+.topic-pills .vibe-add-editor {
+  flex-shrink: 0;
+}
+
+.card-shelf-row.is-loading-topic {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+.artist-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+  padding: 12px 10px;
+  border-radius: var(--radius-md);
+  background: transparent;
+  border: 1px solid transparent;
+  cursor: pointer;
+  min-width: 0;
+  transition: background var(--transition-fast), border-color var(--transition-fast);
+}
+
+.artist-card:hover {
+  background: var(--bg-surface);
+  border-color: var(--border-subtle);
+}
+
+.artist-card img {
+  width: 96px;
+  height: 96px;
+  border-radius: 999px;
+  object-fit: cover;
+  display: block;
+  background: var(--bg-elevated);
+}
+
+.artist-card-name {
+  margin: 0;
+  font-size: 0.83rem;
+  font-weight: 600;
+  width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.artist-card-meta {
+  margin: 0;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.artist-card-follow {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  padding: 4px 11px;
+  border-radius: var(--radius-pill);
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+}
+
+.artist-card-follow:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.artist-card-follow.following {
+  border-color: var(--accent-secondary);
+  color: var(--accent-secondary);
+  background: color-mix(in srgb, var(--accent-secondary) 10%, transparent);
+}
+
 /* Compact Recent Track List (Reference Image "Recently played" Style) */
 .compact-track-list {
   display: flex;
@@ -1085,7 +1274,8 @@ body.zen-open .workspace {
   background: var(--bg-surface);
 }
 
-#album-save-btn.saved {
+#album-save-btn.saved,
+#artist-follow-btn.following {
   border-color: var(--accent-secondary);
   color: var(--accent-secondary);
   background: color-mix(in srgb, var(--accent-secondary) 10%, transparent);
@@ -1905,6 +2095,10 @@ body.zen-open .workspace {
   object-fit: cover;
   flex-shrink: 0;
   background: var(--bg-elevated);
+}
+
+.lib-entry.is-artist img {
+  border-radius: 999px;
 }
 
 .lib-playlist-icon {

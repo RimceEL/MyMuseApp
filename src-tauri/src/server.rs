@@ -1,6 +1,8 @@
 use crate::cache::TTLCache;
 use crate::config::{is_allowed_artwork_url, ARTWORK_CACHE_TTL};
-use crate::innertube::{is_valid_artist_id, InnertubeClient, SeedTrackInput, TrackHint};
+use crate::innertube::{
+    is_valid_artist_id, InnertubeClient, SeedArtistInput, SeedTrackInput, TrackHint,
+};
 use crate::mp3::{normalize_bitrate, Mp3Pipeline, Mp3RequestParams};
 use crate::stream::{is_valid_video_id, PrefetchMode, StreamPipeline};
 use crate::updater::SidecarManager;
@@ -116,6 +118,9 @@ pub async fn start_local_server(
         .route("/api/suggestions", get(suggestions_handler))
         .route("/api/explore", get(explore_handler).post(explore_post_handler))
         .route("/api/recommendations", post(recommendations_handler))
+        .route("/api/topic", get(topic_handler))
+        .route("/api/hits", get(hits_handler))
+        .route("/api/artists-for-you", get(artists_for_you_handler))
         .route("/api/upnext/:video_id", get(upnext_handler))
         .route("/api/lyrics/:video_id", get(lyrics_handler))
         .route("/api/track/:video_id", get(track_info_handler))
@@ -491,7 +496,20 @@ async fn explore_post_handler(
 struct RecommendationsBody {
     history: Option<Vec<SeedTrackInput>>,
     likes: Option<Vec<SeedTrackInput>>,
+    followed_artists: Option<Vec<SeedArtistInput>>,
+    vibes: Option<Vec<String>>,
+    custom_topics: Option<Vec<String>>,
+    hidden_topics: Option<Vec<String>>,
     skipped_ids: Option<Vec<String>>,
+}
+
+fn sanitize_string_list(raw: Option<Vec<String>>, max_len: usize, max_items: usize) -> Vec<String> {
+    raw.unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().chars().take(max_len).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .take(max_items)
+        .collect()
 }
 
 async fn recommendations_handler(
@@ -500,6 +518,15 @@ async fn recommendations_handler(
 ) -> impl IntoResponse {
     let history: Vec<SeedTrackInput> = body.history.unwrap_or_default().into_iter().take(30).collect();
     let likes: Vec<SeedTrackInput> = body.likes.unwrap_or_default().into_iter().take(30).collect();
+    let followed_artists: Vec<SeedArtistInput> = body
+        .followed_artists
+        .unwrap_or_default()
+        .into_iter()
+        .take(25)
+        .collect();
+    let vibes = sanitize_string_list(body.vibes, 60, 10);
+    let custom_topics = sanitize_string_list(body.custom_topics, 40, 16);
+    let hidden_topics = sanitize_string_list(body.hidden_topics, 40, 32);
     let skipped_ids: Vec<String> = body
         .skipped_ids
         .unwrap_or_default()
@@ -510,9 +537,101 @@ async fn recommendations_handler(
 
     let recs = state
         .innertube
-        .get_smart_recommendations(&history, &likes, &skipped_ids, 18)
+        .get_smart_recommendations(
+            &history,
+            &likes,
+            &followed_artists,
+            &vibes,
+            &custom_topics,
+            &hidden_topics,
+            &skipped_ids,
+            18,
+        )
         .await;
     Json(recs)
+}
+
+#[derive(Deserialize)]
+struct TopicQuery {
+    id: Option<String>,
+    q: Option<String>,
+    cursor: Option<String>,
+    skipped: Option<String>,
+}
+
+async fn topic_handler(
+    State(state): State<ServerState>,
+    Query(params): Query<TopicQuery>,
+) -> Response {
+    let id = read_str(params.id.as_ref(), 40);
+    let query = read_str(params.q.as_ref(), 80);
+    let cursor = read_str(params.cursor.as_ref(), 64);
+    if id.is_empty() && query.is_empty() && cursor.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Missing topic identifier" })),
+        )
+            .into_response();
+    }
+    let skipped_ids = read_id_list(params.skipped.as_ref(), 50);
+    match state
+        .innertube
+        .get_topic_tracks(&id, &query, &cursor, &skipped_ids)
+        .await
+    {
+        Ok(page) => Json(page).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Topic load failed: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CursorQuery {
+    cursor: Option<String>,
+}
+
+async fn hits_handler(
+    State(state): State<ServerState>,
+    Query(params): Query<CursorQuery>,
+) -> Response {
+    let cursor = read_str(params.cursor.as_ref(), 64);
+    if cursor.is_empty() {
+        return Json(json!({ "tracks": [], "nextCursor": Value::Null, "hasMore": false })).into_response();
+    }
+    match state.innertube.continue_todays_hits(&cursor).await {
+        Ok(res) => Json(json!({
+            "tracks": res.tracks,
+            "nextCursor": res.next_cursor,
+            "hasMore": res.has_more,
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Hits load failed: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn artists_for_you_handler(
+    State(state): State<ServerState>,
+    Query(params): Query<CursorQuery>,
+) -> Response {
+    let cursor = read_str(params.cursor.as_ref(), 64);
+    if cursor.is_empty() {
+        return Json(json!({ "artists": [], "nextCursor": Value::Null, "hasMore": false })).into_response();
+    }
+    match state.innertube.continue_artists_for_you(&cursor).await {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Artists load failed: {err}") })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize)]

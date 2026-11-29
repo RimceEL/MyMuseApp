@@ -31,6 +31,8 @@ export const DEFAULT_PREFS = {
   volume: 0.85,
   muted: false,
   vibes: ['Lo-fi Chill', 'Acoustic Evening', 'Deep Focus', 'Indie Vibes', 'Synthwave Night', 'Jazz Coffee'],
+  customTopics: [],
+  hiddenTopics: [],
 };
 
 function sanitizeSlogan(raw) {
@@ -40,6 +42,22 @@ function sanitizeSlogan(raw) {
     return DEFAULT_PREFS.slogan;
   }
   return trimmed;
+}
+
+function sanitizeTagList(rawList, fallback = [], maxItems = 16) {
+  if (!Array.isArray(rawList)) return [...fallback];
+  const seen = new Set();
+  const out = [];
+  for (const item of rawList) {
+    const clean = String(item || '').trim().slice(0, 40);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= maxItems) break;
+  }
+  return out;
 }
 
 function sanitizePrefs(raw) {
@@ -65,9 +83,9 @@ function sanitizePrefs(raw) {
     autoplay: p.autoplay !== undefined ? Boolean(p.autoplay) : DEFAULT_PREFS.autoplay,
     volume: Number.isFinite(vol) ? Math.max(0, Math.min(1, vol)) : DEFAULT_PREFS.volume,
     muted: Boolean(p.muted),
-    vibes: Array.isArray(p.vibes)
-      ? p.vibes.map((v) => String(v || '').trim().slice(0, 40)).filter(Boolean).slice(0, 16)
-      : [...DEFAULT_PREFS.vibes],
+    vibes: sanitizeTagList(p.vibes, DEFAULT_PREFS.vibes, 16),
+    customTopics: sanitizeTagList(p.customTopics, [], 16),
+    hiddenTopics: sanitizeTagList(p.hiddenTopics, [], 32),
   };
 }
 
@@ -114,6 +132,34 @@ export function sanitizeAlbum(album) {
   };
 }
 
+export function sanitizeArtist(artist) {
+  if (!artist || typeof artist !== 'object') return null;
+  const name = String(artist.name || '').trim().slice(0, 120);
+  const id = typeof artist.id === 'string' ? artist.id.trim().slice(0, 64) : '';
+  if (!name && !id) return null;
+  return {
+    id,
+    name: name || 'Artist',
+    thumbnail: String(artist.thumbnail || '').trim(),
+    subscribers: String(artist.subscribers || '').trim().slice(0, 80),
+  };
+}
+
+function sanitizePlayStats(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const entries = [];
+  for (const [key, val] of Object.entries(raw)) {
+    if (!val || typeof val !== 'object') continue;
+    const track = sanitizeTrack(val.track || { ...val, id: key });
+    if (!track) continue;
+    const count = Math.max(1, Math.min(99999, Math.floor(Number(val.count) || 1)));
+    const lastPlayedAt = Number(val.lastPlayedAt) || 0;
+    entries.push([track.id, { track, count, lastPlayedAt }]);
+  }
+  entries.sort((a, b) => (b[1].count - a[1].count) || (b[1].lastPlayedAt - a[1].lastPlayedAt));
+  return Object.fromEntries(entries.slice(0, 80));
+}
+
 function sanitizePlaylist(pl) {
   if (!pl || typeof pl !== 'object' || typeof pl.name !== 'string') return null;
   const tracks = Array.isArray(pl.tracks) ? pl.tracks.map(sanitizeTrack).filter(Boolean) : [];
@@ -128,8 +174,10 @@ const defaultState = () => ({
   prefs: { ...DEFAULT_PREFS },
   likes: [],
   savedAlbums: [],
+  followedArtists: [],
   playlists: [],
   history: [],
+  playStats: {},
   skippedIds: [],
   queue: [],
   currentIndex: -1,
@@ -171,8 +219,10 @@ function loadPersisted() {
       prefs: migrateLegacyPrefs(parsed.prefs),
       likes: Array.isArray(parsed.likes) ? parsed.likes.map(sanitizeTrack).filter(Boolean) : [],
       savedAlbums: Array.isArray(parsed.savedAlbums) ? parsed.savedAlbums.map(sanitizeAlbum).filter(Boolean) : [],
+      followedArtists: Array.isArray(parsed.followedArtists) ? parsed.followedArtists.map(sanitizeArtist).filter(Boolean) : [],
       playlists: Array.isArray(parsed.playlists) ? parsed.playlists.map(sanitizePlaylist).filter(Boolean) : [],
       history: Array.isArray(parsed.history) ? parsed.history.map(sanitizeTrack).filter(Boolean) : [],
+      playStats: sanitizePlayStats(parsed.playStats),
       skippedIds: Array.isArray(parsed.skippedIds) ? parsed.skippedIds.filter((s) => typeof s === 'string') : [],
       queue,
       currentIndex,
@@ -195,8 +245,10 @@ export function persistState(immediate = false) {
         prefs: store.prefs,
         likes: store.likes.slice(0, 300),
         savedAlbums: store.savedAlbums.slice(0, 100),
+        followedArtists: store.followedArtists.slice(0, 100),
         playlists: store.playlists.slice(0, 50),
         history: store.history.slice(0, 100),
+        playStats: sanitizePlayStats(store.playStats),
         skippedIds: store.skippedIds.slice(0, 40),
         queue: store.queue.slice(0, 80),
         currentIndex: store.currentIndex,
@@ -263,10 +315,122 @@ export function toggleSaveAlbum(album) {
   return true;
 }
 
+function findFollowedArtistIndex(id = '', name = '') {
+  const cleanId = String(id || '').trim();
+  const cleanName = String(name || '').trim().toLowerCase();
+  return store.followedArtists.findIndex((a) => {
+    if (cleanId && a.id && a.id === cleanId) return true;
+    if (cleanName && a.name.toLowerCase() === cleanName) {
+      return !cleanId || !a.id || a.id === cleanId;
+    }
+    return false;
+  });
+}
+
+export function isArtistFollowed(id = '', name = '') {
+  return findFollowedArtistIndex(id, name) >= 0;
+}
+
+export function toggleFollowArtist(artist) {
+  const clean = sanitizeArtist(artist);
+  if (!clean) return false;
+  const idx = findFollowedArtistIndex(clean.id, clean.name);
+  if (idx >= 0) {
+    store.followedArtists.splice(idx, 1);
+    persistState(true);
+    return false;
+  }
+  store.followedArtists.unshift(clean);
+  persistState(true);
+  return true;
+}
+
+export function syncFollowedArtistMeta(artist) {
+  const clean = sanitizeArtist(artist);
+  if (!clean) return;
+  const idx = findFollowedArtistIndex(clean.id, clean.name);
+  if (idx < 0) return;
+  const cur = store.followedArtists[idx];
+  const next = {
+    id: clean.id || cur.id,
+    name: clean.name || cur.name,
+    thumbnail: clean.thumbnail || cur.thumbnail,
+    subscribers: clean.subscribers || cur.subscribers,
+  };
+  if (
+    next.id !== cur.id ||
+    next.name !== cur.name ||
+    next.thumbnail !== cur.thumbnail ||
+    next.subscribers !== cur.subscribers
+  ) {
+    store.followedArtists[idx] = next;
+    persistState();
+  }
+}
+
+export function getListenAgainTracks(limit = 10) {
+  const skipped = new Set(store.skippedIds || []);
+  const stats = Object.values(store.playStats || {})
+    .filter((e) => e?.track?.id && !skipped.has(e.track.id))
+    .sort((a, b) => (b.count - a.count) || (b.lastPlayedAt - a.lastPlayedAt));
+
+  const replayed = stats.filter((e) => e.count >= 2);
+  const out = [];
+  const seen = new Set();
+
+  for (const entry of replayed) {
+    if (seen.has(entry.track.id)) continue;
+    seen.add(entry.track.id);
+    out.push({ ...entry.track, _playCount: entry.count });
+    if (out.length >= limit) return out;
+  }
+
+  // Graceful fallback on day-1 before songs reach >= 2 plays:
+  // prioritize liked tracks that were also played, then favorites/history
+  if (out.length < 6) {
+    const historyIds = new Set(store.history.map((t) => t.id));
+    const singlePlays = stats.filter((e) => e.count === 1);
+    const likedAndPlayed = store.likes.filter((t) => historyIds.has(t.id));
+    for (const t of likedAndPlayed) {
+      if (skipped.has(t.id) || seen.has(t.id)) continue;
+      seen.add(t.id);
+      const count = store.playStats?.[t.id]?.count || 0;
+      out.push({ ...t, _playCount: count });
+      if (out.length >= Math.min(limit, 6)) return out;
+    }
+    for (const t of store.likes) {
+      if (skipped.has(t.id) || seen.has(t.id)) continue;
+      seen.add(t.id);
+      const count = store.playStats?.[t.id]?.count || 0;
+      out.push({ ...t, _playCount: count });
+      if (out.length >= Math.min(limit, 6)) return out;
+    }
+    if (out.length === 0 && (singlePlays.length >= 2 || store.history.length >= 3)) {
+      const pool = singlePlays.length > 0 ? singlePlays.map((e) => e.track) : store.history;
+      for (const t of pool) {
+        if (skipped.has(t.id) || seen.has(t.id)) continue;
+        seen.add(t.id);
+        out.push({ ...t, _playCount: store.playStats?.[t.id]?.count || 1 });
+        if (out.length >= Math.min(limit, 6)) break;
+      }
+    }
+  }
+  return out;
+}
+
 export function recordHistory(track) {
   const clean = sanitizeTrack(track);
   if (!clean) return;
   store.history = [clean, ...store.history.filter((t) => t.id !== clean.id)].slice(0, 80);
+  if (!store.playStats || typeof store.playStats !== 'object') {
+    store.playStats = {};
+  }
+  const prev = store.playStats[clean.id];
+  store.playStats[clean.id] = {
+    track: clean,
+    count: Math.min(99999, (prev?.count || 0) + 1),
+    lastPlayedAt: Date.now(),
+  };
   store.skippedIds = store.skippedIds.filter((id) => id !== clean.id);
   persistState();
 }
@@ -274,6 +438,14 @@ export function recordHistory(track) {
 export function recordSkip(videoId) {
   if (!videoId) return;
   store.skippedIds = [videoId, ...store.skippedIds.filter((id) => id !== videoId)].slice(0, 40);
+  const stat = store.playStats?.[videoId];
+  if (stat && Date.now() - (stat.lastPlayedAt || 0) < 25000) {
+    if (stat.count > 1) {
+      stat.count -= 1;
+    } else {
+      delete store.playStats[videoId];
+    }
+  }
   persistState();
 }
 
@@ -285,8 +457,10 @@ export function exportPersonalData() {
       prefs: store.prefs,
       likes: store.likes,
       savedAlbums: store.savedAlbums,
+      followedArtists: store.followedArtists,
       playlists: store.playlists,
       history: store.history,
+      playStats: store.playStats,
     },
     null,
     2
@@ -307,11 +481,17 @@ export function importPersonalData(jsonText) {
   if (Array.isArray(parsed.savedAlbums)) {
     store.savedAlbums = parsed.savedAlbums.map(sanitizeAlbum).filter(Boolean).slice(0, 100);
   }
+  if (Array.isArray(parsed.followedArtists)) {
+    store.followedArtists = parsed.followedArtists.map(sanitizeArtist).filter(Boolean).slice(0, 100);
+  }
   if (Array.isArray(parsed.playlists)) {
     store.playlists = parsed.playlists.map(sanitizePlaylist).filter(Boolean).slice(0, 50);
   }
   if (Array.isArray(parsed.history)) {
     store.history = parsed.history.map(sanitizeTrack).filter(Boolean).slice(0, 100);
+  }
+  if (parsed.playStats && typeof parsed.playStats === 'object') {
+    store.playStats = sanitizePlayStats(parsed.playStats);
   }
   persistState(true);
 }

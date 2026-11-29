@@ -1,7 +1,7 @@
 use crate::cache::TTLCache;
 use crate::config::{
-    ARTIST_CACHE_TTL, EXPLORE_CACHE_TTL, HOME_FEED_CACHE_TTL, LYRICS_CACHE_TTL, SEARCH_CACHE_TTL,
-    SESSION_CACHE_TTL, SUGGESTIONS_CACHE_TTL, UPNEXT_CACHE_TTL,
+    ARTIST_CACHE_TTL, CHARTS_CACHE_TTL, EXPLORE_CACHE_TTL, HOME_FEED_CACHE_TTL, LYRICS_CACHE_TTL,
+    SEARCH_CACHE_TTL, SESSION_CACHE_TTL, SUGGESTIONS_CACHE_TTL, TOPIC_CACHE_TTL, UPNEXT_CACHE_TTL,
 };
 use crate::ytdlp::{AudioFormatInfo, ExtractedMedia};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -137,11 +137,55 @@ pub struct HomeSection {
     pub playlists: Vec<PlaylistSummary>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistCard {
+    pub id: String,
+    pub name: String,
+    pub thumbnail: String,
+    pub subscribers: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicShelf {
+    pub id: String,
+    pub label: String,
+    pub query: String,
+    pub tracks: Vec<Track>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicPageResult {
+    pub id: String,
+    pub tracks: Vec<Track>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistPageResult {
+    pub artists: Vec<ArtistCard>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecommendationsResult {
     pub for_you: Vec<Track>,
     pub home_sections: Vec<HomeSection>,
+    pub todays_hits: Vec<Track>,
+    pub todays_hits_cursor: Option<String>,
+    pub todays_hits_has_more: bool,
+    pub topics: Vec<TopicShelf>,
+    pub artists_for_you: Vec<ArtistCard>,
+    pub artists_cursor: Option<String>,
+    pub artists_has_more: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -158,6 +202,23 @@ pub struct SeedTrackInput {
     pub artist: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
+    pub album: Option<String>,
+    #[serde(default)]
+    pub play_count: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SeedArtistInput {
+    pub id: Option<String>,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ChartsSnapshot {
+    hit_tracks: Vec<Track>,
+    top_artists: Vec<ArtistCard>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -298,6 +359,51 @@ impl<T: Clone> Drop for InflightOptGuard<'_, T> {
     }
 }
 
+type InflightTrackMap = StdMutex<HashMap<String, broadcast::Sender<Result<Vec<Track>, String>>>>;
+
+#[derive(Debug, Clone)]
+struct ArtistCandidate {
+    id: String,
+    name: String,
+    thumb: String,
+    subscribers: String,
+    score: f64,
+    is_followed: bool,
+}
+
+#[derive(Debug, Clone)]
+struct TopicSession {
+    topic_id: String,
+    search_query: String,
+    search_cursor: Option<String>,
+    buffered: Vec<Track>,
+    seen_ids: HashSet<String>,
+    skipped_ids: HashSet<String>,
+    page: u8,
+}
+
+#[derive(Debug, Clone)]
+struct HitsSession {
+    buffered: Vec<Track>,
+    search_cursors: VecDeque<String>,
+    seen_ids: HashSet<String>,
+    skipped_ids: HashSet<String>,
+    page: u8,
+}
+
+#[derive(Debug, Clone)]
+struct ArtistRecsSession {
+    remaining: Vec<ArtistCandidate>,
+    seen_names: HashSet<String>,
+}
+
+struct ArtistSeedContext<'a> {
+    history: &'a [SeedTrackInput],
+    likes: &'a [SeedTrackInput],
+    followed_artists: &'a [SeedArtistInput],
+    skipped_set: &'a HashSet<&'a str>,
+}
+
 pub struct InnertubeClient {
     http: Client,
     session: RwLock<SessionConfig>,
@@ -310,16 +416,25 @@ pub struct InnertubeClient {
     explore_cache: TTLCache<Vec<Track>>,
     explore_session_cache: TTLCache<ExploreSession>,
     home_feed_cache: TTLCache<Vec<HomeSection>>,
+    charts_cache: TTLCache<ChartsSnapshot>,
+    topic_cache: TTLCache<(Vec<Track>, Option<String>)>,
+    topic_session_cache: TTLCache<TopicSession>,
+    hits_session_cache: TTLCache<HitsSession>,
+    artist_recs_session_cache: TTLCache<ArtistRecsSession>,
+    playlist_tracks_cache: TTLCache<Vec<Track>>,
     artist_cache: TTLCache<CachedArtist>,
+    artist_summary_cache: TTLCache<ArtistCard>,
     artist_session_cache: TTLCache<ArtistSession>,
     album_cache: TTLCache<AlbumProfileResult>,
     vr_health: ClientHealth,
     ios_health: ClientHealth,
     android_health: ClientHealth,
     inflight_search: StdMutex<HashMap<String, broadcast::Sender<Result<SearchResult, String>>>>,
-    inflight_upnext: StdMutex<HashMap<String, broadcast::Sender<Result<Vec<Track>, String>>>>,
+    inflight_upnext: InflightTrackMap,
     inflight_explore: StdMutex<Option<broadcast::Sender<Result<Vec<Track>, String>>>>,
     inflight_home: StdMutex<Option<broadcast::Sender<Result<Vec<HomeSection>, String>>>>,
+    inflight_charts: StdMutex<Option<broadcast::Sender<Result<ChartsSnapshot, String>>>>,
+    inflight_topic: StdMutex<HashMap<String, broadcast::Sender<Result<(Vec<Track>, Option<String>), String>>>>,
 }
 
 impl InnertubeClient {
@@ -351,7 +466,14 @@ impl InnertubeClient {
             explore_cache: TTLCache::new(10, EXPLORE_CACHE_TTL),
             explore_session_cache: TTLCache::new(40, SESSION_CACHE_TTL),
             home_feed_cache: TTLCache::new(5, HOME_FEED_CACHE_TTL),
+            charts_cache: TTLCache::new(4, CHARTS_CACHE_TTL),
+            topic_cache: TTLCache::new(32, TOPIC_CACHE_TTL),
+            topic_session_cache: TTLCache::new(60, SESSION_CACHE_TTL),
+            hits_session_cache: TTLCache::new(20, SESSION_CACHE_TTL),
+            artist_recs_session_cache: TTLCache::new(20, SESSION_CACHE_TTL),
+            playlist_tracks_cache: TTLCache::new(16, CHARTS_CACHE_TTL),
             artist_cache: TTLCache::new(100, ARTIST_CACHE_TTL),
+            artist_summary_cache: TTLCache::new(160, Duration::from_secs(60 * 60)),
             artist_session_cache: TTLCache::new(60, SESSION_CACHE_TTL),
             album_cache: TTLCache::new(100, ARTIST_CACHE_TTL),
             vr_health: ClientHealth::default(),
@@ -361,6 +483,8 @@ impl InnertubeClient {
             inflight_upnext: StdMutex::new(HashMap::new()),
             inflight_explore: StdMutex::new(None),
             inflight_home: StdMutex::new(None),
+            inflight_charts: StdMutex::new(None),
+            inflight_topic: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -428,7 +552,14 @@ impl InnertubeClient {
         self.explore_cache.clear();
         self.explore_session_cache.clear();
         self.home_feed_cache.clear();
+        self.charts_cache.clear();
+        self.topic_cache.clear();
+        self.topic_session_cache.clear();
+        self.hits_session_cache.clear();
+        self.artist_recs_session_cache.clear();
+        self.playlist_tracks_cache.clear();
         self.artist_cache.clear();
+        self.artist_summary_cache.clear();
         self.artist_session_cache.clear();
         self.album_cache.clear();
         self.vr_health.record_success();
@@ -1096,38 +1227,7 @@ impl InnertubeClient {
                 .post_innertube(true, "/browse", json!({ "browseId": resolved_id }))
                 .await
             {
-                let hdr = page
-                    .pointer("/header/musicImmersiveHeaderRenderer")
-                    .or_else(|| page.pointer("/header/musicVisualHeaderRenderer"))
-                    .or_else(|| page.pointer("/header/musicHeaderRenderer"));
-
-                if let Some(h) = hdr {
-                    let h_title = extract_text(h.get("title"));
-                    if !h_title.is_empty() {
-                        artist_info.name = h_title;
-                    }
-                    let (_, hi_thumb) = extract_thumbnails(h, "");
-                    if !hi_thumb.is_empty() {
-                        artist_info.thumbnail = hi_thumb;
-                    }
-                    let subs = h
-                        .pointer("/subscriptionButton/subscribeButtonRenderer/subscriberCountText")
-                        .map(|v| extract_text(Some(v)))
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            h.pointer("/subscriptionButton/subscribeButtonRenderer/longSubscriberCountText")
-                                .map(|v| extract_text(Some(v)))
-                                .filter(|s| !s.is_empty())
-                        })
-                        .or_else(|| {
-                            h.pointer("/subscriptionButton/subscribeButtonRenderer/shortSubscriberCountText")
-                                .map(|v| extract_text(Some(v)))
-                                .filter(|s| !s.is_empty())
-                        })
-                        .unwrap_or_default();
-                    artist_info.subscribers = subs;
-                    artist_info.description = extract_text(h.get("description"));
-                }
+                artist_info = parse_artist_header_info(&page, &resolved_id, &artist_info.name);
 
                 if let Some(sections) = page
                     .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
@@ -1773,10 +1873,761 @@ impl InnertubeClient {
         Ok(sections)
     }
 
+    async fn get_playlist_tracks(&self, playlist_id: &str, limit: usize) -> Vec<Track> {
+        let clean = playlist_id.trim();
+        if clean.is_empty() {
+            return vec![];
+        }
+        let cache_key = clean.strip_prefix("VL").unwrap_or(clean).to_string();
+        if let Some(cached) = self.playlist_tracks_cache.get(&cache_key) {
+            return cached.into_iter().take(limit).collect();
+        }
+
+        let browse_id = if clean.starts_with("VL") {
+            clean.to_string()
+        } else {
+            format!("VL{clean}")
+        };
+        let Ok(page) = self
+            .post_innertube(true, "/browse", json!({ "browseId": browse_id }))
+            .await
+        else {
+            return vec![];
+        };
+
+        let shelf = page
+            .pointer("/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/contents/0/musicPlaylistShelfRenderer")
+            .or_else(|| page.pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicPlaylistShelfRenderer"))
+            .or_else(|| find_first_key(&page, "musicPlaylistShelfRenderer"))
+            .or_else(|| find_first_key(&page, "musicShelfRenderer"));
+
+        let mut tracks = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(items) = shelf.and_then(|s| s.get("contents")).and_then(|v| v.as_array()) {
+            for item in items {
+                if let Some(t) = normalize_track(item, "song") {
+                    if seen.insert(t.id.clone()) {
+                        tracks.push(t);
+                        if tracks.len() >= 25 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !tracks.is_empty() {
+            self.playlist_tracks_cache.set(cache_key, tracks.clone());
+        }
+        tracks.into_iter().take(limit).collect()
+    }
+
+    async fn get_charts_snapshot(&self) -> ChartsSnapshot {
+        if let Some(cached) = self.charts_cache.get("charts") {
+            return cached;
+        }
+
+        let mut rx_opt = None;
+        {
+            let mut guard = self
+                .inflight_charts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(tx) = guard.as_ref() {
+                rx_opt = Some(tx.subscribe());
+            } else {
+                let (tx, _) = broadcast::channel(1);
+                *guard = Some(tx);
+            }
+        }
+        if let Some(mut rx) = rx_opt {
+            if let Ok(Ok(snap)) = rx.recv().await {
+                return snap;
+            }
+        }
+
+        let guard = InflightOptGuard {
+            slot: &self.inflight_charts,
+            done: false,
+        };
+        let snap = self.fetch_charts_uncached().await;
+        guard.complete(&Ok(snap.clone()));
+        snap
+    }
+
+    async fn fetch_charts_uncached(&self) -> ChartsSnapshot {
+        let mut song_tracks = Vec::new();
+        let mut fallback_tracks = Vec::new();
+        let mut top_artists = Vec::new();
+        let mut seen_tracks = HashSet::new();
+        let mut seen_artists = HashSet::new();
+
+        if let Ok(json) = self
+            .post_innertube(true, "/browse", json!({ "browseId": "FEmusic_charts" }))
+            .await
+        {
+            let sections = json
+                .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+                .or_else(|| json.pointer("/contents/sectionListRenderer/contents"))
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+
+            for sec in &sections {
+                let shelf_opt = sec
+                    .get("musicCarouselShelfRenderer")
+                    .or_else(|| sec.get("musicShelfRenderer"));
+                let Some(shelf) = shelf_opt else {
+                    continue;
+                };
+                let title = extract_text(
+                    shelf
+                        .pointer("/header/musicCarouselShelfBasicHeaderRenderer/title")
+                        .or_else(|| shelf.get("title")),
+                )
+                .to_lowercase();
+
+                let is_artist_sec = title.contains("artist") || title.contains("nghệ sĩ");
+                let is_primary_songs = title.contains("song")
+                    || title.contains("trending")
+                    || title.contains("hit")
+                    || title.contains("bài hát")
+                    || title.contains("thịnh hành");
+
+                if let Some(items) = shelf.get("contents").and_then(|v| v.as_array()) {
+                    for item in items {
+                        if is_artist_sec {
+                            if let Some(ar) = normalize_artist_item(item) {
+                                let key = ar.name.to_lowercase();
+                                if seen_artists.insert(key) {
+                                    top_artists.push(ar);
+                                }
+                            }
+                            continue;
+                        }
+                        if let Some(ar) = normalize_artist_item(item) {
+                            let key = ar.name.to_lowercase();
+                            if seen_artists.insert(key) {
+                                top_artists.push(ar);
+                            }
+                            continue;
+                        }
+                        if let Some(t) = normalize_track(item, "song") {
+                            if seen_tracks.insert(t.id.clone()) {
+                                if is_primary_songs {
+                                    song_tracks.push(t);
+                                } else {
+                                    fallback_tracks.push(t);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut hit_tracks = song_tracks;
+        for t in fallback_tracks {
+            hit_tracks.push(t);
+        }
+
+        if hit_tracks.len() < 10 {
+            if let Ok(explore_tracks) = self.get_explore_feed().await {
+                for t in explore_tracks {
+                    if seen_tracks.insert(t.id.clone()) {
+                        hit_tracks.push(t);
+                    }
+                }
+            }
+        }
+
+        if hit_tracks.is_empty() {
+            if let Ok((found, _)) = self
+                .ytmusic_search_shelf("Today's Biggest Hits", PARAM_MUSIC_SONG, "song")
+                .await
+            {
+                for t in found {
+                    if seen_tracks.insert(t.id.clone()) {
+                        hit_tracks.push(t);
+                    }
+                }
+            }
+        }
+
+        hit_tracks.truncate(20);
+        top_artists.truncate(12);
+        let snap = ChartsSnapshot {
+            hit_tracks,
+            top_artists,
+        };
+        if !snap.hit_tracks.is_empty() {
+            self.charts_cache.set("charts".to_string(), snap.clone());
+        }
+        snap
+    }
+
+    pub async fn get_topic_tracks(
+        &self,
+        topic_id: &str,
+        custom_query: &str,
+        cursor: &str,
+        skipped_ids: &[String],
+    ) -> Result<TopicPageResult, String> {
+        if !cursor.is_empty() {
+            let Some(mut session) = self.topic_session_cache.get(cursor) else {
+                return Ok(TopicPageResult {
+                    id: topic_id.to_string(),
+                    tracks: vec![],
+                    next_cursor: None,
+                    has_more: false,
+                });
+            };
+            return self.continue_topic_session(&mut session).await;
+        }
+
+        let (cache_key, search_query) = resolve_topic_query(topic_id, custom_query);
+        if search_query.is_empty() {
+            return Ok(TopicPageResult {
+                id: topic_id.to_string(),
+                tracks: vec![],
+                next_cursor: None,
+                has_more: false,
+            });
+        }
+
+        let skipped_set: HashSet<&str> = skipped_ids.iter().map(|s| s.as_str()).collect();
+        let allow_long = matches!(cache_key.as_str(), "lofi" | "jazz");
+
+        let (raw_tracks, search_cursor) = if let Some(cached) = self.topic_cache.get(&cache_key) {
+            cached
+        } else {
+            let mut rx_opt = None;
+            {
+                let mut guard = self
+                    .inflight_topic
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(tx) = guard.get(&cache_key) {
+                    rx_opt = Some(tx.subscribe());
+                } else {
+                    let (tx, _) = broadcast::channel(1);
+                    guard.insert(cache_key.clone(), tx);
+                }
+            }
+            if let Some(mut rx) = rx_opt {
+                rx.recv()
+                    .await
+                    .map_err(|_| "Topic waiter dropped".to_string())??
+            } else {
+                let guard = InflightMapGuard {
+                    map: &self.inflight_topic,
+                    key: cache_key.clone(),
+                    done: false,
+                };
+                let res = async {
+                    let search_res = self.search_music(&search_query, "songs", "").await?;
+                    let mut cleaned: Vec<Track> = search_res
+                        .tracks
+                        .into_iter()
+                        .filter(|t| is_clean_music_track(t, allow_long))
+                        .collect();
+                    // Re-rank by topic script/artist match so J-Pop stays J-Pop, K-Pop stays K-Pop
+                    cleaned.sort_by(|a, b| {
+                        let sa = score_track_for_topic(a, &cache_key, &search_query);
+                        let sb = score_track_for_topic(b, &cache_key, &search_query);
+                        sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    if !cleaned.is_empty() {
+                        self.topic_cache
+                            .set(cache_key.clone(), (cleaned.clone(), search_res.next_cursor.clone()));
+                    }
+                    Ok::<(Vec<Track>, Option<String>), String>((cleaned, search_res.next_cursor))
+                }
+                .await;
+                guard.complete(&res);
+                res?
+            }
+        };
+
+        let (page_tracks, remaining) = partition_topic_tracks(raw_tracks, &skipped_set, 12);
+        let seen_ids: HashSet<String> = page_tracks.iter().map(|t| t.id.clone()).collect();
+        let has_more = !remaining.is_empty() || search_cursor.is_some();
+        let next_cursor = if has_more {
+            let cur = create_cursor_id("tp");
+            self.topic_session_cache.set(
+                cur.clone(),
+                TopicSession {
+                    topic_id: cache_key.clone(),
+                    search_query,
+                    search_cursor,
+                    buffered: remaining,
+                    seen_ids,
+                    skipped_ids: skipped_ids.iter().cloned().collect(),
+                    page: 1,
+                },
+            );
+            Some(cur)
+        } else {
+            None
+        };
+
+        Ok(TopicPageResult {
+            id: topic_id.to_string(),
+            tracks: page_tracks,
+            next_cursor,
+            has_more,
+        })
+    }
+
+    async fn continue_topic_session(&self, session: &mut TopicSession) -> Result<TopicPageResult, String> {
+        if session.page >= 12 {
+            return Ok(TopicPageResult {
+                id: session.topic_id.clone(),
+                tracks: vec![],
+                next_cursor: None,
+                has_more: false,
+            });
+        }
+        session.page += 1;
+        let allow_long = matches!(session.topic_id.as_str(), "lofi" | "jazz");
+
+        let mut batch = Vec::new();
+        let mut leftover = Vec::new();
+        for t in std::mem::take(&mut session.buffered) {
+            if session.skipped_ids.contains(&t.id) || !session.seen_ids.insert(t.id.clone()) {
+                continue;
+            }
+            if batch.len() < 12 {
+                batch.push(t);
+            } else {
+                leftover.push(t);
+            }
+        }
+        session.buffered = leftover;
+
+        if batch.len() < 10 {
+            if let Some(scur) = session.search_cursor.take() {
+                if let Ok(res) = self.search_music("", "songs", &scur).await {
+                    session.search_cursor = res.next_cursor;
+                    let mut fetched: Vec<Track> = res
+                        .tracks
+                        .into_iter()
+                        .filter(|t| {
+                            is_clean_music_track(t, allow_long)
+                                && !session.skipped_ids.contains(&t.id)
+                                && session.seen_ids.insert(t.id.clone())
+                        })
+                        .collect();
+                    fetched.sort_by(|a, b| {
+                        let sa = score_track_for_topic(a, &session.topic_id, &session.search_query);
+                        let sb = score_track_for_topic(b, &session.topic_id, &session.search_query);
+                        sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    for t in fetched {
+                        if batch.len() < 12 {
+                            batch.push(t);
+                        } else {
+                            session.buffered.push(t);
+                        }
+                    }
+                }
+            }
+        }
+
+        let has_more =
+            !batch.is_empty() && session.page < 12 && (!session.buffered.is_empty() || session.search_cursor.is_some());
+        let next_cursor = if has_more {
+            let cur = create_cursor_id("tp");
+            self.topic_session_cache.set(cur.clone(), session.clone());
+            Some(cur)
+        } else {
+            None
+        };
+
+        Ok(TopicPageResult {
+            id: session.topic_id.clone(),
+            tracks: batch,
+            next_cursor,
+            has_more,
+        })
+    }
+
+    pub async fn continue_todays_hits(&self, cursor: &str) -> Result<SearchResult, String> {
+        let Some(mut session) = self.hits_session_cache.get(cursor) else {
+            return Ok(SearchResult {
+                tracks: vec![],
+                next_cursor: None,
+                has_more: false,
+            });
+        };
+        if session.page >= 12 {
+            return Ok(SearchResult {
+                tracks: vec![],
+                next_cursor: None,
+                has_more: false,
+            });
+        }
+        session.page += 1;
+
+        let mut batch = Vec::new();
+        let mut leftover = Vec::new();
+        for t in std::mem::take(&mut session.buffered) {
+            if session.skipped_ids.contains(&t.id) || !session.seen_ids.insert(t.id.clone()) {
+                continue;
+            }
+            if batch.len() < 12 {
+                batch.push(t);
+            } else {
+                leftover.push(t);
+            }
+        }
+        session.buffered = leftover;
+
+        while batch.len() < 10 {
+            let Some(scur) = session.search_cursors.pop_front() else {
+                break;
+            };
+            if let Ok(res) = self.search_music("", "songs", &scur).await {
+                if let Some(next_scur) = res.next_cursor {
+                    session.search_cursors.push_back(next_scur);
+                }
+                for t in res.tracks {
+                    if is_clean_music_track(&t, false)
+                        && !session.skipped_ids.contains(&t.id)
+                        && session.seen_ids.insert(t.id.clone())
+                    {
+                        if batch.len() < 12 {
+                            batch.push(t);
+                        } else {
+                            session.buffered.push(t);
+                        }
+                    }
+                }
+            }
+        }
+
+        let has_more = !batch.is_empty()
+            && session.page < 12
+            && (!session.buffered.is_empty() || !session.search_cursors.is_empty());
+        let next_cursor = if has_more {
+            let cur = create_cursor_id("ht");
+            self.hits_session_cache.set(cur.clone(), session);
+            Some(cur)
+        } else {
+            None
+        };
+
+        Ok(SearchResult {
+            tracks: batch,
+            next_cursor,
+            has_more,
+        })
+    }
+
+    pub async fn continue_artists_for_you(&self, cursor: &str) -> Result<ArtistPageResult, String> {
+        let Some(mut session) = self.artist_recs_session_cache.get(cursor) else {
+            return Ok(ArtistPageResult {
+                artists: vec![],
+                next_cursor: None,
+                has_more: false,
+            });
+        };
+
+        let take_n = session.remaining.len().min(8);
+        let batch_cands: Vec<ArtistCandidate> = session.remaining.drain(..take_n).collect();
+        let resolved = self.resolve_artist_candidates(batch_cands).await;
+
+        let mut artists = Vec::new();
+        for card in resolved {
+            let key = card.name.to_lowercase();
+            if !card.name.is_empty() && session.seen_names.insert(key) {
+                artists.push(card);
+            }
+        }
+
+        let has_more = !session.remaining.is_empty() && !artists.is_empty();
+        let next_cursor = if has_more {
+            let cur = create_cursor_id("ar");
+            self.artist_recs_session_cache.set(cur.clone(), session);
+            Some(cur)
+        } else {
+            None
+        };
+
+        Ok(ArtistPageResult {
+            artists,
+            next_cursor,
+            has_more,
+        })
+    }
+
+    async fn resolve_artist_candidates(&self, candidates: Vec<ArtistCandidate>) -> Vec<ArtistCard> {
+        futures::future::join_all(candidates.into_iter().map(|cand| async move {
+            if !cand.id.is_empty() && !cand.subscribers.is_empty() && !cand.thumb.is_empty() {
+                return ArtistCard {
+                    id: cand.id,
+                    name: cand.name,
+                    thumbnail: cand.thumb,
+                    subscribers: cand.subscribers,
+                };
+            }
+            self.get_artist_summary_fast(&cand.id, &cand.name, &cand.thumb)
+                .await
+        }))
+        .await
+    }
+
+    async fn get_artist_summary_fast(
+        &self,
+        artist_id: &str,
+        name: &str,
+        fallback_thumb: &str,
+    ) -> ArtistCard {
+        let clean_id = artist_id.trim();
+        let clean_name = name.trim();
+        let cache_key = if is_valid_artist_id(clean_id) {
+            clean_id.to_string()
+        } else {
+            format!("n:{}", clean_name.to_lowercase())
+        };
+
+        if let Some(cached) = self.artist_summary_cache.get(&cache_key) {
+            return cached;
+        }
+
+        let artist_cache_key = format!("{clean_id}:{}", clean_name.to_lowercase());
+        if let Some(cached_profile) = self.artist_cache.get(&artist_cache_key) {
+            let card = ArtistCard {
+                id: cached_profile.artist.id,
+                name: cached_profile.artist.name,
+                thumbnail: if cached_profile.artist.thumbnail.is_empty() {
+                    fallback_thumb.to_string()
+                } else {
+                    cached_profile.artist.thumbnail
+                },
+                subscribers: cached_profile.artist.subscribers,
+            };
+            self.artist_summary_cache.set(cache_key, card.clone());
+            return card;
+        }
+
+        let fetch_fut = async {
+            if is_valid_artist_id(clean_id) {
+                if let Ok(page) = self
+                    .post_innertube(true, "/browse", json!({ "browseId": clean_id }))
+                    .await
+                {
+                    let info = parse_artist_header_info(&page, clean_id, clean_name);
+                    if !info.name.is_empty() {
+                        return Some(ArtistCard {
+                            id: info.id,
+                            name: info.name,
+                            thumbnail: if info.thumbnail.is_empty() {
+                                fallback_thumb.to_string()
+                            } else {
+                                info.thumbnail
+                            },
+                            subscribers: info.subscribers,
+                        });
+                    }
+                }
+            } else if !clean_name.is_empty() {
+                if let Ok(json) = self
+                    .post_innertube(
+                        true,
+                        "/search",
+                        json!({ "query": clean_name, "params": PARAM_MUSIC_ARTIST }),
+                    )
+                    .await
+                {
+                    if let Some(mut card) = find_first_artist_card(&json) {
+                        if card.thumbnail.is_empty() {
+                            card.thumbnail = fallback_thumb.to_string();
+                        }
+                        return Some(card);
+                    }
+                }
+            }
+            None
+        };
+
+        if let Ok(Some(card)) = tokio::time::timeout(Duration::from_millis(2200), fetch_fut).await {
+            self.artist_summary_cache.set(cache_key, card.clone());
+            return card;
+        }
+
+        ArtistCard {
+            id: if is_valid_artist_id(clean_id) {
+                clean_id.to_string()
+            } else {
+                String::new()
+            },
+            name: clean_name.to_string(),
+            thumbnail: fallback_thumb.to_string(),
+            subscribers: String::new(),
+        }
+    }
+
+    async fn build_artists_for_you(
+        &self,
+        seed_ctx: &ArtistSeedContext<'_>,
+        seed_results: &[(Vec<Track>, Vec<Track>)],
+        charts: &ChartsSnapshot,
+        todays_hits: &[Track],
+    ) -> (Vec<ArtistCard>, Option<String>, bool) {
+        let mut followed_ids: HashSet<String> = HashSet::new();
+        let mut followed_names: HashSet<String> = HashSet::new();
+        for a in seed_ctx.followed_artists {
+            if let Some(id) = a.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                followed_ids.insert(id.to_string());
+            }
+            if let Some(name) = a.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                followed_names.insert(name.to_lowercase());
+            }
+        }
+
+        let mut map: HashMap<String, ArtistCandidate> = HashMap::new();
+        let mut upsert = |id: &str, name: &str, thumb: &str, subs: &str, weight: f64| {
+            let clean_name = name.trim();
+            if !is_valid_artist_name(clean_name) {
+                return;
+            }
+            let clean_id = id.trim();
+            let valid_id = if is_valid_artist_id(clean_id) {
+                clean_id
+            } else {
+                ""
+            };
+            let key = clean_name.to_lowercase();
+            let is_fol = (!valid_id.is_empty() && followed_ids.contains(valid_id))
+                || followed_names.contains(&key);
+
+            map.entry(key)
+                .and_modify(|c| {
+                    c.score += weight;
+                    if c.id.is_empty() && !valid_id.is_empty() {
+                        c.id = valid_id.to_string();
+                    }
+                    if c.thumb.is_empty() && !thumb.is_empty() {
+                        c.thumb = thumb.to_string();
+                    }
+                    if c.subscribers.is_empty() && !subs.is_empty() {
+                        c.subscribers = subs.to_string();
+                    }
+                })
+                .or_insert(ArtistCandidate {
+                    id: valid_id.to_string(),
+                    name: clean_name.to_string(),
+                    thumb: thumb.to_string(),
+                    subscribers: subs.to_string(),
+                    score: weight,
+                    is_followed: is_fol,
+                });
+        };
+
+        // 1. User's loved & replayed artists
+        for t in seed_ctx.likes {
+            if let Some(a) = &t.artist {
+                for tok in split_artist_names(a) {
+                    upsert("", tok, "", "", 2.4);
+                }
+            }
+        }
+        for t in seed_ctx.history.iter().take(30) {
+            if let Some(a) = &t.artist {
+                let count_boost = (t.play_count.unwrap_or(1).clamp(1, 16) as f64).sqrt();
+                for tok in split_artist_names(a) {
+                    upsert("", tok, "", "", 1.4 * count_boost);
+                }
+            }
+        }
+
+        // 2. Similar / discovered artists from up_next & related tracks (carry real IDs & thumbs!)
+        for (up, rel) in seed_results {
+            for t in up.iter().chain(rel.iter()) {
+                if seed_ctx.skipped_set.contains(t.id.as_str()) {
+                    continue;
+                }
+                let thumb = if t.high_res_thumbnail.is_empty() {
+                    t.thumbnail.as_str()
+                } else {
+                    t.high_res_thumbnail.as_str()
+                };
+                if !t.artist_details.is_empty() {
+                    for d in t.artist_details.iter().take(2) {
+                        upsert(&d.id, &d.name, thumb, "", 2.6);
+                    }
+                } else {
+                    upsert(&t.artist_id, &t.artist, thumb, "", 2.6);
+                }
+            }
+        }
+
+        // 3. Top charts & Today's Hits fallback / blend
+        for (idx, ar) in charts.top_artists.iter().enumerate() {
+            let bonus = (2.0 - (idx as f64) * 0.12).max(0.5);
+            upsert(&ar.id, &ar.name, &ar.thumbnail, &ar.subscribers, bonus);
+        }
+        for t in todays_hits.iter().take(12) {
+            let thumb = if t.high_res_thumbnail.is_empty() {
+                t.thumbnail.as_str()
+            } else {
+                t.high_res_thumbnail.as_str()
+            };
+            if let Some(d) = t.artist_details.first() {
+                upsert(&d.id, &d.name, thumb, "", 1.1);
+            } else {
+                upsert(&t.artist_id, &t.artist, thumb, "", 1.1);
+            }
+        }
+
+        let mut ranked: Vec<ArtistCandidate> = map.into_values().collect();
+        ranked.sort_by(|a, b| {
+            let sa = if a.is_followed { a.score * 0.35 } else { a.score };
+            let sb = if b.is_followed { b.score * 0.35 } else { b.score };
+            sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        ranked.truncate(24);
+
+        let split_at = ranked.len().min(8);
+        let remaining: Vec<ArtistCandidate> = ranked.split_off(split_at);
+        let resolved = self.resolve_artist_candidates(ranked).await;
+
+        let mut deduped = Vec::new();
+        let mut seen = HashSet::new();
+        for card in resolved {
+            let key = card.name.to_lowercase();
+            if !card.name.is_empty() && seen.insert(key) {
+                deduped.push(card);
+            }
+        }
+
+        let has_more = !remaining.is_empty();
+        let next_cursor = if has_more {
+            let cur = create_cursor_id("ar");
+            self.artist_recs_session_cache.set(
+                cur.clone(),
+                ArtistRecsSession {
+                    remaining,
+                    seen_names: seen,
+                },
+            );
+            Some(cur)
+        } else {
+            None
+        };
+
+        (deduped, next_cursor, has_more)
+    }
+
     pub async fn get_smart_recommendations(
         &self,
         history: &[SeedTrackInput],
         likes: &[SeedTrackInput],
+        followed_artists: &[SeedArtistInput],
+        vibes: &[String],
+        custom_topics: &[String],
+        hidden_topics: &[String],
         skipped_ids: &[String],
         limit: usize,
     ) -> RecommendationsResult {
@@ -1789,6 +2640,14 @@ impl InnertubeClient {
         let like_ids: HashSet<&str> = likes.iter().filter_map(|t| t.id.as_deref()).collect();
 
         let mut artist_score: HashMap<String, f64> = HashMap::new();
+        for a in followed_artists {
+            if let Some(name) = &a.name {
+                let key = name.trim().to_lowercase();
+                if !key.is_empty() {
+                    *artist_score.entry(key).or_insert(0.0) += 4.0;
+                }
+            }
+        }
         for t in likes {
             if let Some(a) = &t.artist {
                 let key = a.to_lowercase();
@@ -1801,14 +2660,15 @@ impl InnertubeClient {
             if let Some(a) = &t.artist {
                 let key = a.to_lowercase();
                 if !key.is_empty() {
-                    *artist_score.entry(key).or_insert(0.0) += 1.5;
+                    let count_boost = (t.play_count.unwrap_or(1).clamp(1, 16) as f64).sqrt();
+                    *artist_score.entry(key).or_insert(0.0) += 1.5 * count_boost;
                 }
             }
         }
 
         let mut seeds: Vec<String> = Vec::new();
         let mut seed_artists: HashSet<String> = HashSet::new();
-        for t in likes.iter().take(6).chain(history.iter().take(10)) {
+        for t in likes.iter().take(6).chain(history.iter().take(12)) {
             let Some(id) = t.id.as_deref() else {
                 continue;
             };
@@ -1829,7 +2689,44 @@ impl InnertubeClient {
             }
         }
 
+        let mut topics = detect_user_topics(
+            history,
+            likes,
+            followed_artists,
+            vibes,
+            custom_topics,
+            hidden_topics,
+        );
+        let top_topic_id = topics.first().map(|t| t.id.clone()).unwrap_or_default();
+        let top_topic_query = topics.first().map(|t| t.query.clone()).unwrap_or_default();
+
+        // Build up to 2 taste-aligned Today's Hits search queries
+        let has_taste = !history.is_empty() || !likes.is_empty() || !followed_artists.is_empty();
+        let hit_queries: Vec<(String, String)> = if has_taste {
+            topics
+                .iter()
+                .take(2)
+                .map(|tp| (tp.id.clone(), format!("{} top hits", tp.label)))
+                .collect()
+        } else {
+            vec![("pop".to_string(), "Today's Biggest Hits".to_string())]
+        };
+
         let home_fut = self.get_home_feed_sections();
+        let charts_fut = self.get_charts_snapshot();
+        let topic_fut = async {
+            if top_topic_id.is_empty() {
+                None
+            } else {
+                self.get_topic_tracks(&top_topic_id, &top_topic_query, "", skipped_ids)
+                    .await
+                    .ok()
+            }
+        };
+        let hits_futs = futures::future::join_all(hit_queries.iter().map(|(tid, q)| async move {
+            let res = self.search_music(q, "songs", "").await.ok();
+            (tid.clone(), q.clone(), res)
+        }));
         let seed_futs = futures::future::join_all(seeds.iter().map(|seed_id| async move {
             let up = self
                 .get_up_next_queue(seed_id, &[], skipped_ids, 15)
@@ -1839,8 +2736,153 @@ impl InnertubeClient {
             (up, rel)
         }));
 
-        let (home_res, seed_results) = tokio::join!(home_fut, seed_futs);
+        let (home_res, charts, top_topic_page, hit_search_results, seed_results) =
+            tokio::join!(home_fut, charts_fut, topic_fut, hits_futs, seed_futs);
         let home_sections = home_res.unwrap_or_default();
+
+        if let (Some(first_topic), Some(page)) = (topics.first_mut(), top_topic_page) {
+            first_topic.tracks = page.tracks;
+            first_topic.next_cursor = page.next_cursor;
+            first_topic.has_more = page.has_more;
+        }
+
+        // Build personalized Today's Hits matching user's music taste (clean songs, no mashup/mix spam)
+        let mut hit_candidates: HashMap<String, (Track, f64)> = HashMap::new();
+        let mut hits_search_cursors: VecDeque<String> = VecDeque::new();
+        let mut push_hit_cand = |track: Track, base_weight: f64| {
+            if skipped_set.contains(track.id.as_str()) || !is_clean_music_track(&track, false) {
+                return;
+            }
+            hit_candidates
+                .entry(track.id.clone())
+                .and_modify(|e| e.1 += base_weight)
+                .or_insert((track, base_weight));
+        };
+
+        for (q_idx, (tid, q_label, res_opt)) in hit_search_results.into_iter().enumerate() {
+            let base = if q_idx == 0 { 6.5 } else { 4.8 };
+            if let Some(res) = res_opt {
+                if let Some(cur) = res.next_cursor {
+                    hits_search_cursors.push_back(cur);
+                }
+                for (pos, t) in res.tracks.into_iter().enumerate() {
+                    let topic_bonus = score_track_for_topic(&t, &tid, &q_label).max(0.0) * 0.4;
+                    let rank_decay = (2.0 - (pos as f64) * 0.12).max(0.2);
+                    push_hit_cand(t, base + rank_decay + topic_bonus);
+                }
+            }
+        }
+
+        let hits_pl_id = home_sections
+            .iter()
+            .flat_map(|sec| sec.playlists.iter())
+            .find(|pl| {
+                let lower = pl.title.to_lowercase();
+                (lower.contains("today") && lower.contains("hit"))
+                    || lower.contains("biggest hits")
+            })
+            .map(|pl| pl.id.clone());
+
+        if let Some(pl_id) = hits_pl_id {
+            if let Ok(pl_tracks) =
+                tokio::time::timeout(Duration::from_millis(1800), self.get_playlist_tracks(&pl_id, 15))
+                    .await
+            {
+                let pl_weight = if has_taste { 2.5 } else { 5.0 };
+                for (pos, t) in pl_tracks.into_iter().enumerate() {
+                    push_hit_cand(t, pl_weight + (1.5 - (pos as f64) * 0.08).max(0.2));
+                }
+            }
+        }
+
+        let top_topic_ids: Vec<&str> = topics.iter().take(3).map(|t| t.id.as_str()).collect();
+        for (pos, t) in charts.hit_tracks.iter().enumerate() {
+            let mut chart_weight = if t.kind == "song" { 2.4 } else { 0.4 };
+            if has_taste {
+                let matches_taste = top_topic_ids
+                    .iter()
+                    .any(|tid| score_track_for_topic(t, tid, "") > 1.5)
+                    || artist_score
+                        .get(&t.artist.to_lowercase())
+                        .copied()
+                        .unwrap_or(0.0)
+                        > 0.0;
+                if matches_taste {
+                    chart_weight += 3.5;
+                } else {
+                    // Demote untargeted regional noise below taste-aligned hits
+                    chart_weight -= 3.5;
+                }
+            }
+            push_hit_cand(t.clone(), chart_weight + (1.4 - (pos as f64) * 0.08).max(0.0));
+        }
+
+        let mut ranked_hits: Vec<(Track, f64)> = hit_candidates
+            .into_values()
+            .map(|(t, mut score)| {
+                let a_key = t.artist.to_lowercase();
+                score += artist_score.get(&a_key).copied().unwrap_or(0.0).min(4.5);
+                if t.kind == "song" {
+                    score += 1.5;
+                }
+                if recent_ids.contains(t.id.as_str()) {
+                    score -= 3.0;
+                }
+                (t, score)
+            })
+            .collect();
+        ranked_hits.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        let mut todays_hits = Vec::new();
+        let mut buffered_hits = Vec::new();
+        let mut hit_artist_counts: HashMap<String, usize> = HashMap::new();
+        let mut seen_hits = HashSet::new();
+        for (t, _) in ranked_hits {
+            if !seen_hits.insert(t.id.clone()) {
+                continue;
+            }
+            let a_key = t.artist.to_lowercase();
+            let cnt = hit_artist_counts.entry(a_key).or_insert(0);
+            if todays_hits.len() < 12 && *cnt < 2 {
+                *cnt += 1;
+                todays_hits.push(t);
+            } else {
+                buffered_hits.push(t);
+            }
+        }
+
+        let hits_seen_ids: HashSet<String> = todays_hits.iter().map(|t| t.id.clone()).collect();
+        let todays_hits_has_more = !buffered_hits.is_empty() || !hits_search_cursors.is_empty();
+        let todays_hits_cursor = if todays_hits_has_more {
+            let cur = create_cursor_id("ht");
+            self.hits_session_cache.set(
+                cur.clone(),
+                HitsSession {
+                    buffered: buffered_hits,
+                    search_cursors: hits_search_cursors,
+                    seen_ids: hits_seen_ids,
+                    skipped_ids: skipped_ids.iter().cloned().collect(),
+                    page: 1,
+                },
+            );
+            Some(cur)
+        } else {
+            None
+        };
+
+        let (artists_for_you, artists_cursor, artists_has_more) = self
+            .build_artists_for_you(
+                &ArtistSeedContext {
+                    history,
+                    likes,
+                    followed_artists,
+                    skipped_set: &skipped_set,
+                },
+                &seed_results,
+                &charts,
+                &todays_hits,
+            )
+            .await;
 
         let mut candidates: HashMap<String, (Track, f64)> = HashMap::new();
         let mut add_candidate = |track: Track, weight: f64| {
@@ -1915,6 +2957,13 @@ impl InnertubeClient {
         RecommendationsResult {
             for_you: final_tracks,
             home_sections: home_sections.into_iter().take(4).collect(),
+            todays_hits,
+            todays_hits_cursor,
+            todays_hits_has_more,
+            topics,
+            artists_for_you,
+            artists_cursor,
+            artists_has_more,
         }
     }
 
@@ -3739,6 +4788,689 @@ fn find_first_artist_browse_id(json: &Value) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+fn parse_artist_header_info(page: &Value, id: &str, fallback_name: &str) -> ArtistInfo {
+    let mut info = ArtistInfo {
+        id: id.to_string(),
+        name: if fallback_name.is_empty() {
+            "Artist".to_string()
+        } else {
+            fallback_name.to_string()
+        },
+        thumbnail: String::new(),
+        subscribers: String::new(),
+        description: String::new(),
+    };
+
+    let hdr = page
+        .pointer("/header/musicImmersiveHeaderRenderer")
+        .or_else(|| page.pointer("/header/musicVisualHeaderRenderer"))
+        .or_else(|| page.pointer("/header/musicHeaderRenderer"));
+
+    if let Some(h) = hdr {
+        let h_title = extract_text(h.get("title"));
+        if !h_title.is_empty() {
+            info.name = h_title;
+        }
+        let (_, hi_thumb) = extract_thumbnails(h, "");
+        if !hi_thumb.is_empty() {
+            info.thumbnail = hi_thumb;
+        }
+        let subs = h
+            .pointer("/subscriptionButton/subscribeButtonRenderer/subscriberCountText")
+            .map(|v| extract_text(Some(v)))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                h.pointer("/subscriptionButton/subscribeButtonRenderer/longSubscriberCountText")
+                    .map(|v| extract_text(Some(v)))
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                h.pointer("/subscriptionButton/subscribeButtonRenderer/shortSubscriberCountText")
+                    .map(|v| extract_text(Some(v)))
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_default();
+        info.subscribers = subs;
+        info.description = extract_text(h.get("description"));
+    }
+    info
+}
+
+fn is_valid_artist_name(name: &str) -> bool {
+    let clean = name.trim();
+    if clean.is_empty() || clean.len() > 100 {
+        return false;
+    }
+    let lower = clean.to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "unknown artist" | "various artists" | "artist" | "youtube" | "nghệ sĩ"
+    ) {
+        return false;
+    }
+    !looks_like_views_or_duration(clean)
+}
+
+fn split_artist_names(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    for seg in raw.split([',', '&', '×', ';']) {
+        let trimmed = seg.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed);
+        }
+    }
+    parts
+}
+
+fn clean_artist_subtitle(raw: &str) -> String {
+    let parts: Vec<&str> = raw
+        .split('•')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("artist") && *s != "Nghệ sĩ")
+        .collect();
+    parts.join(" • ")
+}
+
+fn normalize_artist_item(raw: &Value) -> Option<ArtistCard> {
+    let item = raw
+        .get("musicResponsiveListItemRenderer")
+        .or_else(|| raw.get("musicTwoRowItemRenderer"))
+        .unwrap_or(raw);
+
+    let browse_id = item
+        .pointer("/navigationEndpoint/browseEndpoint/browseId")
+        .or_else(|| {
+            item.pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/navigationEndpoint/browseEndpoint/browseId")
+        })
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+
+    let page_type = item
+        .pointer("/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+        .or_else(|| {
+            item.pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+        })
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    if !is_valid_artist_id(browse_id) && page_type != "MUSIC_PAGE_TYPE_ARTIST" {
+        return None;
+    }
+
+    let name = {
+        let t = extract_text(item.get("title"));
+        if !t.is_empty() {
+            t
+        } else {
+            extract_text(
+                item.pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text"),
+            )
+        }
+    };
+    if !is_valid_artist_name(&name) {
+        return None;
+    }
+
+    let raw_sub = {
+        let s = extract_text(item.get("subtitle"));
+        if !s.is_empty() {
+            s
+        } else {
+            extract_text(
+                item.pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text"),
+            )
+        }
+    };
+    let subscribers = clean_artist_subtitle(&raw_sub);
+    let (thumb, hi_thumb) = extract_thumbnails(item, "");
+    Some(ArtistCard {
+        id: browse_id.to_string(),
+        name,
+        thumbnail: if hi_thumb.is_empty() { thumb } else { hi_thumb },
+        subscribers,
+    })
+}
+
+fn find_first_artist_card(json: &Value) -> Option<ArtistCard> {
+    let item = find_first_key(json, "musicResponsiveListItemRenderer")
+        .or_else(|| find_first_key(json, "musicTwoRowItemRenderer"))?;
+    normalize_artist_item(item)
+}
+
+struct TopicDef {
+    id: &'static str,
+    label: &'static str,
+    query: &'static str,
+    keywords: &'static [&'static str],
+    artists: &'static [&'static str],
+}
+
+const TOPIC_CATALOG: &[TopicDef] = &[
+    TopicDef {
+        id: "kpop",
+        label: "K-Pop",
+        query: "K-Pop songs",
+        keywords: &["k-pop", "kpop", "korean pop", "ost korea", "kdrama"],
+        artists: &[
+            "bts", "blackpink", "newjeans", "aespa", "seventeen", "stray kids", "twice", "ive",
+            "le sserafim", "iu", "exo", "bigbang", "taeyeon", "jennie", "rosé", "jung kook",
+            "jungkook", "jimin", "v", "suga", "j-hope", "(g)i-dle", "itzy", "nct", "nct 127",
+            "nct dream", "enhypen", "illit", "babymonster", "day6", "baekhyun", "red velvet",
+            "txt", "tomorrow x together", "kiss of life", "lee mujin", "paul kim", "heize",
+            "akmu", "zico", "dean", "crush", "bibi", "g-dragon", "2ne1", "mamamoo", "ateez",
+            "treasure", "riize", "boynextdoor", "zerobaseone", "plave", "stayc", "oh my girl",
+            "punch", "bol4", "epik high", "jay park", "taeyang", "psy", "hwasa",
+        ],
+    },
+    TopicDef {
+        id: "jpop",
+        label: "J-Pop",
+        query: "J-Pop Japanese songs",
+        keywords: &["j-pop", "jpop", "japanese pop", "anime", "vocaloid", "city pop"],
+        artists: &[
+            "yoasobi", "kenshi yonezu", "ado", "fujii kaze", "official hige dandism",
+            "king gnu", "lisa", "aimer", "radwimps", "yorushika", "vaundy", "eve",
+            "mrs. green apple", "yuuri", "creepy nuts", "aimyon", "back number", "zutomayo",
+            "milet", "imase", "atarashii gakko!", "hikaru utada", "utada hikaru", "one ok rock",
+            "kana-boon", "spyair", "kensuke ushio", "tatsuro yamashita", "mariya takeuchi",
+            "miki matsubara", "anri", "daoko", "reol", "tuki.", "natori", "kocchi no kento",
+            "sekai no owari", "spitz", "bump of chicken", "yama", "sheena ringo", "chanmina",
+            "sixtones",
+        ],
+    },
+    TopicDef {
+        id: "vpop",
+        label: "V-Pop",
+        query: "Nhạc trẻ V-Pop songs",
+        keywords: &["v-pop", "vpop", "nhạc việt", "nhạc trẻ", "vietnamese", "bolero"],
+        artists: &[
+            "sơn tùng m-tp", "đen", "đen vâu", "vũ.", "hoàng dũng", "mỹ tâm", "bích phương",
+            "tlinh", "mck", "rpt mck", "hieuthuhai", "wren evans", "low g", "amee", "mono",
+            "trúc nhân", "hà anh tuấn", "phan mạnh quỳnh", "hòa minzy", "erik", "đức phúc",
+            "min", "justatee", "rhymastic", "binz", "karik", "soobin", "soobin hoàng sơn",
+            "touliver", "da lab", "cá hồi hoang", "ngọt", "chillies", "obito", "bùi công nam",
+            "tăng duy tân", "quang hùng masterd", "phương mỹ chi", "jack", "thịnh suy",
+            "hương tràm", "noo phước thịnh", "đông nhi", "tóc tiên", "chi pu", "orange",
+            "lyly", "anh tú", "quân a.p", "trung quân", "văn mai hương", "bùi anh tuấn",
+            "khắc việt", "lê bảo bình", "phùng khánh linh", "marzuz", "wean", "hurrykng",
+            "rhyder", "dương domic", "wxrdie", "andree right hand", "suboi",
+        ],
+    },
+    TopicDef {
+        id: "cpop",
+        label: "C-Pop",
+        query: "Mandopop C-Pop songs",
+        keywords: &["c-pop", "cpop", "mandopop", "cantopop", "nhạc hoa", "cổ phong"],
+        artists: &[
+            "jay chou", "eason chan", "jj lin", "g.e.m.", "eric chou", "mayday",
+            "accusefive", "jolin tsai", "wang leehom", "david tao", "hebe tien", "crowd lu",
+        ],
+    },
+    TopicDef {
+        id: "lofi",
+        label: "Lo-fi & Chill",
+        query: "Lofi chill hip hop beats",
+        keywords: &["lo-fi", "lofi", "chill", "study", "sleep", "ambient", "coffee", "chillhop", "beats"],
+        artists: &[
+            "nujabes", "joji", "lofi girl", "jinsang", "potsu", "idealism", "eevee",
+            "kupla", "tomppabeats", "rook1e", "keshi",
+        ],
+    },
+    TopicDef {
+        id: "pop",
+        label: "Pop Hits",
+        query: "Pop hits songs",
+        keywords: &["pop", "us-uk", "us uk", "dance pop", "synthpop", "mainstream"],
+        artists: &[
+            "taylor swift", "ariana grande", "billie eilish", "dua lipa", "olivia rodrigo",
+            "sabrina carpenter", "justin bieber", "ed sheeran", "adele", "lady gaga",
+            "katy perry", "shawn mendes", "maroon 5", "harry styles", "miley cyrus",
+            "rihanna", "beyoncé", "coldplay", "onerepublic", "charlie puth", "bruno mars",
+            "chappell roan", "charli xcx", "troye sivan", "gracie abrams", "tate mcrae",
+            "sam smith", "sia", "selena gomez", "camila cabello", "the kid laroi",
+        ],
+    },
+    TopicDef {
+        id: "hiphop",
+        label: "Hip-Hop & Rap",
+        query: "Hip-Hop Rap songs",
+        keywords: &["hip-hop", "hip hop", "rap", "trap", "drill", "freestyle", "boom bap"],
+        artists: &[
+            "kendrick lamar", "drake", "travis scott", "j. cole", "kanye west", "eminem",
+            "tyler, the creator", "playboi carti", "metro boomin", "future", "21 savage",
+            "snoop dogg", "nas", "nicki minaj", "cardi b", "post malone", "lil uzi vert",
+            "asap rocky", "a$ap rocky", "doja cat", "megan thee stallion", "central cee",
+        ],
+    },
+    TopicDef {
+        id: "rnb",
+        label: "R&B & Soul",
+        query: "R&B Soul songs",
+        keywords: &["r&b", "rnb", "soul", "neo soul", "slow jam"],
+        artists: &[
+            "the weeknd", "sza", "frank ocean", "daniel caesar", "h.e.r.", "bryson tiller",
+            "summer walker", "khalid", "giveon", "brent faiyaz", "usher", "alicia keys",
+            "john legend", "anderson .paak", "kali uchis", "victoria monét", "steve lacy",
+        ],
+    },
+    TopicDef {
+        id: "indie",
+        label: "Indie & Alt",
+        query: "Indie Alternative songs",
+        keywords: &["indie", "alternative", "bedroom pop", "shoegaze", "dream pop"],
+        artists: &[
+            "arctic monkeys", "tame impala", "cigarettes after sex", "the neighbourhood",
+            "clairo", "beabadoobee", "laufey", "mac demarco", "men i trust", "mitski",
+            "phoebe bridgers", "wave to earth", "hybs", "rex orange county", "the 1975",
+            "foster the people", "glass animals", "two door cinema club", "d4vd",
+        ],
+    },
+    TopicDef {
+        id: "edm",
+        label: "EDM & Electronic",
+        query: "EDM Electronic dance songs",
+        keywords: &["edm", "electronic", "house", "techno", "trance", "dubstep", "synthwave", "phonk", "remix"],
+        artists: &[
+            "alan walker", "martin garrix", "avicii", "calvin harris", "david guetta", "zedd",
+            "marshmello", "kygo", "illenium", "porter robinson", "madeon", "daft punk",
+            "fred again..", "skrillex", "the chainsmokers", "tiësto", "disclosure",
+        ],
+    },
+    TopicDef {
+        id: "rock",
+        label: "Rock",
+        query: "Rock songs",
+        keywords: &["rock", "metal", "punk", "grunge", "hard rock"],
+        artists: &[
+            "linkin park", "queen", "nirvana", "metallica", "green day", "foo fighters",
+            "radiohead", "muse", "imagine dragons", "fall out boy", "paramore",
+            "bring me the horizon", "my chemical romance", "the beatles", "ac/dc",
+            "red hot chili peppers", "oasis", "coldplay", "twenty one pilots",
+        ],
+    },
+    TopicDef {
+        id: "acoustic",
+        label: "Acoustic & Ballad",
+        query: "Acoustic Ballad songs",
+        keywords: &["acoustic", "ballad", "unplugged", "piano", "guitar"],
+        artists: &["james arthur", "lewis capaldi", "dean lewis", "calum scott", "kodaline"],
+    },
+    TopicDef {
+        id: "jazz",
+        label: "Jazz & Classical",
+        query: "Jazz Classical instrumental music",
+        keywords: &["jazz", "classical", "bossa nova", "symphony", "orchestra", "instrumental"],
+        artists: &["chet baker", "miles davis", "bill evans", "joe hisaishi", "yiruma", "ludovico einaudi"],
+    },
+    TopicDef {
+        id: "latin",
+        label: "Latin",
+        query: "Latin Reggaeton songs",
+        keywords: &["latin", "reggaeton", "bachata", "salsa"],
+        artists: &["bad bunny", "karol g", "peso pluma", "j balvin", "shakira", "rosalía", "feid"],
+    },
+];
+
+fn has_hangul(text: &str) -> bool {
+    text.chars().any(|c| {
+        ('\u{AC00}'..='\u{D7AF}').contains(&c)
+            || ('\u{1100}'..='\u{11FF}').contains(&c)
+            || ('\u{3130}'..='\u{318F}').contains(&c)
+    })
+}
+
+fn has_kana(text: &str) -> bool {
+    text.chars()
+        .any(|c| ('\u{3040}'..='\u{30FF}').contains(&c))
+}
+
+fn has_cjk_ideograph(text: &str) -> bool {
+    text.chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+}
+
+fn has_vietnamese_diacritics(text: &str) -> bool {
+    const VI_CHARS: &str = "ăâđêôơưĂÂĐÊÔƠƯáàảãạấầẩẫậắằẳẵặéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ";
+    text.chars().any(|c| VI_CHARS.contains(c))
+}
+
+fn contains_keyword_token(haystack_lower: &str, kw: &str) -> bool {
+    if kw.len() >= 5 || kw.contains(' ') || kw.contains('-') {
+        return haystack_lower.contains(kw);
+    }
+    haystack_lower
+        .split(|c: char| !c.is_alphanumeric() && c != '&')
+        .any(|word| word == kw)
+}
+
+fn is_clean_music_track(track: &Track, allow_long: bool) -> bool {
+    let max_secs = if allow_long { 720 } else { 540 };
+    if track.duration_seconds > max_secs {
+        return false;
+    }
+    let lower = track.title.to_lowercase();
+    const SPAM_PATTERNS: &[&str] = &[
+        "mashup",
+        "nonstop",
+        "liên khúc",
+        "lộn xộn",
+        "1 hour",
+        "2 hours",
+        "tuyển tập",
+        "full album",
+        "500k",
+        "j-pop mix",
+        "k-pop mix",
+        "v-pop mix",
+    ];
+    !SPAM_PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+fn score_track_for_topic(track: &Track, topic_id: &str, custom_query: &str) -> f64 {
+    let mut score = if track.kind == "song" { 1.5 } else { 0.0 };
+    let combined = format!("{} {} {}", track.title, track.artist, track.album);
+    let combined_lower = combined.to_lowercase();
+    let artist_tokens: Vec<String> = split_artist_names(&track.artist)
+        .into_iter()
+        .map(|s| s.to_lowercase())
+        .collect();
+
+    if let Some(def) = TOPIC_CATALOG.iter().find(|d| d.id == topic_id) {
+        for tok in &artist_tokens {
+            if def.artists.iter().any(|a| a == tok) {
+                score += 6.0;
+                break;
+            }
+        }
+        for kw in def.keywords {
+            if contains_keyword_token(&combined_lower, kw) {
+                score += 2.5;
+                break;
+            }
+        }
+    } else if !custom_query.is_empty() {
+        let q_lower = custom_query.to_lowercase();
+        if combined_lower.contains(&q_lower) {
+            score += 3.0;
+        }
+    }
+
+    match topic_id {
+        "jpop" => {
+            if has_kana(&combined) {
+                score += 6.0;
+            } else if has_hangul(&combined) {
+                score -= 5.0;
+            }
+            if let Some(kpop_def) = TOPIC_CATALOG.iter().find(|d| d.id == "kpop") {
+                if artist_tokens.iter().any(|tok| kpop_def.artists.iter().any(|a| a == tok)) {
+                    score -= 4.0;
+                }
+            }
+        }
+        "kpop" => {
+            if has_hangul(&combined) {
+                score += 6.0;
+            } else if has_kana(&combined) {
+                score -= 4.0;
+            }
+        }
+        "vpop" => {
+            if has_vietnamese_diacritics(&combined) {
+                score += 6.0;
+            }
+        }
+        "cpop" => {
+            if has_cjk_ideograph(&combined) && !has_kana(&combined) && !has_hangul(&combined) {
+                score += 6.0;
+            }
+        }
+        _ => {}
+    }
+
+    score
+}
+
+fn detect_user_topics(
+    history: &[SeedTrackInput],
+    likes: &[SeedTrackInput],
+    followed_artists: &[SeedArtistInput],
+    vibes: &[String],
+    custom_topics: &[String],
+    hidden_topics: &[String],
+) -> Vec<TopicShelf> {
+    let hidden_set: HashSet<String> = hidden_topics
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let is_hidden = |id: &str, label: &str| -> bool {
+        hidden_set.contains(&id.to_lowercase()) || hidden_set.contains(&label.to_lowercase())
+    };
+
+    let mut scores: HashMap<&'static str, f64> = HashMap::new();
+
+    let mut score_entry = |title: &str, artist: &str, album: &str, weight: f64| {
+        let combined = format!("{title} {artist} {album}");
+        let combined_lower = combined.to_lowercase();
+        let artist_tokens: Vec<String> = split_artist_names(artist)
+            .into_iter()
+            .map(|s| s.to_lowercase())
+            .collect();
+
+        if has_hangul(&combined) {
+            *scores.entry("kpop").or_insert(0.0) += 3.5 * weight;
+        }
+        if has_kana(&combined) {
+            *scores.entry("jpop").or_insert(0.0) += 3.5 * weight;
+        } else if has_cjk_ideograph(&combined) && !has_hangul(&combined) {
+            *scores.entry("cpop").or_insert(0.0) += 2.2 * weight;
+        }
+        if has_vietnamese_diacritics(&combined) {
+            *scores.entry("vpop").or_insert(0.0) += 3.0 * weight;
+        }
+
+        for def in TOPIC_CATALOG {
+            let mut matched = false;
+            for tok in &artist_tokens {
+                if def.artists.iter().any(|a| a == tok) {
+                    *scores.entry(def.id).or_insert(0.0) += 3.2 * weight;
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                for kw in def.keywords {
+                    if contains_keyword_token(&combined_lower, kw) {
+                        *scores.entry(def.id).or_insert(0.0) += 2.2 * weight;
+                        break;
+                    }
+                }
+            }
+        }
+    };
+
+    for a in followed_artists {
+        if let Some(name) = a.name.as_deref() {
+            score_entry("", name, "", 2.0);
+        }
+    }
+    for t in likes.iter().take(30) {
+        score_entry(
+            t.title.as_deref().unwrap_or(""),
+            t.artist.as_deref().unwrap_or(""),
+            t.album.as_deref().unwrap_or(""),
+            1.6,
+        );
+    }
+    for t in history.iter().take(30) {
+        let play_boost = (t.play_count.unwrap_or(1).clamp(1, 16) as f64).sqrt();
+        score_entry(
+            t.title.as_deref().unwrap_or(""),
+            t.artist.as_deref().unwrap_or(""),
+            t.album.as_deref().unwrap_or(""),
+            play_boost,
+        );
+    }
+
+    for v in vibes.iter().take(8) {
+        let clean = v.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let lower = clean.to_lowercase();
+        for def in TOPIC_CATALOG {
+            if def.label.to_lowercase() == lower
+                || def.keywords.iter().any(|kw| contains_keyword_token(&lower, kw))
+            {
+                *scores.entry(def.id).or_insert(0.0) += 1.2;
+            }
+        }
+    }
+
+    let mut ranked: Vec<(&TopicDef, f64)> = TOPIC_CATALOG
+        .iter()
+        .filter(|def| !is_hidden(def.id, def.label))
+        .filter_map(|def| scores.get(def.id).map(|&s| (def, s)))
+        .filter(|(_, s)| *s > 0.0)
+        .collect();
+    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut out: Vec<TopicShelf> = ranked
+        .into_iter()
+        .take(5)
+        .map(|(def, _)| TopicShelf {
+            id: def.id.to_string(),
+            label: def.label.to_string(),
+            query: def.query.to_string(),
+            tracks: vec![],
+            next_cursor: None,
+            has_more: false,
+        })
+        .collect();
+
+    // Append user-added custom tags (or restore catalog matches if user re-added them)
+    for raw in custom_topics.iter().take(16) {
+        let clean = raw.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let lower = clean.to_lowercase();
+        if let Some(def) = TOPIC_CATALOG.iter().find(|d| {
+            d.id == lower
+                || d.label.eq_ignore_ascii_case(clean)
+                || d.keywords.iter().any(|k| *k == lower)
+        }) {
+            if !is_hidden(def.id, def.label) && !out.iter().any(|t| t.id == def.id) {
+                out.push(TopicShelf {
+                    id: def.id.to_string(),
+                    label: def.label.to_string(),
+                    query: def.query.to_string(),
+                    tracks: vec![],
+                    next_cursor: None,
+                    has_more: false,
+                });
+            }
+            continue;
+        }
+        let slug: String = lower
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let id = format!("vibe_{}", slug.trim_matches('_'));
+        if !is_hidden(&id, clean)
+            && !out.iter().any(|t| t.id == id || t.label.eq_ignore_ascii_case(clean))
+        {
+            out.push(TopicShelf {
+                id,
+                label: clean.to_string(),
+                query: format!("{clean} songs"),
+                tracks: vec![],
+                next_cursor: None,
+                has_more: false,
+            });
+        }
+    }
+
+    for default_id in ["pop", "kpop", "jpop", "lofi"] {
+        if out.len() >= 4 {
+            break;
+        }
+        if out.iter().any(|t| t.id == default_id) {
+            continue;
+        }
+        if let Some(def) = TOPIC_CATALOG.iter().find(|d| d.id == default_id) {
+            if !is_hidden(def.id, def.label) {
+                out.push(TopicShelf {
+                    id: def.id.to_string(),
+                    label: def.label.to_string(),
+                    query: def.query.to_string(),
+                    tracks: vec![],
+                    next_cursor: None,
+                    has_more: false,
+                });
+            }
+        }
+    }
+
+    out
+}
+
+fn resolve_topic_query(topic_id: &str, custom_query: &str) -> (String, String) {
+    let clean_id = topic_id.trim().to_lowercase();
+    if let Some(def) = TOPIC_CATALOG.iter().find(|d| d.id == clean_id) {
+        return (def.id.to_string(), def.query.to_string());
+    }
+    let clean_query: String = custom_query.trim().chars().take(80).collect();
+    if clean_query.is_empty() {
+        return (String::new(), String::new());
+    }
+    let key = if clean_id.is_empty() {
+        format!("q:{}", clean_query.to_lowercase())
+    } else {
+        clean_id
+    };
+    (key, clean_query)
+}
+
+fn partition_topic_tracks(
+    raw_tracks: Vec<Track>,
+    skipped_set: &HashSet<&str>,
+    limit: usize,
+) -> (Vec<Track>, Vec<Track>) {
+    let mut final_tracks = Vec::new();
+    let mut overflow = Vec::new();
+    let mut artist_counts: HashMap<String, usize> = HashMap::new();
+
+    for t in raw_tracks {
+        if skipped_set.contains(t.id.as_str()) {
+            continue;
+        }
+        if final_tracks.len() < limit {
+            let key = t.artist.to_lowercase();
+            let cnt = artist_counts.entry(key).or_insert(0);
+            if *cnt >= 2 {
+                overflow.push(t);
+                continue;
+            }
+            *cnt += 1;
+            final_tracks.push(t);
+        } else {
+            overflow.push(t);
+        }
+    }
+    let mut remaining = Vec::new();
+    for t in overflow {
+        if final_tracks.len() < limit {
+            final_tracks.push(t);
+        } else {
+            remaining.push(t);
+        }
+    }
+    (final_tracks, remaining)
+}
+
 fn find_first_key<'a>(val: &'a Value, target: &str) -> Option<&'a Value> {
     match val {
         Value::Object(map) => {
@@ -3893,5 +5625,106 @@ mod tests {
             parse_master_hls_audio(m3u8).as_deref(),
             Some("https://cdn.example.com/med.m3u8")
         );
+    }
+
+    #[test]
+    fn detects_user_topics_accurately_without_short_token_false_positives() {
+        let history = vec![
+            SeedTrackInput {
+                id: Some("1".into()),
+                artist: Some("YOASOBI".into()),
+                title: Some("アイドル".into()),
+                album: None,
+                play_count: Some(9),
+            },
+            SeedTrackInput {
+                id: Some("2".into()),
+                artist: Some("NewJeans".into()),
+                title: Some("Super Shy".into()),
+                album: None,
+                play_count: Some(4),
+            },
+            SeedTrackInput {
+                id: Some("3".into()),
+                artist: Some("Avicii".into()),
+                title: Some("Wake Me Up".into()),
+                album: None,
+                play_count: Some(1),
+            },
+        ];
+        let likes = vec![SeedTrackInput {
+            id: Some("4".into()),
+            artist: Some("Sơn Tùng M-TP".into()),
+            title: Some("Chúng Ta Của Hiện Tại".into()),
+            album: None,
+            play_count: None,
+        }];
+        let followed = vec![SeedArtistInput {
+            id: Some("UC123456".into()),
+            name: Some("BTS".into()),
+        }];
+
+        let topics = detect_user_topics(&history, &likes, &followed, &[], &["Anime OST".into()], &["edm".into()]);
+        let ids: Vec<&str> = topics.iter().map(|t| t.id.as_str()).collect();
+        assert!(ids.contains(&"jpop"));
+        assert!(ids.contains(&"kpop"));
+        assert!(ids.contains(&"vpop"));
+        assert!(!ids.contains(&"edm"));
+        assert!(ids.contains(&"vibe_anime_ost"));
+        // "Avicii" must not trigger K-Pop via "v" or "iu"
+        assert!(!contains_keyword_token("lollipop", "pop"));
+        assert!(!is_clean_music_track(
+            &Track {
+                id: "x".into(),
+                title: "500K NHẠC LỘN XỘN".into(),
+                artist: "DJ".into(),
+                artists: vec![],
+                artist_id: String::new(),
+                artist_details: vec![],
+                album: String::new(),
+                album_id: String::new(),
+                duration_seconds: 1800,
+                duration_text: "30:00".into(),
+                thumbnail: String::new(),
+                high_res_thumbnail: String::new(),
+                kind: "video".into(),
+                is_explicit: false,
+            },
+            false
+        ));
+    }
+
+    #[test]
+    fn normalizes_artist_card_item() {
+        let raw = json!({
+            "musicTwoRowItemRenderer": {
+                "title": { "runs": [{ "text": "YOASOBI" }] },
+                "subtitle": { "runs": [{ "text": "Artist • 14M monthly audience" }] },
+                "navigationEndpoint": {
+                    "browseEndpoint": {
+                        "browseId": "UCvpred03k_test123",
+                        "browseEndpointContextSupportedConfigs": {
+                            "browseEndpointContextMusicConfig": {
+                                "pageType": "MUSIC_PAGE_TYPE_ARTIST"
+                            }
+                        }
+                    }
+                },
+                "thumbnailRenderer": {
+                    "musicThumbnailRenderer": {
+                        "thumbnail": {
+                            "thumbnails": [
+                                { "url": "https://lh3.googleusercontent.com/art=w226-h226", "width": 226 }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let card = normalize_artist_item(&raw).expect("artist card");
+        assert_eq!(card.id, "UCvpred03k_test123");
+        assert_eq!(card.name, "YOASOBI");
+        assert_eq!(card.subscribers, "14M monthly audience");
+        assert!(card.thumbnail.contains("=w544-h544"));
     }
 }

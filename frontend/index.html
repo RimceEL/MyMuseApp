@@ -132,6 +132,14 @@
 
           <div class="lib-section">
             <div class="lib-section-head">
+              <span class="lib-section-title" data-i18n="followedArtistsTitle">Followed Artists</span>
+              <span id="lib-artists-count" class="lib-count-badge">0</span>
+            </div>
+            <div id="lib-artists-list" class="lib-items-list"></div>
+          </div>
+
+          <div class="lib-section">
+            <div class="lib-section-head">
               <span class="lib-section-title" data-i18n="savedAlbumsTitle">Saved Albums</span>
               <span id="lib-albums-count" class="lib-count-badge">0</span>
             </div>
@@ -160,6 +168,22 @@
             </div>
           </div>
 
+          <div id="home-replay-section" class="home-shelf hidden">
+            <div class="shelf-header">
+              <h2 data-i18n="replayShelfTitle">Listen Again</h2>
+              <button id="play-replay-btn" class="text-link" type="button" data-i18n="playAll">Play All</button>
+            </div>
+            <div id="home-replay-grid" class="card-shelf-row"></div>
+          </div>
+
+          <div id="home-hits-section" class="home-shelf hidden">
+            <div class="shelf-header">
+              <h2 data-i18n="todaysHitsTitle">Today's Hits</h2>
+              <button id="play-hits-btn" class="text-link" type="button" data-i18n="playAll">Play All</button>
+            </div>
+            <div id="home-hits-grid" class="card-shelf-row"></div>
+          </div>
+
           <div id="home-smart-section" class="home-shelf hidden">
             <div class="shelf-header">
               <h2 data-i18n="smartShelfTitle">Made for You</h2>
@@ -169,6 +193,22 @@
               </div>
             </div>
             <div id="home-smart-grid" class="card-grid card-grid-smart"></div>
+          </div>
+
+          <div id="home-topics-section" class="home-shelf hidden">
+            <div class="shelf-header">
+              <h2 data-i18n="topicsShelfTitle">Music by Topic</h2>
+              <button id="play-topic-btn" class="text-link" type="button" data-i18n="playAll">Play All</button>
+            </div>
+            <div id="home-topic-pills" class="topic-pills" role="tablist" aria-label="Music topics"></div>
+            <div id="home-topic-grid" class="card-shelf-row"></div>
+          </div>
+
+          <div id="home-artists-section" class="home-shelf hidden">
+            <div class="shelf-header">
+              <h2 data-i18n="artistsForYouTitle">Artists for You</h2>
+            </div>
+            <div id="home-artists-grid" class="artist-shelf-row"></div>
           </div>
 
           <div id="home-recent-section" class="home-shelf hidden">
@@ -206,6 +246,7 @@
               <div class="inline-row" style="margin-top:12px;">
                 <button id="artist-play-all-btn" class="btn-primary" type="button" data-i18n="playAll">Play All</button>
                 <button id="artist-shuffle-btn" class="btn-secondary" type="button" data-i18n="shufflePlay">Shuffle</button>
+                <button id="artist-follow-btn" class="btn-secondary hidden" type="button" data-i18n="followArtistBtn">Follow</button>
                 <button id="album-save-btn" class="btn-secondary hidden" type="button" data-i18n="saveAlbumBtn">Save Album</button>
               </div>
             </div>

@@ -8,11 +8,15 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const frontendDir = path.resolve(__dirname, '../frontend');
 
 const storageMap = new Map();
-globalThis.localStorage = {
-  getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
-  setItem: (k, v) => storageMap.set(k, String(v)),
-  removeItem: (k) => storageMap.delete(k),
-};
+Object.defineProperty(globalThis, 'localStorage', {
+  value: {
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => storageMap.set(k, String(v)),
+    removeItem: (k) => storageMap.delete(k),
+  },
+  configurable: true,
+  writable: true,
+});
 
 const { TRANSLATIONS, createTranslator } = await import('../frontend/js/i18n.js');
 const {
@@ -20,8 +24,15 @@ const {
   store,
   sanitizeTrack,
   sanitizeAlbum,
+  sanitizeArtist,
   isAlbumSaved,
   toggleSaveAlbum,
+  isArtistFollowed,
+  toggleFollowArtist,
+  syncFollowedArtistMeta,
+  recordHistory,
+  recordSkip,
+  getListenAgainTracks,
   importPersonalData,
   exportPersonalData,
 } = await import('../frontend/js/state.js');
@@ -323,4 +334,89 @@ test('AudioEngine DSP graph applies distinct EQ curves and active RMS Sound Chec
     globalThis.Audio = prevAudio;
     globalThis.window = prevWindow;
   }
+});
+
+test('followedArtists and Listen Again playStats track replays, skips, and backup cleanly', () => {
+  const artist = sanitizeArtist({ id: 'UC_kpop_1', name: 'NewJeans', thumbnail: 'https://lh3.googleusercontent.com/a' });
+  assert.equal(artist.id, 'UC_kpop_1');
+  assert.equal(toggleFollowArtist(artist), true);
+  assert.equal(isArtistFollowed('UC_kpop_1', 'NewJeans'), true);
+
+  syncFollowedArtistMeta({ id: 'UC_kpop_1', name: 'NewJeans', subscribers: '8M subscribers' });
+  assert.equal(store.followedArtists[0].subscribers, '8M subscribers');
+
+  store.likes = [];
+  store.history = [];
+  store.playStats = {};
+  store.skippedIds = [];
+
+  const t1 = { id: 'vid_replay_1', title: 'Super Shy', artist: 'NewJeans' };
+  const t2 = { id: 'vid_replay_2', title: 'Idol', artist: 'YOASOBI' };
+  const t3 = { id: 'vid_skip_3', title: 'Skipped Track', artist: 'Someone' };
+
+  recordHistory(t1);
+  recordHistory(t2);
+  recordHistory(t1);
+  recordHistory(t1);
+  recordHistory(t3);
+  recordSkip(t3.id);
+
+  const replayList = getListenAgainTracks(10);
+  assert.equal(replayList.length >= 1, true);
+  assert.equal(replayList[0].id, 'vid_replay_1');
+  assert.equal(replayList[0]._playCount, 3);
+  assert.equal(replayList.some((t) => t.id === 'vid_skip_3'), false);
+
+  const exported = JSON.parse(exportPersonalData());
+  assert.equal(exported.followedArtists.length, 1);
+  assert.equal(exported.playStats.vid_replay_1.count, 3);
+
+  store.followedArtists = [];
+  store.playStats = {};
+  importPersonalData(JSON.stringify(exported));
+  assert.equal(isArtistFollowed('UC_kpop_1', 'NewJeans'), true);
+  assert.equal(store.playStats.vid_replay_1.count, 3);
+
+  assert.equal(toggleFollowArtist(artist), false);
+  assert.equal(isArtistFollowed('UC_kpop_1', 'NewJeans'), false);
+
+  store.prefs = {
+    ...store.prefs,
+    customTopics: ['City Pop', '  city pop  ', 'Acoustic'],
+    hiddenTopics: ['edm', 'EDM'],
+  };
+  const prefsExport = JSON.parse(exportPersonalData());
+  store.prefs = { ...store.prefs, customTopics: [], hiddenTopics: [] };
+  importPersonalData(JSON.stringify(prefsExport));
+  assert.deepEqual(store.prefs.customTopics, ['City Pop', 'Acoustic']);
+  assert.deepEqual(store.prefs.hiddenTopics, ['edm']);
+});
+
+test('new Home discovery shelves, topic pills, artist cards, and follow controls exist in HTML & CSS', () => {
+  const html = fs.readFileSync(path.join(frontendDir, 'index.html'), 'utf8');
+  const css = fs.readFileSync(path.join(frontendDir, 'style.css'), 'utf8');
+
+  for (const id of [
+    'home-replay-section',
+    'home-replay-grid',
+    'home-hits-section',
+    'home-hits-grid',
+    'home-topics-section',
+    'home-topic-pills',
+    'home-topic-grid',
+    'home-artists-section',
+    'home-artists-grid',
+    'artist-follow-btn',
+    'lib-artists-list',
+    'lib-artists-count',
+  ]) {
+    assert.equal(html.includes(`id="${id}"`), true, `Missing required element id: ${id}`);
+  }
+
+  assert.equal(/@property\s+--sb-alpha\b/.test(css), true, 'scrollbar alpha property missing');
+  assert.equal(/\.is-scrolling::-webkit-scrollbar-thumb:hover\s*\{/.test(css), true, 'scrolling-only scrollbar hover rule missing');
+  assert.equal(/\.card-shelf-row,\s*\.artist-shelf-row\s*\{/.test(css), true, 'horizontal shelf row styles missing');
+  assert.equal(/\.topic-chip\.active\s*\{/.test(css), true, 'topic chip active style missing');
+  assert.equal(/\.shelf-end-loader\s*\{/.test(css), true, 'shelf end loader style missing');
+  assert.equal(/\.artist-card-follow\.following\s*\{/.test(css), true, 'artist follow button active style missing');
 });

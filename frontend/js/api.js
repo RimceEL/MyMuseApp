@@ -113,16 +113,57 @@ export async function fetchExplore({
   };
 }
 
-export async function fetchSmartRecommendations({ history = [], likes = [], skippedIds = [] } = {}) {
+export async function fetchSmartRecommendations({
+  history = [],
+  likes = [],
+  followedArtists = [],
+  vibes = [],
+  customTopics = [],
+  hiddenTopics = [],
+  skippedIds = [],
+  playStats = {},
+} = {}) {
+  const compactTrack = (t) => ({
+    id: t.id,
+    title: t.title,
+    artist: t.artist,
+    album: t.album || '',
+    playCount: playStats?.[t.id]?.count || 1,
+  });
   return requestJson('/api/recommendations', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      history: history.slice(0, 20),
-      likes: likes.slice(0, 20),
+      history: history.slice(0, 25).map(compactTrack),
+      likes: likes.slice(0, 25).map(compactTrack),
+      followedArtists: followedArtists.slice(0, 20).map((a) => ({ id: a.id || '', name: a.name || '' })),
+      vibes: vibes.slice(0, 8),
+      customTopics: customTopics.slice(0, 16),
+      hiddenTopics: hiddenTopics.slice(0, 32),
       skippedIds: skippedIds.slice(0, 40),
     }),
   });
+}
+
+export async function fetchTopicTracks({ id = '', query = '', cursor = '', skippedIds = [], signal } = {}) {
+  const params = new URLSearchParams();
+  if (id) params.set('id', id);
+  if (query) params.set('q', query);
+  if (cursor) params.set('cursor', cursor);
+  if (skippedIds.length > 0) params.set('skipped', skippedIds.slice(0, 40).join(','));
+  return requestJson(`/api/topic?${params.toString()}`, { signal });
+}
+
+export async function fetchMoreHits({ cursor = '', signal } = {}) {
+  if (!cursor) return { tracks: [], nextCursor: null, hasMore: false };
+  const params = new URLSearchParams({ cursor });
+  return requestJson(`/api/hits?${params.toString()}`, { signal });
+}
+
+export async function fetchMoreArtistsForYou({ cursor = '', signal } = {}) {
+  if (!cursor) return { artists: [], nextCursor: null, hasMore: false };
+  const params = new URLSearchParams({ cursor });
+  return requestJson(`/api/artists-for-you?${params.toString()}`, { signal });
 }
 
 export async function fetchUpNext(videoId, excludeIds = [], skippedIds = [], limit = 25) {
