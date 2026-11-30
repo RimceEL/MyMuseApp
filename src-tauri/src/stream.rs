@@ -126,15 +126,50 @@ struct PrefetchItem {
 struct ProgressiveState {
     final_path: PathBuf,
     part_path: PathBuf,
+    video_id: String,
+    epoch: u64,
+    is_bg_prefetch: bool,
     needs_remux: bool,
     remux_done: AtomicBool,
     total_size: AtomicU64,
     downloaded_bytes: AtomicU64,
     done: AtomicBool,
-    active_readers: AtomicUsize,
+    cleaned_up: AtomicBool,
+    abort_flag: AtomicBool,
+    active_waiters: AtomicUsize,
     error: StdMutex<Option<String>>,
-    mem_buf: StdMutex<Option<Vec<u8>>>,
     progress_tx: watch::Sender<(u64, bool, Option<String>)>,
+}
+
+struct ProgressiveConsumerGuard {
+    state: Arc<ProgressiveState>,
+}
+
+impl Drop for ProgressiveConsumerGuard {
+    fn drop(&mut self) {
+        self.state.active_waiters.fetch_sub(1, Ordering::AcqRel);
+        maybe_cleanup_progressive_artifacts(&self.state);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SidxSegment {
+    byte_offset: u64,
+    start_secs: f64,
+}
+
+#[derive(Debug, Clone)]
+struct Mp4InitIndex {
+    init_bytes: Bytes,
+    is_fmp4: bool,
+    has_sidx: bool,
+    sidx_end_offset: u64,
+    segments: Vec<SidxSegment>,
+}
+
+struct InflightResolveEntry {
+    allow_ytdlp: bool,
+    tx: broadcast::Sender<Result<ResolvedAudio, (u16, String)>>,
 }
 
 enum ActiveDownloadEntry {
@@ -209,7 +244,7 @@ impl StreamError {
 }
 
 struct InflightResolveGuard<'a> {
-    map: &'a StdMutex<HashMap<String, broadcast::Sender<Result<ResolvedAudio, (u16, String)>>>>,
+    map: &'a StdMutex<HashMap<String, InflightResolveEntry>>,
     key: String,
     done: bool,
 }
@@ -219,7 +254,7 @@ impl<'a> InflightResolveGuard<'a> {
         self.done = true;
         let tx = {
             let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
-            guard.remove(&self.key)
+            guard.remove(&self.key).map(|e| e.tx)
         };
         if let Some(tx) = tx {
             let payload = match res {
@@ -283,12 +318,16 @@ pub struct StreamPipeline {
     resolved_cache: TTLCache<ResolvedAudio>,
     fallback_id_map: TTLCache<String>,
     verified_cache_meta: TTLCache<CachedFileMeta>,
+    mp4_init_cache: TTLCache<Mp4InitIndex>,
     last_touch_at: StdMutex<HashMap<PathBuf, u64>>,
-    inflight_resolves: StdMutex<HashMap<String, broadcast::Sender<Result<ResolvedAudio, (u16, String)>>>>,
+    inflight_resolves: StdMutex<HashMap<String, InflightResolveEntry>>,
     active_downloads: StdMutex<HashMap<PathBuf, ActiveDownloadEntry>>,
     prefetch_queue: StdMutex<VecDeque<PrefetchItem>>,
     prefetch_seen: StdMutex<HashSet<String>>,
     active_prefetches: AtomicUsize,
+    foreground_epoch: AtomicU64,
+    prefetch_epoch: Arc<AtomicU64>,
+    foreground_video: StdMutex<String>,
     telemetry: Arc<TelemetryState>,
 }
 
@@ -299,8 +338,11 @@ impl StreamPipeline {
         ytdlp: Arc<YtdlpRunner>,
         innertube: Arc<InnertubeClient>,
     ) -> Arc<Self> {
+        // Avoid setting a total body `.timeout()` on the shared streaming client:
+        // reqwest `.timeout()` covers the entire response body transfer and aborts long streams.
         let http = Client::builder()
-            .timeout(Duration::from_secs(20))
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(20))
             .tcp_nodelay(true)
             .pool_max_idle_per_host(8)
             .pool_idle_timeout(Duration::from_secs(45))
@@ -322,14 +364,67 @@ impl StreamPipeline {
             resolved_cache: TTLCache::new(120, DEFAULT_STREAM_TTL),
             fallback_id_map: TTLCache::new(200, Duration::from_secs(12 * 60 * 60)),
             verified_cache_meta: TTLCache::new(150, Duration::from_secs(6 * 60 * 60)),
+            mp4_init_cache: TTLCache::new(12, Duration::from_secs(30 * 60)),
             last_touch_at: StdMutex::new(HashMap::new()),
             inflight_resolves: StdMutex::new(HashMap::new()),
             active_downloads: StdMutex::new(HashMap::new()),
             prefetch_queue: StdMutex::new(VecDeque::new()),
             prefetch_seen: StdMutex::new(HashSet::new()),
             active_prefetches: AtomicUsize::new(0),
+            foreground_epoch: AtomicU64::new(0),
+            prefetch_epoch: Arc::new(AtomicU64::new(0)),
+            foreground_video: StdMutex::new(String::new()),
             telemetry: Arc::new(TelemetryState::default()),
         })
+    }
+
+    fn record_foreground_video(&self, video_id: &str, force_reload: bool) -> u64 {
+        let mut guard = self
+            .foreground_video
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if force_reload || *guard != video_id {
+            *guard = video_id.to_string();
+            let fg = self.foreground_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            self.prefetch_epoch.fetch_add(1, Ordering::AcqRel);
+            drop(guard);
+
+            // Cancel any queued background prefetch items for prior tracks so new track starts uncontested.
+            let mut q = self
+                .prefetch_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            q.retain(|item| item.video_id == video_id);
+            drop(q);
+            let mut seen = self
+                .prefetch_seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            seen.retain(|k| k.contains(&format!(":{video_id}:")));
+            fg
+        } else {
+            self.foreground_epoch.load(Ordering::Acquire)
+        }
+    }
+
+    fn is_download_abandoned(&self, my_epoch: u64, video_id: &str) -> bool {
+        let cur_epoch = self.foreground_epoch.load(Ordering::Acquire);
+        if cur_epoch == my_epoch {
+            return false;
+        }
+        let guard = self
+            .foreground_video
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.as_str() != video_id
+    }
+
+    fn is_progressive_abandoned(&self, st: &ProgressiveState) -> bool {
+        if st.is_bg_prefetch {
+            return self.prefetch_epoch.load(Ordering::Acquire) != st.epoch;
+        }
+        st.active_waiters.load(Ordering::Acquire) == 0
+            && self.is_download_abandoned(st.epoch, &st.video_id)
     }
 
     pub async fn sanitize_legacy_m4a_cache(self: Arc<Self>) {
@@ -461,50 +556,98 @@ impl StreamPipeline {
             self.resolved_cache.delete(&cache_key);
         }
 
-        let mut rx_opt = None;
-        {
-            let mut guard = self
-                .inflight_resolves
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(tx) = guard.get(&cache_key) {
-                rx_opt = Some(tx.subscribe());
-            } else {
-                let (tx, _) = broadcast::channel(1);
-                guard.insert(cache_key.clone(), tx);
+        for _ in 0..3 {
+            if !force_refresh {
+                if let Some(cached) = self.resolved_cache.get(&cache_key) {
+                    if now_ms() < cached.expires_at_ms {
+                        return Ok(cached);
+                    }
+                }
             }
-        }
-        if let Some(mut rx) = rx_opt {
-            return match rx.recv().await {
-                Ok(Ok(resolved)) => Ok(resolved),
-                Ok(Err((code, msg))) => Err(StreamError {
-                    status: StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                    message: msg,
-                }),
-                Err(_) => Err(StreamError::internal("Resolve waiter dropped")),
+
+            let mut rx_opt: Option<(bool, broadcast::Receiver<Result<ResolvedAudio, (u16, String)>>)> =
+                None;
+            {
+                let mut guard = self
+                    .inflight_resolves
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = guard.get(&cache_key) {
+                    rx_opt = Some((entry.allow_ytdlp, entry.tx.subscribe()));
+                } else {
+                    let (tx, _) = broadcast::channel(1);
+                    guard.insert(cache_key.clone(), InflightResolveEntry { allow_ytdlp, tx });
+                }
+            }
+            if let Some((in_flight_allows_ytdlp, mut rx)) = rx_opt {
+                match rx.recv().await {
+                    Ok(Ok(resolved)) => return Ok(resolved),
+                    Ok(Err((code, msg))) => {
+                        // A fast-only pre-resolve (pointerdown) must never block foreground yt-dlp fallback
+                        if allow_ytdlp && !in_flight_allows_ytdlp {
+                            continue;
+                        }
+                        return Err(StreamError {
+                            status: StatusCode::from_u16(code)
+                                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                            message: msg,
+                        });
+                    }
+                    // If the original caller cancelled/dropped mid-resolve, take over cleanly
+                    Err(_) => continue,
+                }
+            }
+
+            let inflight_guard = InflightResolveGuard {
+                map: &self.inflight_resolves,
+                key: cache_key.clone(),
+                done: false,
             };
+            let res = self
+                .resolve_audio_uncached(
+                    video_id,
+                    preferred_codec,
+                    format_pref,
+                    hint,
+                    &cache_key,
+                    bypass_fast_extract,
+                    excluded_clients,
+                    allow_ytdlp,
+                )
+                .await;
+            inflight_guard.complete(&res);
+            self.process_prefetch_queue();
+            return res;
         }
 
-        let inflight_guard = InflightResolveGuard {
-            map: &self.inflight_resolves,
-            key: cache_key.clone(),
-            done: false,
-        };
-        let res = self
-            .resolve_audio_uncached(
-                video_id,
-                preferred_codec,
-                format_pref,
-                hint,
-                &cache_key,
-                bypass_fast_extract,
-                excluded_clients,
-                allow_ytdlp,
-            )
-            .await;
-        inflight_guard.complete(&res);
-        self.process_prefetch_queue();
-        res
+        Err(StreamError::internal("Resolve waiter dropped"))
+    }
+
+    async fn refresh_after_403(
+        self: &Arc<Self>,
+        current: &ResolvedAudio,
+        failed_clients: &mut Vec<String>,
+        preferred_codec: &str,
+        format_pref: &str,
+        hint: &TrackHint,
+    ) -> Result<ResolvedAudio, StreamError> {
+        self.innertube.mark_client_download_403(&current.client_used);
+        if !current.client_used.is_empty() && !failed_clients.contains(&current.client_used) {
+            failed_clients.push(current.client_used.clone());
+        }
+        let excl: Vec<&str> = failed_clients.iter().map(String::as_str).collect();
+        let bypass_fast = current.client_used == "ytdlp" || current.client_used.is_empty();
+        self.resolve_audio_internal(
+            &current.original_id,
+            preferred_codec,
+            format_pref,
+            hint,
+            true,
+            bypass_fast,
+            &excl,
+            true,
+        )
+        .await
     }
 
     pub async fn get_cached_track_info(
@@ -612,7 +755,6 @@ impl StreamPipeline {
             "webm",
         );
 
-        let now = now_ms();
         let mut total_size = primary.filesize;
         if total_size == 0 && primary.protocol != "m3u8_native" {
             total_size = if primary.filesize_approx > 0 {
@@ -620,16 +762,6 @@ impl StreamPipeline {
             } else {
                 extract_clen_from_url(&primary.url)
             };
-        }
-
-        let will_use_fast_hls = hls.is_some()
-            && (data.duration == 0 || data.duration <= 1500)
-            && (ext != "m4a" || total_size == 0 || available_at_ms.saturating_sub(now) > 1000);
-
-        if total_size == 0 && primary.protocol != "m3u8_native" && !will_use_fast_hls {
-            total_size = self
-                .probe_total_size(&primary.url, &primary.http_headers, available_at_ms)
-                .await;
         }
 
         let ttl = compute_expiry_duration(&primary.url);
@@ -758,52 +890,6 @@ impl StreamPipeline {
                 }
                 Err(StreamError::internal(err.message))
             }
-        }
-    }
-
-    async fn probe_total_size(
-        &self,
-        url: &str,
-        headers: &HashMap<String, String>,
-        available_at_ms: u64,
-    ) -> u64 {
-        let from_url = extract_clen_from_url(url);
-        if from_url > 0 {
-            return from_url;
-        }
-        wait_until_ms(available_at_ms).await;
-
-        let mut req = self.http.get(url).timeout(Duration::from_secs(8));
-        for (k, v) in headers {
-            req = req.header(k, v);
-        }
-        req = req.header(header::RANGE, "bytes=0-0");
-
-        let Ok(res) = req.send().await else {
-            return 0;
-        };
-        if !res.status().is_success() {
-            return 0;
-        }
-        if let Some(cr) = res
-            .headers()
-            .get(header::CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-        {
-            if let Some(total) = cr.rsplit('/').next().and_then(|s| s.parse::<u64>().ok()) {
-                return total;
-            }
-        }
-        let len = res
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        if len > 1 {
-            len
-        } else {
-            0
         }
     }
 
@@ -956,6 +1042,7 @@ impl StreamPipeline {
         hint: &TrackHint,
         force_reload: bool,
         mse_mode: bool,
+        seek_seconds: u64,
     ) -> Result<Response, StreamError> {
         let ua = req_headers
             .get(header::USER_AGENT)
@@ -965,6 +1052,12 @@ impl StreamPipeline {
             .get(header::RANGE)
             .and_then(|v| v.to_str().ok());
         let preferred_codec = detect_preferred_codec(format_pref, ua);
+
+        let _fg_epoch = if *method == Method::GET {
+            self.record_foreground_video(video_id, force_reload)
+        } else {
+            self.foreground_epoch.load(Ordering::Acquire)
+        };
 
         // 1. Instant disk cache hit before invoking extractor
         if !force_reload {
@@ -1014,70 +1107,19 @@ impl StreamPipeline {
         let use_fast_hls =
             should_use_fast_hls(&resolved, format_pref, preferred_codec, ffmpeg_available);
 
-        // 2b. Ultra-fast first-chunk MSE live streaming for uncached AAC/M4A (<1s cold start)
+        // 2b. Stateless MSE live streaming for uncached AAC/M4A & HLS (completely independent of disk cache)
         if mse_mode && *method == Method::GET {
-            if resolved.ext == "webm" {
-                return Ok(mode_hint_response("native-stream"));
-            }
-            if !use_fast_hls
-                && resolved.ext == "m4a"
-                && resolved.total_size > 0
-                && resolved.total_size <= PROGRESSIVE_CACHE_THRESHOLD_BYTES
-            {
-                let state = self
-                    .start_progressive_download(
-                        resolved.clone(),
-                        preferred_codec.to_string(),
-                        format_pref.to_string(),
-                        hint.clone(),
-                        ffmpeg_available,
+            if !use_fast_hls && resolved.ext == "m4a" {
+                return self
+                    .stream_chunked_fmp4_mse(
+                        &resolved,
+                        video_id,
+                        preferred_codec,
+                        format_pref,
+                        hint,
+                        seek_seconds,
                     )
                     .await;
-
-                if let Err(err_msg) = wait_for_first_bytes(&state).await {
-                    return Ok((StatusCode::BAD_GATEWAY, err_msg).into_response());
-                }
-
-                let mut total_size = state.total_size.load(Ordering::Acquire);
-                if total_size == 0 {
-                    total_size = resolved.total_size;
-                }
-                if total_size > 0 {
-                    let codec_mime = mse_codec_mime(&resolved.acodec);
-                    let mut headers = HeaderMap::new();
-                    set_header(&mut headers, header::CONTENT_TYPE, "audio/mp4");
-                    set_header(&mut headers, header::CONTENT_LENGTH, &total_size.to_string());
-                    set_header(&mut headers, header::CACHE_CONTROL, "no-store");
-                    set_custom_header(&mut headers, "x-mymuse-mode", "mse-fmp4");
-                    set_custom_header(&mut headers, "x-mymuse-codec-mime", &codec_mime);
-                    set_custom_header(&mut headers, "x-mymuse-pipeline", "mse-live-fmp4");
-                    set_custom_header(
-                        &mut headers,
-                        "x-mymuse-codec",
-                        &format!("{} {}kbps", resolved.acodec, resolved.abr),
-                    );
-                    set_custom_header(&mut headers, "x-mymuse-resolved-id", &resolved.resolved_id);
-
-                    self.telemetry.record_stream(
-                        video_id,
-                        &resolved.resolved_id,
-                        "mse-live-fmp4",
-                        &resolved.acodec,
-                        resolved.abr,
-                    );
-                    self.telemetry.active_streams.fetch_add(1, Ordering::Relaxed);
-                    let guard = ActiveStreamGuard {
-                        telemetry: self.telemetry.clone(),
-                    };
-                    let tail = create_tailing_stream(
-                        state,
-                        0,
-                        total_size - 1,
-                        self.telemetry.clone(),
-                        guard,
-                    );
-                    return Ok((StatusCode::OK, headers, Body::from_stream(tail)).into_response());
-                }
             }
 
             if use_fast_hls {
@@ -1087,11 +1129,13 @@ impl StreamPipeline {
                     }
                 }
             }
+
+            return Ok(mode_hint_response("native-stream"));
         }
 
-        // 3. Fast-path HLS + faststart remux (fallback/non-MSE path)
-        if use_fast_hls {
-            if let Ok(hls_path) = self.download_fast_hls_to_cache(&resolved).await {
+        // 3. Fast-path HLS + faststart remux (non-MSE fallback for <= 25 min tracks)
+        if use_fast_hls && (resolved.duration == 0 || resolved.duration <= 1500) {
+            if let Ok(hls_path) = self.download_fast_hls_to_cache(&resolved, None).await {
                 let abr = resolved.hls.as_ref().map(|h| h.abr).unwrap_or(132);
                 if let Some(meta) = self.inspect_verified_disk_file(
                     &hls_path,
@@ -1119,7 +1163,7 @@ impl StreamPipeline {
             }
         }
 
-        // 4. Direct M4A -> parallel in-memory download + faststart remux (<= 12MB)
+        // 4. Direct M4A -> parallel in-memory download + faststart remux (<= 12MB non-MSE fallback)
         if ffmpeg_available
             && resolved.ext == "m4a"
             && resolved.total_size > 0
@@ -1150,115 +1194,8 @@ impl StreamPipeline {
             }
         }
 
-        // 5. Progressive cache-through tailing pipeline (Opus WebM <= 30MB)
-        //    with instant upstream Range bypass when user seeks ahead!
-        if resolved.total_size > 0
-            && resolved.total_size <= PROGRESSIVE_CACHE_THRESHOLD_BYTES
-            && resolved.ext != "m4a"
-        {
-            let state = self
-                .start_progressive_download(
-                    resolved.clone(),
-                    preferred_codec.to_string(),
-                    format_pref.to_string(),
-                    hint.clone(),
-                    false,
-                )
-                .await;
-
-            if *method != Method::HEAD {
-                if let Err(err_msg) = wait_for_first_bytes(&state).await {
-                    return Ok((StatusCode::BAD_GATEWAY, err_msg).into_response());
-                }
-            }
-
-            let mut total_size = state.total_size.load(Ordering::Relaxed);
-            if total_size == 0 {
-                total_size = resolved.total_size;
-            }
-            let parsed = parse_byte_range(range_hdr, total_size);
-            let (is_range, start, end) = match parsed {
-                ByteRange::Invalid => {
-                    return Ok((
-                        StatusCode::RANGE_NOT_SATISFIABLE,
-                        [(header::CONTENT_RANGE, format!("bytes */{total_size}"))],
-                    )
-                        .into_response());
-                }
-                ByteRange::Ok {
-                    is_range,
-                    start,
-                    end,
-                } => (is_range, start, end),
-            };
-
-            let downloaded = state.downloaded_bytes.load(Ordering::Relaxed);
-            let is_done = state.done.load(Ordering::Relaxed);
-            if is_range && !is_done && start > downloaded + 64 * 1024 {
-                self.telemetry
-                    .fast_seek_bypass_count
-                    .fetch_add(1, Ordering::Relaxed);
-                return self
-                    .serve_direct_upstream_range(
-                        method,
-                        range_hdr,
-                        &resolved,
-                        start,
-                        Some(end),
-                        video_id,
-                        preferred_codec,
-                        format_pref,
-                        hint,
-                        "fast-seek-range-proxy",
-                    )
-                    .await;
-            }
-
-            let content_len = end - start + 1;
-            let mut headers = HeaderMap::new();
-            set_header(&mut headers, header::CONTENT_TYPE, &resolved.mime_type);
-            set_header(&mut headers, header::ACCEPT_RANGES, "bytes");
-            set_header(&mut headers, header::CACHE_CONTROL, "public, max-age=86400");
-            set_header(&mut headers, header::CONTENT_LENGTH, &content_len.to_string());
-            set_custom_header(&mut headers, "x-mymuse-pipeline", "live-progressive");
-            set_custom_header(
-                &mut headers,
-                "x-mymuse-codec",
-                &format!("{} {}kbps", resolved.acodec, resolved.abr),
-            );
-            set_custom_header(&mut headers, "x-mymuse-resolved-id", &resolved.resolved_id);
-
-            let status = if is_range {
-                set_header(
-                    &mut headers,
-                    header::CONTENT_RANGE,
-                    &format!("bytes {start}-{end}/{total_size}"),
-                );
-                StatusCode::PARTIAL_CONTENT
-            } else {
-                StatusCode::OK
-            };
-
-            if *method == Method::HEAD {
-                return Ok((status, headers, Body::empty()).into_response());
-            }
-
-            self.telemetry.record_stream(
-                video_id,
-                &resolved.resolved_id,
-                "live-progressive",
-                &resolved.acodec,
-                resolved.abr,
-            );
-            self.telemetry.active_streams.fetch_add(1, Ordering::Relaxed);
-            let guard = ActiveStreamGuard {
-                telemetry: self.telemetry.clone(),
-            };
-            let tail = create_tailing_stream(state, start, end, self.telemetry.clone(), guard);
-            return Ok((status, headers, Body::from_stream(tail)).into_response());
-        }
-
-        // 6. Direct Range Proxy Pipeline (> 30MB long mixes or unknown size)
+        // 5. Stateless Direct Range Proxy Pipeline (WebM/Opus, >12MB M4A non-MSE, long mixes, or unknown size)
+        //    Background disk caching runs independently after playback stabilizes so track switches never stall.
         let (start, end_opt) = if resolved.total_size > 0 {
             match parse_byte_range(range_hdr, resolved.total_size) {
                 ByteRange::Invalid => {
@@ -1413,13 +1350,17 @@ impl StreamPipeline {
         };
 
         let mut active = resolved.clone();
+        let mut failed_clients: Vec<String> = Vec::new();
         let mut upstream = self
             .fetch_upstream_with_retry(&active, Some(&range_str))
             .await?;
 
-        if upstream.status().as_u16() == 403 {
+        for _ in 0..2 {
+            if upstream.status().as_u16() != 403 {
+                break;
+            }
             active = self
-                .resolve_audio_with_opts(video_id, preferred_codec, format_pref, hint, true, true)
+                .refresh_after_403(&active, &mut failed_clients, preferred_codec, format_pref, hint)
                 .await?;
             upstream = self
                 .fetch_upstream_with_retry(&active, Some(&range_str))
@@ -1451,12 +1392,26 @@ impl StreamPipeline {
         );
         set_custom_header(&mut headers, "x-mymuse-resolved-id", &active.resolved_id);
 
-        if let Some(cr) = upstream.headers().get(header::CONTENT_RANGE) {
+        let cr_hdr = upstream.headers().get(header::CONTENT_RANGE).cloned();
+        if let Some(ref cr) = cr_hdr {
             headers.insert(header::CONTENT_RANGE, cr.clone());
         }
         if let Some(cl) = upstream.headers().get(header::CONTENT_LENGTH) {
             headers.insert(header::CONTENT_LENGTH, cl.clone());
         }
+
+        let (initial_cursor, expected_end) = cr_hdr
+            .as_ref()
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range_bounds)
+            .map(|(s, e)| (s, Some(e)))
+            .unwrap_or((start, end_opt));
+        let accepts_ranges = status == StatusCode::PARTIAL_CONTENT
+            || upstream
+                .headers()
+                .get(header::ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
 
         self.telemetry.record_stream(
             video_id,
@@ -1474,27 +1429,120 @@ impl StreamPipeline {
         let guard = ActiveStreamGuard {
             telemetry: self.telemetry.clone(),
         };
-        let byte_stream = upstream.bytes_stream();
-        let telemetry = self.telemetry.clone();
 
-        let wrapped = stream::unfold((byte_stream, guard), move |(mut bs, guard)| {
-            let telemetry = telemetry.clone();
-            async move {
-                use futures::StreamExt;
-                match bs.next().await {
+        struct DirectResumeState {
+            pipeline: Arc<StreamPipeline>,
+            active: ResolvedAudio,
+            failed_clients: Vec<String>,
+            preferred_codec: String,
+            format_pref: String,
+            hint: TrackHint,
+            cursor: u64,
+            expected_end: Option<u64>,
+            accepts_ranges: bool,
+            resumes_left: u8,
+            bs: std::pin::Pin<
+                Box<dyn futures::Stream<Item = Result<Bytes, reqwest::Error>> + Send>,
+            >,
+            _guard: ActiveStreamGuard,
+        }
+
+        let st = DirectResumeState {
+            pipeline: self.clone(),
+            active,
+            failed_clients,
+            preferred_codec: preferred_codec.to_string(),
+            format_pref: format_pref.to_string(),
+            hint: hint.clone(),
+            cursor: initial_cursor,
+            expected_end,
+            accepts_ranges,
+            resumes_left: 5,
+            bs: Box::pin(upstream.bytes_stream()),
+            _guard: guard,
+        };
+
+        let wrapped = stream::unfold(Some(st), move |opt_st| async move {
+            use futures::StreamExt;
+            let mut st = opt_st?;
+            loop {
+                match st.bs.next().await {
                     Some(Ok(chunk)) => {
-                        telemetry
-                            .bytes_streamed
-                            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                        Some((Ok::<Bytes, std::io::Error>(chunk), (bs, guard)))
+                        if !chunk.is_empty() {
+                            let n = chunk.len() as u64;
+                            st.cursor += n;
+                            st.pipeline
+                                .telemetry
+                                .bytes_streamed
+                                .fetch_add(n, Ordering::Relaxed);
+                            return Some((Ok::<Bytes, std::io::Error>(chunk), Some(st)));
+                        }
                     }
-                    Some(Err(e)) => Some((
-                        Err(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())),
-                        (bs, guard),
-                    )),
+                    Some(Err(e)) => {
+                        let incomplete = st.expected_end.is_none_or(|end| st.cursor <= end);
+                        if !st.accepts_ranges || !incomplete || st.resumes_left == 0 {
+                            return Some((Err(std::io::Error::other(e.to_string())), None));
+                        }
+                        st.resumes_left -= 1;
+                    }
                     None => {
-                        drop(guard);
-                        None
+                        let incomplete = st
+                            .expected_end
+                            .is_some_and(|end| st.cursor <= end);
+                        if !st.accepts_ranges || !incomplete || st.resumes_left == 0 {
+                            return None;
+                        }
+                        st.resumes_left -= 1;
+                    }
+                }
+
+                // Transparently resume Range from `st.cursor` after mid-stream CDN drops/timeouts
+                let resume_range = match st.expected_end {
+                    Some(end) if st.cursor <= end => format!("bytes={}-{end}", st.cursor),
+                    Some(_) => return None,
+                    None => format!("bytes={}-", st.cursor),
+                };
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let mut next_res = st
+                    .pipeline
+                    .fetch_upstream_with_retry(&st.active, Some(&resume_range))
+                    .await;
+                if let Ok(ref resp) = next_res {
+                    if resp.status().as_u16() == 403 {
+                        if let Ok(refreshed) = st
+                            .pipeline
+                            .refresh_after_403(
+                                &st.active,
+                                &mut st.failed_clients,
+                                &st.preferred_codec,
+                                &st.format_pref,
+                                &st.hint,
+                            )
+                            .await
+                        {
+                            st.active = refreshed;
+                            next_res = st
+                                .pipeline
+                                .fetch_upstream_with_retry(&st.active, Some(&resume_range))
+                                .await;
+                        }
+                    }
+                }
+                match next_res {
+                    Ok(resp) if resp.status().is_success() => {
+                        st.bs = Box::pin(resp.bytes_stream());
+                    }
+                    Ok(resp) => {
+                        return Some((
+                            Err(std::io::Error::other(format!(
+                                "Upstream resume HTTP {}",
+                                resp.status()
+                            ))),
+                            None,
+                        ));
+                    }
+                    Err(err) => {
+                        return Some((Err(std::io::Error::other(err.message)), None));
                     }
                 }
             }
@@ -1509,21 +1557,448 @@ impl StreamPipeline {
         range_header: Option<&str>,
     ) -> Result<reqwest::Response, StreamError> {
         wait_until_ms(resolved.available_at_ms).await;
-        let mut req = self.http.get(&resolved.url).timeout(Duration::from_secs(20));
-        for (k, v) in &resolved.headers {
-            req = req.header(k, v);
+        let mut last_err = String::from("Upstream fetch failed");
+        for attempt in 0..3 {
+            let mut req = self.http.get(&resolved.url);
+            for (k, v) in &resolved.headers {
+                req = req.header(k, v);
+            }
+            if let Some(range) = range_header {
+                req = req.header(header::RANGE, range);
+            }
+            // Only bound the initial response-header wait, never the total body transfer duration
+            match timeout(Duration::from_secs(15), req.send()).await {
+                Ok(Ok(res)) => {
+                    if (res.status().is_server_error() || res.status().as_u16() == 429)
+                        && attempt < 2
+                    {
+                        last_err = format!("Upstream HTTP {}", res.status());
+                        tokio::time::sleep(Duration::from_millis(200 * (attempt as u64 + 1))).await;
+                        continue;
+                    }
+                    return Ok(res);
+                }
+                Ok(Err(e)) => last_err = format!("Upstream fetch failed: {e}"),
+                Err(_) => last_err = "Upstream response headers timed out".to_string(),
+            }
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_millis(200 * (attempt as u64 + 1))).await;
+            }
         }
-        if let Some(range) = range_header {
-            req = req.header(header::RANGE, range);
+        Err(StreamError::internal(last_err))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_chunked_fmp4_mse(
+        self: &Arc<Self>,
+        resolved: &ResolvedAudio,
+        video_id: &str,
+        preferred_codec: &str,
+        format_pref: &str,
+        hint: &TrackHint,
+        seek_seconds: u64,
+    ) -> Result<Response, StreamError> {
+        const CHUNK_SIZE: u64 = 512 * 1024;
+        const HEAD_PROBE_BYTES: u64 = 64 * 1024;
+        const SEEK_PROBE_BYTES: u64 = 256 * 1024;
+
+        let mut active = resolved.clone();
+        let mut failed_clients: Vec<String> = Vec::new();
+        let mut total_size = active.total_size;
+        if total_size == 0 {
+            total_size = extract_clen_from_url(&active.url);
         }
-        req.send()
+
+        let init_cache_key = format!("{}:{}", active.resolved_id, active.format_id);
+        let mut cached_index = self.mp4_init_cache.get(&init_cache_key);
+        let mut fetched_head: Option<Bytes> = None;
+
+        // Fetch initial 64KB if we need to inspect MP4 boxes or stream linearly from byte 0
+        if seek_seconds == 0 || cached_index.is_none() {
+            let head_end = if total_size > 0 {
+                (HEAD_PROBE_BYTES - 1).min(total_size - 1)
+            } else {
+                HEAD_PROBE_BYTES - 1
+            };
+            let range = format!("bytes=0-{head_end}");
+            let (head_bytes, head_total) = self
+                .fetch_chunk_with_403_refresh(
+                    &mut active,
+                    &mut failed_clients,
+                    preferred_codec,
+                    format_pref,
+                    hint,
+                    &range,
+                    None,
+                )
+                .await?;
+            if total_size == 0 {
+                if let Some(t) = head_total {
+                    total_size = t;
+                }
+            }
+            if head_bytes.is_empty() {
+                return Ok((StatusCode::BAD_GATEWAY, "Upstream returned empty stream").into_response());
+            }
+            let parsed = parse_mp4_init_and_sidx(&head_bytes);
+            if total_size > 0 || !parsed.init_bytes.is_empty() {
+                self.mp4_init_cache.set(init_cache_key.clone(), parsed.clone());
+            }
+            cached_index = Some(parsed);
+            fetched_head = Some(head_bytes);
+        }
+
+        let mut mp4_index = cached_index.unwrap_or_else(|| Mp4InitIndex {
+            init_bytes: Bytes::new(),
+            is_fmp4: false,
+            has_sidx: false,
+            sidx_end_offset: 0,
+            segments: Vec::new(),
+        });
+
+        if !mp4_index.is_fmp4 {
+            return Ok(mode_hint_response("native-stream"));
+        }
+
+        // For ultra-long mixes where `sidx` spans past the first 64KB, fetch full `sidx` on seek
+        if seek_seconds > 0
+            && mp4_index.has_sidx
+            && mp4_index.segments.is_empty()
+            && mp4_index.sidx_end_offset > HEAD_PROBE_BYTES
+            && mp4_index.sidx_end_offset <= 1024 * 1024
+        {
+            let full_end = if total_size > 0 {
+                (mp4_index.sidx_end_offset - 1).min(total_size - 1)
+            } else {
+                mp4_index.sidx_end_offset - 1
+            };
+            let range = format!("bytes=0-{full_end}");
+            if let Ok((full_head, full_total)) = self
+                .fetch_chunk_with_403_refresh(
+                    &mut active,
+                    &mut failed_clients,
+                    preferred_codec,
+                    format_pref,
+                    hint,
+                    &range,
+                    None,
+                )
+                .await
+            {
+                if total_size == 0 {
+                    if let Some(t) = full_total {
+                        total_size = t;
+                    }
+                }
+                let parsed = parse_mp4_init_and_sidx(&full_head);
+                self.mp4_init_cache.set(init_cache_key, parsed.clone());
+                mp4_index = parsed;
+            }
+        }
+
+        let mut seek_applied = false;
+        let mut seek_start_secs = 0.0f64;
+        let mut first_payload: Option<Bytes> = None;
+        let mut next_offset: u64 = 0;
+
+        if seek_seconds > 0 {
+            if let Some((seg_offset, seg_secs)) = lookup_sidx_seek(&mp4_index.segments, seek_seconds)
+            {
+                let first_seg_end = if total_size > 0 {
+                    (seg_offset + SEEK_PROBE_BYTES - 1).min(total_size - 1)
+                } else {
+                    seg_offset + SEEK_PROBE_BYTES - 1
+                };
+                if seg_offset <= first_seg_end && !mp4_index.init_bytes.is_empty() {
+                    let (media_chunk, media_total) = self
+                        .fetch_chunk_with_403_refresh(
+                            &mut active,
+                            &mut failed_clients,
+                            preferred_codec,
+                            format_pref,
+                            hint,
+                            &format!("bytes={seg_offset}-{first_seg_end}"),
+                            None,
+                        )
+                        .await?;
+                    if total_size == 0 {
+                        if let Some(t) = media_total {
+                            total_size = t;
+                        }
+                    }
+                    if !media_chunk.is_empty() {
+                        let mut combined = Vec::with_capacity(
+                            mp4_index.init_bytes.len() + media_chunk.len(),
+                        );
+                        combined.extend_from_slice(&mp4_index.init_bytes);
+                        combined.extend_from_slice(&media_chunk);
+                        seek_applied = true;
+                        seek_start_secs = seg_secs;
+                        next_offset = seg_offset + media_chunk.len() as u64;
+                        first_payload = Some(Bytes::from(combined));
+                    }
+                }
+            }
+        }
+
+        let first_payload = match first_payload {
+            Some(p) => p,
+            None => {
+                let head = match fetched_head {
+                    Some(h) => h,
+                    None => {
+                        let head_end = if total_size > 0 {
+                            (HEAD_PROBE_BYTES - 1).min(total_size - 1)
+                        } else {
+                            HEAD_PROBE_BYTES - 1
+                        };
+                        let (head_bytes, head_total) = self
+                            .fetch_chunk_with_403_refresh(
+                                &mut active,
+                                &mut failed_clients,
+                                preferred_codec,
+                                format_pref,
+                                hint,
+                                &format!("bytes=0-{head_end}"),
+                                None,
+                            )
+                            .await?;
+                        if total_size == 0 {
+                            if let Some(t) = head_total {
+                                total_size = t;
+                            }
+                        }
+                        head_bytes
+                    }
+                };
+                next_offset = head.len() as u64;
+                head
+            }
+        };
+
+        let mut headers = HeaderMap::new();
+        let codec_mime = mse_codec_mime(&active.acodec);
+        set_header(&mut headers, header::CONTENT_TYPE, "audio/mp4");
+        set_header(&mut headers, header::CACHE_CONTROL, "no-store");
+        set_custom_header(&mut headers, "x-mymuse-mode", "mse-fmp4");
+        set_custom_header(&mut headers, "x-mymuse-codec-mime", &codec_mime);
+        set_custom_header(&mut headers, "x-mymuse-pipeline", "mse-stream-fmp4");
+        if mp4_index.has_sidx {
+            set_custom_header(&mut headers, "x-mymuse-seekable", "1");
+        }
+        set_custom_header(
+            &mut headers,
+            "x-mymuse-seek-applied",
+            if seek_applied { "1" } else { "0" },
+        );
+        if seek_applied {
+            set_custom_header(&mut headers, "x-mymuse-seek-start", &format!("{seek_start_secs:.3}"));
+        }
+        // Intentionally omit Content-Length so hyper streams via chunked transfer encoding:
+        // aborting an uncached MSE track mid-stream won't look like a truncated fixed-length body in WebKit.
+        set_custom_header(
+            &mut headers,
+            "x-mymuse-codec",
+            &format!("{} {}kbps", active.acodec, active.abr),
+        );
+        set_custom_header(&mut headers, "x-mymuse-resolved-id", &active.resolved_id);
+
+        self.telemetry.record_stream(
+            video_id,
+            &active.resolved_id,
+            "mse-stream-fmp4",
+            &active.acodec,
+            active.abr,
+        );
+        self.telemetry.active_streams.fetch_add(1, Ordering::Relaxed);
+        let guard = ActiveStreamGuard {
+            telemetry: self.telemetry.clone(),
+        };
+
+        struct ChunkedCancelGuard {
+            cancelled: Arc<AtomicBool>,
+        }
+        impl Drop for ChunkedCancelGuard {
+            fn drop(&mut self) {
+                self.cancelled.store(true, Ordering::Release);
+            }
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_guard = ChunkedCancelGuard {
+            cancelled: cancelled.clone(),
+        };
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+        let pipeline = self.clone();
+        let pref_codec = preferred_codec.to_string();
+        let fmt_pref = format_pref.to_string();
+        let hint_clone = hint.clone();
+        let cancelled_bg = cancelled.clone();
+
+        tokio::spawn(async move {
+            if tx.send(Ok(first_payload)).await.is_err() {
+                return;
+            }
+            loop {
+                if cancelled_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                if total_size > 0 && next_offset >= total_size {
+                    break;
+                }
+                let end = if total_size > 0 {
+                    (next_offset + CHUNK_SIZE - 1).min(total_size - 1)
+                } else {
+                    next_offset + CHUNK_SIZE - 1
+                };
+                let range = format!("bytes={next_offset}-{end}");
+                match pipeline
+                    .fetch_chunk_with_403_refresh_outcome(
+                        &mut active,
+                        &mut failed_clients,
+                        &pref_codec,
+                        &fmt_pref,
+                        &hint_clone,
+                        &range,
+                        Some(&cancelled_bg),
+                    )
+                    .await
+                {
+                    Ok(ChunkFetchOutcome::Bytes { data: bytes, .. }) => {
+                        if cancelled_bg.load(Ordering::Acquire) || bytes.is_empty() {
+                            break;
+                        }
+                        let len = bytes.len() as u64;
+                        next_offset += len;
+                        if tx.send(Ok(bytes)).await.is_err() {
+                            break;
+                        }
+                        if total_size == 0 && len < CHUNK_SIZE {
+                            break;
+                        }
+                    }
+                    Ok(ChunkFetchOutcome::Eof) => break,
+                    Ok(ChunkFetchOutcome::Forbidden) => {
+                        let _ = tx
+                            .send(Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "Upstream HTTP 403",
+                            )))
+                            .await;
+                        break;
+                    }
+                    Err(e) => {
+                        if !cancelled_bg.load(Ordering::Acquire) {
+                            let _ = tx.send(Err(std::io::Error::other(e))).await;
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+
+        struct ChunkedStreamState {
+            rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+            telemetry: Arc<TelemetryState>,
+            _cancel_guard: ChunkedCancelGuard,
+            _guard: ActiveStreamGuard,
+        }
+        let st = ChunkedStreamState {
+            rx,
+            telemetry: self.telemetry.clone(),
+            _cancel_guard: cancel_guard,
+            _guard: guard,
+        };
+        let body_stream = stream::unfold(st, |mut s| async move {
+            match s.rx.recv().await {
+                Some(Ok(bytes)) => {
+                    s.telemetry
+                        .bytes_streamed
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    Some((Ok(bytes), s))
+                }
+                Some(Err(e)) => Some((Err(e), s)),
+                None => None,
+            }
+        });
+
+        Ok((StatusCode::OK, headers, Body::from_stream(body_stream)).into_response())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_chunk_with_403_refresh(
+        self: &Arc<Self>,
+        active: &mut ResolvedAudio,
+        failed_clients: &mut Vec<String>,
+        preferred_codec: &str,
+        format_pref: &str,
+        hint: &TrackHint,
+        range: &str,
+        abort_flag: Option<&AtomicBool>,
+    ) -> Result<(Bytes, Option<u64>), StreamError> {
+        match self
+            .fetch_chunk_with_403_refresh_outcome(
+                active,
+                failed_clients,
+                preferred_codec,
+                format_pref,
+                hint,
+                range,
+                abort_flag,
+            )
             .await
-            .map_err(|e| StreamError::internal(format!("Upstream fetch failed: {e}")))
+        {
+            Ok(ChunkFetchOutcome::Bytes { data, total_size }) => Ok((data, total_size)),
+            Ok(ChunkFetchOutcome::Eof) => Ok((Bytes::new(), None)),
+            Ok(ChunkFetchOutcome::Forbidden) => Err(StreamError::internal("Upstream HTTP 403")),
+            Err(e) => Err(StreamError::internal(e)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_chunk_with_403_refresh_outcome(
+        self: &Arc<Self>,
+        active: &mut ResolvedAudio,
+        failed_clients: &mut Vec<String>,
+        preferred_codec: &str,
+        format_pref: &str,
+        hint: &TrackHint,
+        range: &str,
+        abort_flag: Option<&AtomicBool>,
+    ) -> Result<ChunkFetchOutcome, String> {
+        for attempt in 0..3 {
+            wait_until_ms(active.available_at_ms).await;
+            match fetch_range_chunk_with_retry(
+                &self.http,
+                &active.url,
+                &active.headers,
+                Some(range),
+                abort_flag,
+            )
+            .await?
+            {
+                ChunkFetchOutcome::Forbidden if attempt < 2 => {
+                    *active = self
+                        .refresh_after_403(
+                            active,
+                            failed_clients,
+                            preferred_codec,
+                            format_pref,
+                            hint,
+                        )
+                        .await
+                        .map_err(|e| e.message)?;
+                }
+                other => return Ok(other),
+            }
+        }
+        Ok(ChunkFetchOutcome::Forbidden)
     }
 
     async fn download_fast_hls_to_cache(
         self: &Arc<Self>,
         resolved: &ResolvedAudio,
+        abort_epoch: Option<u64>,
     ) -> Result<PathBuf, String> {
         let Some(hls) = resolved.hls.clone() else {
             return Err("No HLS stream available".to_string());
@@ -1563,7 +2038,7 @@ impl StreamPipeline {
             done: false,
         };
         let res = self
-            .run_fast_hls_download(&hls, &final_path, &ffmpeg_path)
+            .run_fast_hls_download(&hls, &final_path, &ffmpeg_path, abort_epoch)
             .await;
         batch_guard.complete(&res);
         self.process_prefetch_queue();
@@ -1581,7 +2056,6 @@ impl StreamPipeline {
             .as_ref()
             .ok_or_else(|| "No HLS stream".to_string())?
             .clone();
-        let final_path = self.audio_disk_cache.file_path(&hls.cache_filename);
         wait_until_ms(hls.available_at_ms).await;
 
         let seg_urls: Vec<String> = if !hls.seg_urls.is_empty() {
@@ -1654,13 +2128,34 @@ impl StreamPipeline {
 
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
         let cancelled = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let feed_progress_notify = Arc::new(tokio::sync::Notify::new());
+
+        struct HlsCancelGuard {
+            cancelled: Arc<AtomicBool>,
+            notify: Arc<tokio::sync::Notify>,
+            feed_progress: Arc<tokio::sync::Notify>,
+        }
+        impl Drop for HlsCancelGuard {
+            fn drop(&mut self) {
+                self.cancelled.store(true, Ordering::Release);
+                self.notify.notify_waiters();
+                self.feed_progress.notify_waiters();
+            }
+        }
+        let cancel_guard = HlsCancelGuard {
+            cancelled: cancelled.clone(),
+            notify: notify.clone(),
+            feed_progress: feed_progress_notify.clone(),
+        };
+
         let cancelled_out = cancelled.clone();
         let tx_out = tx.clone();
 
         tokio::spawn(async move {
             let mut buf = vec![0u8; 32 * 1024];
             loop {
-                if cancelled_out.load(Ordering::Relaxed) {
+                if cancelled_out.load(Ordering::Acquire) {
                     break;
                 }
                 match stdout.read(&mut buf).await {
@@ -1671,7 +2166,7 @@ impl StreamPipeline {
                             .await
                             .is_err()
                         {
-                            cancelled_out.store(true, Ordering::Relaxed);
+                            cancelled_out.store(true, Ordering::Release);
                             break;
                         }
                     }
@@ -1685,20 +2180,18 @@ impl StreamPipeline {
         });
 
         let pipeline = self.clone();
-        let ff_path = ffmpeg_path.to_path_buf();
         let hls_headers = hls.headers.clone();
         let cancelled_feed = cancelled.clone();
-        let stamp = now_ms();
-        let raw_tmp = PathBuf::from(format!("{}.{stamp}.live.raw.aac", final_path.display()));
-        let part_m4a = PathBuf::from(format!("{}.{stamp}.live.part.m4a", final_path.display()));
-        let final_clone = final_path.clone();
+        let notify_feed = notify.clone();
+        let feed_prog_feed = feed_progress_notify.clone();
 
         tokio::spawn(async move {
+            const MAX_LOOKAHEAD_SEGS: usize = 16;
             let total_segs = seg_urls.len();
             let seg_urls = Arc::new(seg_urls);
             let ready_map: Arc<Mutex<HashMap<usize, Bytes>>> = Arc::new(Mutex::new(HashMap::new()));
             let next_fetch = Arc::new(AtomicUsize::new(0));
-            let notify = Arc::new(tokio::sync::Notify::new());
+            let next_feed_atomic = Arc::new(AtomicUsize::new(0));
             let fetch_err: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
             let workers_n = total_segs.min(5);
 
@@ -1709,12 +2202,14 @@ impl StreamPipeline {
                 let urls = seg_urls.clone();
                 let rm = ready_map.clone();
                 let nf = next_fetch.clone();
-                let ntf = notify.clone();
+                let nfeed = next_feed_atomic.clone();
+                let ntf = notify_feed.clone();
+                let fp = feed_prog_feed.clone();
                 let fe = fetch_err.clone();
                 let canc = cancelled_feed.clone();
                 workers.push(tokio::spawn(async move {
                     loop {
-                        if canc.load(Ordering::Relaxed)
+                        if canc.load(Ordering::Acquire)
                             || fe.lock().unwrap_or_else(|e| e.into_inner()).is_some()
                         {
                             break;
@@ -1722,6 +2217,15 @@ impl StreamPipeline {
                         let idx = nf.fetch_add(1, Ordering::Relaxed);
                         if idx >= urls.len() {
                             break;
+                        }
+                        // Backpressure: cap worker lookahead so long HLS streams keep tiny RAM footprint
+                        while idx > nfeed.load(Ordering::Acquire).saturating_add(MAX_LOOKAHEAD_SEGS) {
+                            if canc.load(Ordering::Acquire)
+                                || fe.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                            {
+                                return;
+                            }
+                            fp.notified().await;
                         }
                         match fetch_segment_with_retry(&http, &urls[idx], &hdrs).await {
                             Ok(bytes) => {
@@ -1741,27 +2245,19 @@ impl StreamPipeline {
                 }));
             }
 
-            let mut raw_file = tokio::fs::File::create(&raw_tmp).await.ok();
             let mut next_feed = 0usize;
-            let mut all_ok = true;
-
             while next_feed < total_segs {
-                if cancelled_feed.load(Ordering::Relaxed) {
-                    all_ok = false;
+                if cancelled_feed.load(Ordering::Acquire) {
                     break;
                 }
                 let maybe_seg = ready_map.lock().await.remove(&next_feed);
                 if let Some(seg) = maybe_seg {
-                    if let Some(ref mut rf) = raw_file {
-                        if rf.write_all(&seg).await.is_err() {
-                            raw_file = None;
-                        }
-                    }
                     if stdin.write_all(&seg).await.is_err() {
-                        all_ok = false;
                         break;
                     }
                     next_feed += 1;
+                    next_feed_atomic.store(next_feed, Ordering::Release);
+                    feed_prog_feed.notify_waiters();
                     continue;
                 }
                 let err_opt = {
@@ -1772,51 +2268,26 @@ impl StreamPipeline {
                     let _ = tx
                         .send(Err(std::io::Error::new(std::io::ErrorKind::Other, err)))
                         .await;
-                    all_ok = false;
                     break;
                 }
-                notify.notified().await;
+                notify_feed.notified().await;
             }
 
+            feed_prog_feed.notify_waiters();
             drop(stdin);
             for w in workers {
                 let _ = w.await;
             }
-
-            if all_ok {
-                if let Some(mut rf) = raw_file {
-                    if rf.flush().await.is_ok() {
-                        drop(rf);
-                        if remux_to_faststart_m4a(&ff_path, &raw_tmp, &part_m4a)
-                            .await
-                            .is_ok()
-                            && tokio::fs::rename(&part_m4a, &final_clone).await.is_ok()
-                        {
-                            pipeline
-                                .verified_cache_meta
-                                .delete(&final_clone.to_string_lossy());
-                            pipeline
-                                .telemetry
-                                .fast_hls_count
-                                .fetch_add(1, Ordering::Relaxed);
-                            let cache = pipeline.audio_disk_cache.clone();
-                            tokio::spawn(async move { cache.prune_if_needed().await });
-                        }
-                    }
-                }
-            }
-            let _ = tokio::fs::remove_file(&raw_tmp).await;
-            let _ = tokio::fs::remove_file(&part_m4a).await;
         });
 
         let first_chunk = match timeout(Duration::from_secs(12), rx.recv()).await {
             Ok(Some(Ok(bytes))) if !bytes.is_empty() => bytes,
             Ok(Some(Err(e))) => {
-                cancelled.store(true, Ordering::Relaxed);
+                drop(cancel_guard);
                 return Err(format!("Live HLS transcode: {e}"));
             }
             _ => {
-                cancelled.store(true, Ordering::Relaxed);
+                drop(cancel_guard);
                 return Err("Live HLS timed out before first audio chunk".to_string());
             }
         };
@@ -1847,13 +2318,8 @@ impl StreamPipeline {
 
         struct HlsStreamState {
             rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
-            cancelled: Arc<AtomicBool>,
+            _cancel_guard: HlsCancelGuard,
             _guard: ActiveStreamGuard,
-        }
-        impl Drop for HlsStreamState {
-            fn drop(&mut self) {
-                self.cancelled.store(true, Ordering::Relaxed);
-            }
         }
 
         let telemetry = self.telemetry.clone();
@@ -1862,7 +2328,7 @@ impl StreamPipeline {
             .fetch_add(first_chunk.len() as u64, Ordering::Relaxed);
         let state = HlsStreamState {
             rx,
-            cancelled,
+            _cancel_guard: cancel_guard,
             _guard: guard,
         };
         let rest_stream = stream::unfold(state, move |mut st| {
@@ -1892,8 +2358,14 @@ impl StreamPipeline {
         hls: &HlsInfo,
         final_path: &Path,
         ffmpeg_path: &Path,
+        abort_epoch: Option<u64>,
     ) -> Result<PathBuf, String> {
         wait_until_ms(hls.available_at_ms).await;
+        if let Some(expected) = abort_epoch {
+            if self.prefetch_epoch.load(Ordering::Acquire) != expected {
+                return Err("Prefetch superseded".to_string());
+            }
+        }
 
         let seg_urls: Vec<String> = if !hls.seg_urls.is_empty() {
             hls.seg_urls.clone()
@@ -1942,8 +2414,14 @@ impl StreamPipeline {
             let urls = seg_urls.clone();
             let bufs = buffers.clone();
             let cur = cursor.clone();
+            let pref_ep = self.prefetch_epoch.clone();
             workers.push(tokio::spawn(async move {
                 loop {
+                    if let Some(expected) = abort_epoch {
+                        if pref_ep.load(Ordering::Acquire) != expected {
+                            return Err("Prefetch superseded".to_string());
+                        }
+                    }
                     let idx = cur.fetch_add(1, Ordering::Relaxed);
                     if idx >= urls.len() {
                         break;
@@ -2020,18 +2498,53 @@ impl StreamPipeline {
         }
 
         let mut rx_opt = None;
+        let mut existing_prog: Option<(Arc<ProgressiveState>, ProgressiveConsumerGuard)> = None;
         {
             let mut guard = self
                 .active_downloads
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(ActiveDownloadEntry::Batch(tx)) = guard.get(&final_path) {
-                rx_opt = Some(tx.subscribe());
+            match guard.get(&final_path) {
+                Some(ActiveDownloadEntry::Batch(tx)) => {
+                    rx_opt = Some(tx.subscribe());
+                }
+                Some(ActiveDownloadEntry::Progressive(st))
+                    if st.needs_remux
+                        && !st.cleaned_up.load(Ordering::Acquire)
+                        && !st.abort_flag.load(Ordering::Acquire)
+                        && st.error.lock().unwrap_or_else(|e| e.into_inner()).is_none() =>
+                {
+                    st.active_waiters.fetch_add(1, Ordering::AcqRel);
+                    let cg = ProgressiveConsumerGuard { state: st.clone() };
+                    existing_prog = Some((st.clone(), cg));
+                }
+                _ => {
+                    let (tx, _) = broadcast::channel(1);
+                    guard.insert(final_path.clone(), ActiveDownloadEntry::Batch(tx));
+                }
             }
-            if rx_opt.is_none() {
-                let (tx, _) = broadcast::channel(1);
-                guard.insert(final_path.clone(), ActiveDownloadEntry::Batch(tx));
+        }
+        if let Some((st, _cg)) = existing_prog {
+            let mut rx = st.progress_tx.subscribe();
+            loop {
+                let (_, done, err) = rx.borrow_and_update().clone();
+                if let Some(msg) = err {
+                    return Err(msg);
+                }
+                if done && st.remux_done.load(Ordering::Acquire) {
+                    if final_path.exists() {
+                        return Ok(final_path);
+                    }
+                    break;
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
             }
+            if final_path.exists() && !is_fragmented_mp4(&final_path) {
+                return Ok(final_path);
+            }
+            return Err("Progressive remux did not produce faststart M4A".to_string());
         }
         if let Some(mut rx) = rx_opt {
             return rx.recv().await.map_err(|_| "M4A waiter dropped".to_string())?;
@@ -2105,22 +2618,13 @@ impl StreamPipeline {
                     .await
                     .map_err(|e| e.message)?;
                 if res.status().as_u16() == 403 && attempt < 3 {
-                    self.innertube.mark_client_download_403(&current.client_used);
-                    if !current.client_used.is_empty() && !failed_clients.contains(&current.client_used) {
-                        failed_clients.push(current.client_used.clone());
-                    }
-                    let excl: Vec<&str> = failed_clients.iter().map(String::as_str).collect();
-                    let bypass_fast = current.client_used == "ytdlp" || current.client_used.is_empty();
                     current = self
-                        .resolve_audio_internal(
-                            &current.original_id,
+                        .refresh_after_403(
+                            &current,
+                            &mut failed_clients,
                             preferred_codec,
                             format_pref,
                             hint,
-                            true,
-                            bypass_fast,
-                            &excl,
-                            true,
                         )
                         .await
                         .map_err(|e| e.message)?;
@@ -2165,7 +2669,7 @@ impl StreamPipeline {
 
                 workers.push(tokio::spawn(async move {
                     loop {
-                        if flag_403.load(Ordering::Relaxed) {
+                        if flag_403.load(Ordering::Acquire) {
                             return Err("Upstream HTTP 403".to_string());
                         }
                         let idx = cur.fetch_add(1, Ordering::Relaxed);
@@ -2173,21 +2677,28 @@ impl StreamPipeline {
                             break;
                         }
                         let (s, e) = sc[idx];
-                        let mut req = http.get(&url).timeout(Duration::from_secs(15));
-                        for (k, v) in &headers {
-                            req = req.header(k, v);
+                        let range = format!("bytes={s}-{e}");
+                        match fetch_range_chunk_with_retry(
+                            &http,
+                            &url,
+                            &headers,
+                            Some(&range),
+                            Some(&flag_403),
+                        )
+                        .await?
+                        {
+                            ChunkFetchOutcome::Bytes { data: bytes, .. } => {
+                                *sb[idx].lock().unwrap_or_else(|err| err.into_inner()) =
+                                    Some(bytes);
+                            }
+                            ChunkFetchOutcome::Forbidden => {
+                                flag_403.store(true, Ordering::Release);
+                                return Err("Upstream HTTP 403".to_string());
+                            }
+                            ChunkFetchOutcome::Eof => {
+                                return Err("Unexpected empty range chunk".to_string());
+                            }
                         }
-                        req = req.header(header::RANGE, format!("bytes={s}-{e}"));
-                        let res = req.send().await.map_err(|err| format!("Chunk fetch: {err}"))?;
-                        if res.status().as_u16() == 403 {
-                            flag_403.store(true, Ordering::Relaxed);
-                            return Err("Upstream HTTP 403".to_string());
-                        }
-                        if !res.status().is_success() {
-                            return Err(format!("Upstream HTTP {}", res.status()));
-                        }
-                        let bytes = res.bytes().await.map_err(|err| format!("Chunk bytes: {err}"))?;
-                        *sb[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes);
                     }
                     Ok::<(), String>(())
                 }));
@@ -2212,22 +2723,13 @@ impl StreamPipeline {
 
             if let Some(err) = batch_err {
                 if attempt < 3 && err == "Upstream HTTP 403" {
-                    self.innertube.mark_client_download_403(&current.client_used);
-                    if !current.client_used.is_empty() && !failed_clients.contains(&current.client_used) {
-                        failed_clients.push(current.client_used.clone());
-                    }
-                    let excl: Vec<&str> = failed_clients.iter().map(String::as_str).collect();
-                    let bypass_fast = current.client_used == "ytdlp" || current.client_used.is_empty();
                     current = self
-                        .resolve_audio_internal(
-                            &current.original_id,
+                        .refresh_after_403(
+                            &current,
+                            &mut failed_clients,
                             preferred_codec,
                             format_pref,
                             hint,
-                            true,
-                            bypass_fast,
-                            &excl,
-                            true,
                         )
                         .await
                         .map_err(|e| e.message)?;
@@ -2248,6 +2750,7 @@ impl StreamPipeline {
         Err("Parallel download retries exhausted".to_string())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start_progressive_download(
         self: &Arc<Self>,
         resolved: ResolvedAudio,
@@ -2255,47 +2758,68 @@ impl StreamPipeline {
         format_pref: String,
         hint: TrackHint,
         needs_remux: bool,
-    ) -> Arc<ProgressiveState> {
+        epoch: u64,
+        is_bg_prefetch: bool,
+    ) -> (Arc<ProgressiveState>, ProgressiveConsumerGuard) {
         let final_path = self.audio_disk_cache.file_path(&resolved.cache_filename);
-        {
-            let guard = self
-                .active_downloads
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(ActiveDownloadEntry::Progressive(existing)) = guard.get(&final_path) {
-                if existing.error.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-                    return existing.clone();
-                }
-            }
-        }
-
+        let video_id = resolved.original_id.clone();
         let part_path = PathBuf::from(format!("{}.{}.part", final_path.display(), now_ms()));
         let (progress_tx, _) = watch::channel((0u64, false, None));
-        let state = Arc::new(ProgressiveState {
+        let new_state = Arc::new(ProgressiveState {
             final_path: final_path.clone(),
             part_path: part_path.clone(),
+            video_id: video_id.clone(),
+            epoch,
+            is_bg_prefetch,
             needs_remux,
             remux_done: AtomicBool::new(!needs_remux),
             total_size: AtomicU64::new(resolved.total_size),
             downloaded_bytes: AtomicU64::new(0),
             done: AtomicBool::new(false),
-            active_readers: AtomicUsize::new(0),
+            cleaned_up: AtomicBool::new(false),
+            abort_flag: AtomicBool::new(false),
+            active_waiters: AtomicUsize::new(1),
             error: StdMutex::new(None),
-            mem_buf: StdMutex::new(Some(Vec::with_capacity(
-                (resolved.total_size as usize).min(256 * 1024),
-            ))),
             progress_tx,
         });
 
+        let mut inserted_new = false;
         {
             let mut guard = self
                 .active_downloads
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            guard.insert(
-                final_path.clone(),
-                ActiveDownloadEntry::Progressive(state.clone()),
-            );
+            if let Some(ActiveDownloadEntry::Progressive(existing)) = guard.get(&final_path) {
+                if !existing.cleaned_up.load(Ordering::Acquire)
+                    && !existing.abort_flag.load(Ordering::Acquire)
+                    && existing.error.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+                {
+                    existing.active_waiters.fetch_add(1, Ordering::AcqRel);
+                    let cg = ProgressiveConsumerGuard {
+                        state: existing.clone(),
+                    };
+                    return (existing.clone(), cg);
+                }
+            }
+            if !matches!(guard.get(&final_path), Some(ActiveDownloadEntry::Batch(_))) {
+                guard.insert(
+                    final_path.clone(),
+                    ActiveDownloadEntry::Progressive(new_state.clone()),
+                );
+                inserted_new = true;
+            }
+        }
+        let state = new_state;
+        let consumer_guard = ProgressiveConsumerGuard {
+            state: state.clone(),
+        };
+        if !inserted_new {
+            // Avoid colliding with an active Batch download on the exact same final_path
+            state.abort_flag.store(true, Ordering::Release);
+            *state.error.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some("Concurrent batch download active".to_string());
+            let _ = state.progress_tx.send((0, false, Some("Concurrent batch download active".to_string())));
+            return (state, consumer_guard);
         }
 
         let pipeline = self.clone();
@@ -2305,6 +2829,13 @@ impl StreamPipeline {
             let mut failed_clients: Vec<String> = Vec::new();
             for attempt in 1..=3 {
                 let run_res: Result<(), String> = async {
+                    if st.abort_flag.load(Ordering::Acquire)
+                        || pipeline.is_progressive_abandoned(&st)
+                    {
+                        st.abort_flag.store(true, Ordering::Release);
+                        return Err("Download superseded".to_string());
+                    }
+
                     let mut total_size = current.total_size;
                     if total_size == 0 {
                         total_size = extract_clen_from_url(&current.url);
@@ -2360,22 +2891,21 @@ impl StreamPipeline {
                     let mut head_stream = head_res.bytes_stream();
                     use futures::StreamExt;
                     while let Some(chunk_res) = head_stream.next().await {
-                        let chunk = chunk_res.map_err(|e| format!("Head read: {e}"))?;
-                        // Commit to RAM buffer + wake streaming reader BEFORE disk I/O
+                        if st.abort_flag.load(Ordering::Acquire)
+                            || pipeline.is_progressive_abandoned(&st)
                         {
-                            let mut mem = st.mem_buf.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(buf) = mem.as_mut() {
-                                buf.extend_from_slice(&chunk);
-                            }
+                            st.abort_flag.store(true, Ordering::Release);
+                            return Err("Download superseded".to_string());
                         }
+                        let chunk = chunk_res.map_err(|e| format!("Head read: {e}"))?;
+                        file.write_all(&chunk)
+                            .await
+                            .map_err(|e| format!("Part write: {e}"))?;
                         let now_bytes = st
                             .downloaded_bytes
                             .fetch_add(chunk.len() as u64, Ordering::Relaxed)
                             + chunk.len() as u64;
                         let _ = st.progress_tx.send((now_bytes, false, None));
-                        file.write_all(&chunk)
-                            .await
-                            .map_err(|e| format!("Part write: {e}"))?;
                     }
 
                     let known_total = st.total_size.load(Ordering::Relaxed);
@@ -2401,6 +2931,7 @@ impl StreamPipeline {
 
                         let mut workers = Vec::with_capacity(workers_n);
                         for _ in 0..workers_n {
+                            let p_ref = pipeline.clone();
                             let http = pipeline.http.clone();
                             let url = current.url.clone();
                             let headers = current.headers.clone();
@@ -2414,33 +2945,47 @@ impl StreamPipeline {
 
                             workers.push(tokio::spawn(async move {
                                 loop {
+                                    if st_ref.abort_flag.load(Ordering::Acquire)
+                                        || p_ref.is_progressive_abandoned(&st_ref)
+                                    {
+                                        st_ref.abort_flag.store(true, Ordering::Release);
+                                        return Err("Download superseded".to_string());
+                                    }
                                     let idx = ntf.fetch_add(1, Ordering::Relaxed);
                                     if idx >= sr.len() {
                                         break;
                                     }
                                     let (rs, re) = sr[idx];
-                                    let mut req = http.get(&url).timeout(Duration::from_secs(15));
-                                    for (k, v) in &headers {
-                                        req = req.header(k, v);
-                                    }
-                                    req = req.header(header::RANGE, format!("bytes={rs}-{re}"));
-                                    let res = req.send().await.map_err(|e| format!("Range chunk: {e}"))?;
-                                    if res.status().as_u16() == 403 {
-                                        return Err("Upstream HTTP 403".to_string());
-                                    }
-                                    if !res.status().is_success() {
-                                        return Err(format!("Upstream HTTP {}", res.status()));
-                                    }
-                                    let bytes = res
-                                        .bytes()
-                                        .await
-                                        .map_err(|e| format!("Range bytes: {e}"))?;
+                                    let range = format!("bytes={rs}-{re}");
+                                    let bytes = match fetch_range_chunk_with_retry(
+                                        &http,
+                                        &url,
+                                        &headers,
+                                        Some(&range),
+                                        Some(&st_ref.abort_flag),
+                                    )
+                                    .await
+                                    {
+                                        Ok(ChunkFetchOutcome::Bytes { data: b, .. }) => b,
+                                        Ok(ChunkFetchOutcome::Forbidden) => {
+                                            st_ref.abort_flag.store(true, Ordering::Release);
+                                            return Err("Upstream HTTP 403".to_string());
+                                        }
+                                        Ok(ChunkFetchOutcome::Eof) => {
+                                            st_ref.abort_flag.store(true, Ordering::Release);
+                                            return Err("Unexpected empty range chunk".to_string());
+                                        }
+                                        Err(e) => {
+                                            st_ref.abort_flag.store(true, Ordering::Release);
+                                            return Err(e);
+                                        }
+                                    };
                                     {
                                         let mut map = rc.lock().await;
                                         map.insert(idx, bytes);
                                     }
 
-                                    // Commit sequential chunks to RAM buffer + disk file
+                                    // Commit sequential chunks to disk file
                                     let _commit_guard = cl.lock().await;
                                     loop {
                                         let target_idx = ntc.load(Ordering::Relaxed);
@@ -2452,10 +2997,10 @@ impl StreamPipeline {
                                             break;
                                         };
                                         {
-                                            let mut mem = st_ref.mem_buf.lock().unwrap_or_else(|e| e.into_inner());
-                                            if let Some(mem_vec) = mem.as_mut() {
-                                                mem_vec.extend_from_slice(&buf);
-                                            }
+                                            let mut fh = sf.lock().await;
+                                            fh.write_all(&buf)
+                                                .await
+                                                .map_err(|e| format!("Part write: {e}"))?;
                                         }
                                         let now_b = st_ref
                                             .downloaded_bytes
@@ -2463,12 +3008,6 @@ impl StreamPipeline {
                                             + buf.len() as u64;
                                         let _ = st_ref.progress_tx.send((now_b, false, None));
                                         ntc.fetch_add(1, Ordering::Relaxed);
-                                        {
-                                            let mut fh = sf.lock().await;
-                                            fh.write_all(&buf)
-                                                .await
-                                                .map_err(|e| format!("Part write: {e}"))?;
-                                        }
                                     }
                                 }
                                 Ok::<(), String>(())
@@ -2526,10 +3065,11 @@ impl StreamPipeline {
                             }
                         }
                         st.remux_done.store(true, Ordering::Release);
+                        let final_bytes = st.downloaded_bytes.load(Ordering::Relaxed);
+                        let _ = st.progress_tx.send((final_bytes, true, None));
                         pipeline
                             .verified_cache_meta
                             .delete(&st.final_path.to_string_lossy());
-                        maybe_cleanup_progressive_artifacts(&st);
                     } else {
                         rename_part_to_final(&st.part_path, &st.final_path).await?;
                         pipeline
@@ -2539,7 +3079,6 @@ impl StreamPipeline {
                         st.total_size.store(final_bytes, Ordering::Relaxed);
                         st.done.store(true, Ordering::Release);
                         let _ = st.progress_tx.send((final_bytes, true, None));
-                        maybe_cleanup_progressive_artifacts(&st);
                     }
                     let cache = pipeline.audio_disk_cache.clone();
                     tokio::spawn(async move { cache.prune_if_needed().await });
@@ -2551,33 +3090,17 @@ impl StreamPipeline {
                     Ok(()) => break,
                     Err(err) => {
                         let _ = tokio::fs::remove_file(&st.part_path).await;
-                        if attempt < 3 && err == "Upstream HTTP 403" {
-                            pipeline.innertube.mark_client_download_403(&current.client_used);
-                            if !current.client_used.is_empty()
-                                && !failed_clients.contains(&current.client_used)
-                            {
-                                failed_clients.push(current.client_used.clone());
-                            }
-                            let excl: Vec<&str> = failed_clients.iter().map(String::as_str).collect();
-                            let bypass_fast =
-                                current.client_used == "ytdlp" || current.client_used.is_empty();
+                        let was_superseded = err == "Download superseded";
+                        if !was_superseded && attempt < 3 && err == "Upstream HTTP 403" {
+                            st.abort_flag.store(false, Ordering::Release);
                             st.downloaded_bytes.store(0, Ordering::Relaxed);
-                            {
-                                let mut mem = st.mem_buf.lock().unwrap_or_else(|e| e.into_inner());
-                                if let Some(buf) = mem.as_mut() {
-                                    buf.clear();
-                                }
-                            }
                             if let Ok(refreshed) = pipeline
-                                .resolve_audio_internal(
-                                    &current.original_id,
+                                .refresh_after_403(
+                                    &current,
+                                    &mut failed_clients,
                                     &preferred_codec,
                                     &format_pref,
                                     &hint,
-                                    true,
-                                    bypass_fast,
-                                    &excl,
-                                    true,
                                 )
                                 .await
                             {
@@ -2593,6 +3116,7 @@ impl StreamPipeline {
                 }
             }
 
+            // Remove from active_downloads BEFORE cleaning artifacts so no new consumer can attach to cleaned state
             {
                 let mut guard = pipeline
                     .active_downloads
@@ -2604,10 +3128,11 @@ impl StreamPipeline {
                     }
                 }
             }
+            maybe_cleanup_progressive_artifacts(&st);
             pipeline.process_prefetch_queue();
         });
 
-        state
+        (state, consumer_guard)
     }
 
     pub fn prefetch_track(
@@ -2738,6 +3263,7 @@ impl StreamPipeline {
                     "{mode_label}:{}:{}",
                     item.video_id, item.preferred_codec
                 );
+                let item_epoch = pipeline.prefetch_epoch.load(Ordering::Acquire);
 
                 let resolve_res = if item.mode == PrefetchMode::Resolve {
                     pipeline
@@ -2760,64 +3286,83 @@ impl StreamPipeline {
                         .await
                 };
 
-                if let Ok(resolved) = resolve_res {
-                    let ffmpeg_available =
-                        pipeline.sidecars.binaries.read().await.ffmpeg_path.is_some();
-                    let use_fast_hls = should_use_fast_hls(
-                        &resolved,
-                        &item.format_pref,
-                        &item.preferred_codec,
-                        ffmpeg_available,
-                    );
-                    if item.mode == PrefetchMode::Full
-                        && pipeline
-                            .find_existing_cached_file(&resolved, &item.format_pref)
-                            .is_none()
-                    {
-                        if use_fast_hls {
-                            let _ = pipeline.download_fast_hls_to_cache(&resolved).await;
-                        } else if resolved.ext == "m4a"
-                            && ffmpeg_available
-                            && resolved.total_size > 0
-                            && resolved.total_size <= MAX_M4A_REMUX_BYTES
+                if pipeline.prefetch_epoch.load(Ordering::Acquire) == item_epoch {
+                    if let Ok(resolved) = resolve_res {
+                        let ffmpeg_available =
+                            pipeline.sidecars.binaries.read().await.ffmpeg_path.is_some();
+                        let use_fast_hls = should_use_fast_hls(
+                            &resolved,
+                            &item.format_pref,
+                            &item.preferred_codec,
+                            ffmpeg_available,
+                        );
+                        let mut completed_ok = true;
+                        if item.mode == PrefetchMode::Full
+                            && pipeline
+                                .find_existing_cached_file(&resolved, &item.format_pref)
+                                .is_none()
                         {
-                            let _ = pipeline
-                                .download_and_remux_m4a(
-                                    &resolved,
-                                    &item.preferred_codec,
-                                    &item.format_pref,
-                                    &item.hint,
-                                )
-                                .await;
-                        } else if resolved.ext != "m4a"
-                            && resolved.total_size > 0
-                            && resolved.total_size <= PROGRESSIVE_CACHE_THRESHOLD_BYTES
-                        {
-                            let state = pipeline
-                                .start_progressive_download(
-                                    resolved,
-                                    item.preferred_codec.clone(),
-                                    item.format_pref.clone(),
-                                    item.hint.clone(),
-                                    false,
-                                )
-                                .await;
-                            let mut rx = state.progress_tx.subscribe();
-                            loop {
-                                let (_, done, err) = rx.borrow_and_update().clone();
-                                if done || err.is_some() {
-                                    break;
-                                }
-                                if rx.changed().await.is_err() {
-                                    break;
+                            if use_fast_hls && (resolved.duration == 0 || resolved.duration <= 1500)
+                            {
+                                completed_ok = pipeline
+                                    .download_fast_hls_to_cache(&resolved, Some(item_epoch))
+                                    .await
+                                    .is_ok();
+                            } else if resolved.total_size > 0
+                                && resolved.total_size <= PROGRESSIVE_CACHE_THRESHOLD_BYTES
+                                && (resolved.ext != "m4a" || ffmpeg_available)
+                            {
+                                let needs_remux = resolved.ext == "m4a" && ffmpeg_available;
+                                let (state, _consumer_guard) = pipeline
+                                    .start_progressive_download(
+                                        resolved,
+                                        item.preferred_codec.clone(),
+                                        item.format_pref.clone(),
+                                        item.hint.clone(),
+                                        needs_remux,
+                                        item_epoch,
+                                        true,
+                                    )
+                                    .await;
+                                let mut rx = state.progress_tx.subscribe();
+                                let mut poll = tokio::time::interval(Duration::from_millis(120));
+                                loop {
+                                    if pipeline.prefetch_epoch.load(Ordering::Acquire)
+                                        != item_epoch
+                                    {
+                                        state.abort_flag.store(true, Ordering::Release);
+                                        completed_ok = false;
+                                        break;
+                                    }
+                                    let (_, done, err) = rx.borrow_and_update().clone();
+                                    if done {
+                                        break;
+                                    }
+                                    if err.is_some() {
+                                        completed_ok = false;
+                                        break;
+                                    }
+                                    tokio::select! {
+                                        res = rx.changed() => {
+                                            if res.is_err() {
+                                                completed_ok = false;
+                                                break;
+                                            }
+                                        }
+                                        _ = poll.tick() => {}
+                                    }
                                 }
                             }
                         }
+                        if completed_ok
+                            && pipeline.prefetch_epoch.load(Ordering::Acquire) == item_epoch
+                        {
+                            pipeline
+                                .telemetry
+                                .prefetched_count
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
                     }
-                    pipeline
-                        .telemetry
-                        .prefetched_count
-                        .fetch_add(1, Ordering::Relaxed);
                 }
 
                 {
@@ -2881,34 +3426,48 @@ impl StreamPipeline {
             && resolved.available_at_ms.saturating_sub(now_ms()) > 1500
             && (resolved.duration == 0 || resolved.duration <= 1500)
         {
-            if let Ok(hls_file) = self.download_fast_hls_to_cache(&resolved).await {
+            if let Ok(hls_file) = self.download_fast_hls_to_cache(&resolved, None).await {
                 return Ok((hls_file, resolved, false));
             }
         }
 
         if resolved.total_size > 0 && resolved.total_size <= PROGRESSIVE_CACHE_THRESHOLD_BYTES {
-            let state = self
+            let ffmpeg_available = self.sidecars.binaries.read().await.ffmpeg_path.is_some();
+            let needs_remux = resolved.ext == "m4a" && ffmpeg_available;
+            let epoch = self.foreground_epoch.load(Ordering::Acquire);
+            let (state, _consumer_guard) = self
                 .start_progressive_download(
                     resolved.clone(),
                     "opus".to_string(),
                     "auto".to_string(),
                     hint.clone(),
+                    needs_remux,
+                    epoch,
                     false,
                 )
                 .await;
             let mut rx = state.progress_tx.subscribe();
             loop {
                 let (_, done, err) = rx.borrow_and_update().clone();
-                if done {
-                    return Ok((state.final_path.clone(), resolved, false));
+                if done && (!needs_remux || state.remux_done.load(Ordering::Acquire)) {
+                    if state.final_path.exists() {
+                        return Ok((state.final_path.clone(), resolved, false));
+                    }
+                    if state.part_path.exists() {
+                        return Ok((state.part_path.clone(), resolved, false));
+                    }
                 }
                 if let Some(msg) = err {
                     return Err(StreamError::internal(msg));
                 }
                 if rx.changed().await.is_err() {
-                    return Err(StreamError::internal("Download aborted"));
+                    break;
                 }
             }
+            if state.final_path.exists() {
+                return Ok((state.final_path.clone(), resolved, false));
+            }
+            return Err(StreamError::internal("Download aborted"));
         }
 
         let temp_path = self.cfg.audio_cache_dir.join(format!(
@@ -2917,7 +3476,18 @@ impl StreamPipeline {
             now_ms(),
             sanitize_token(&resolved.ext, "webm")
         ));
-        let upstream = self.fetch_upstream_with_retry(&resolved, None).await?;
+        let mut active = resolved.clone();
+        let mut failed_clients: Vec<String> = Vec::new();
+        let mut upstream = self.fetch_upstream_with_retry(&active, None).await?;
+        for _ in 0..2 {
+            if upstream.status().as_u16() != 403 {
+                break;
+            }
+            active = self
+                .refresh_after_403(&active, &mut failed_clients, "opus", "auto", hint)
+                .await?;
+            upstream = self.fetch_upstream_with_retry(&active, None).await?;
+        }
         if !upstream.status().is_success() {
             return Err(StreamError::internal(format!(
                 "Failed to fetch source audio (HTTP {})",
@@ -2940,13 +3510,14 @@ impl StreamPipeline {
             .await
             .map_err(|e| StreamError::internal(format!("Temp audio flush: {e}")))?;
 
-        Ok((temp_path, resolved, true))
+        Ok((temp_path, active, true))
     }
 
     pub async fn clear_audio_cache(&self) -> ClearCacheStats {
         self.resolved_cache.clear();
         self.fallback_id_map.clear();
         self.verified_cache_meta.clear();
+        self.mp4_init_cache.clear();
         {
             self.last_touch_at
                 .lock()
@@ -3056,222 +3627,292 @@ fn mse_codec_mime(acodec: &str) -> String {
     }
 }
 
-async fn wait_for_first_bytes(state: &Arc<ProgressiveState>) -> Result<(), String> {
-    let mut rx = state.progress_tx.subscribe();
-    let res = timeout(Duration::from_secs(15), async {
-        loop {
-            let (bytes, done, err) = rx.borrow_and_update().clone();
-            if let Some(msg) = err {
-                return Err(msg);
+enum ChunkFetchOutcome {
+    Bytes {
+        data: Bytes,
+        total_size: Option<u64>,
+    },
+    Forbidden,
+    Eof,
+}
+
+async fn fetch_range_chunk_with_retry(
+    http: &Client,
+    url: &str,
+    headers: &HashMap<String, String>,
+    range_header: Option<&str>,
+    abort_flag: Option<&AtomicBool>,
+) -> Result<ChunkFetchOutcome, String> {
+    let mut last_err = String::from("Range chunk failed");
+    for retry in 0..3 {
+        if abort_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return Err("Download superseded".to_string());
+        }
+        let mut req = http.get(url);
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        if let Some(range) = range_header {
+            req = req.header(header::RANGE, range);
+        }
+        match timeout(Duration::from_secs(15), req.send()).await {
+            Ok(Ok(res)) => {
+                let code = res.status().as_u16();
+                if code == 403 {
+                    return Ok(ChunkFetchOutcome::Forbidden);
+                }
+                if code == 416 {
+                    return Ok(ChunkFetchOutcome::Eof);
+                }
+                if res.status().is_server_error() || code == 429 {
+                    last_err = format!("Upstream HTTP {code}");
+                } else if !res.status().is_success() {
+                    return Err(format!("Upstream HTTP {code}"));
+                } else {
+                    let total_size = res
+                        .headers()
+                        .get(header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_content_range_total)
+                        .or_else(|| {
+                            if code == 200 && range_header.is_none() {
+                                res.headers()
+                                    .get(header::CONTENT_LENGTH)
+                                    .and_then(|v| v.to_str().ok())
+                                    .and_then(|s| s.trim().parse::<u64>().ok())
+                            } else {
+                                None
+                            }
+                        });
+                    match res.bytes().await {
+                        Ok(b) => {
+                            return Ok(ChunkFetchOutcome::Bytes {
+                                data: b,
+                                total_size,
+                            });
+                        }
+                        Err(e) => last_err = format!("Range bytes: {e}"),
+                    }
+                }
             }
-            if bytes > 0 {
-                return Ok(());
+            Ok(Err(e)) => last_err = format!("Range chunk: {e}"),
+            Err(_) => last_err = "Range chunk headers timed out".to_string(),
+        }
+        if retry < 2 {
+            tokio::time::sleep(Duration::from_millis(200 * (retry as u64 + 1))).await;
+        }
+    }
+    Err(last_err)
+}
+
+fn parse_content_range_total(raw: &str) -> Option<u64> {
+    raw.trim()
+        .strip_prefix("bytes ")?
+        .rsplit('/')
+        .next()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn parse_content_range_bounds(raw: &str) -> Option<(u64, u64)> {
+    let rest = raw.trim().strip_prefix("bytes ")?;
+    let range_part = rest.split('/').next()?;
+    let (s_str, e_str) = range_part.split_once('-')?;
+    let start = s_str.trim().parse::<u64>().ok()?;
+    let end = e_str.trim().parse::<u64>().ok()?;
+    if start <= end {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+fn read_be_u16(b: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(b.get(off..off + 2)?.try_into().ok()?))
+}
+
+fn read_be_u32(b: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(b.get(off..off + 4)?.try_into().ok()?))
+}
+
+fn read_be_u64(b: &[u8], off: usize) -> Option<u64> {
+    Some(u64::from_be_bytes(b.get(off..off + 8)?.try_into().ok()?))
+}
+
+fn parse_mp4_box_header(data: &[u8], pos: usize) -> Option<(u64, [u8; 4], usize)> {
+    let size32 = read_be_u32(data, pos)?;
+    let box_type: [u8; 4] = data.get(pos + 4..pos + 8)?.try_into().ok()?;
+    if size32 == 1 {
+        let ext_size = read_be_u64(data, pos + 8)?;
+        if ext_size < 16 {
+            return None;
+        }
+        Some((ext_size, box_type, 16))
+    } else if size32 == 0 {
+        Some(((data.len().saturating_sub(pos)) as u64, box_type, 8))
+    } else if size32 >= 8 {
+        Some((size32 as u64, box_type, 8))
+    } else {
+        None
+    }
+}
+
+fn moov_contains_mvex(moov_body: &[u8]) -> bool {
+    let mut off = 0usize;
+    while off + 8 <= moov_body.len() {
+        let Some((box_size, box_type, _)) = parse_mp4_box_header(moov_body, off) else {
+            break;
+        };
+        if &box_type == b"mvex" {
+            return true;
+        }
+        let step = box_size as usize;
+        if step < 8 || off.saturating_add(step) > moov_body.len() {
+            break;
+        }
+        off += step;
+    }
+    false
+}
+
+fn parse_sidx_segments(sidx_body: &[u8], sidx_end_offset: u64) -> Vec<SidxSegment> {
+    let Some(version) = sidx_body.first().copied() else {
+        return Vec::new();
+    };
+    let Some(timescale) = read_be_u32(sidx_body, 8) else {
+        return Vec::new();
+    };
+    if timescale == 0 {
+        return Vec::new();
+    }
+    let (earliest_pts, first_offset, mut c) = if version == 0 {
+        let Some(ept) = read_be_u32(sidx_body, 12) else {
+            return Vec::new();
+        };
+        let Some(fo) = read_be_u32(sidx_body, 16) else {
+            return Vec::new();
+        };
+        (ept as u64, fo as u64, 20usize)
+    } else {
+        let Some(ept) = read_be_u64(sidx_body, 12) else {
+            return Vec::new();
+        };
+        let Some(fo) = read_be_u64(sidx_body, 20) else {
+            return Vec::new();
+        };
+        (ept, fo, 28usize)
+    };
+    let Some(ref_count) = read_be_u16(sidx_body, c + 2) else {
+        return Vec::new();
+    };
+    c += 4;
+
+    let mut segments = Vec::with_capacity(ref_count as usize);
+    let mut cur_offset = sidx_end_offset.saturating_add(first_offset);
+    let mut cur_time = earliest_pts;
+    for _ in 0..ref_count {
+        let Some(w0) = read_be_u32(sidx_body, c) else {
+            break;
+        };
+        let Some(dur) = read_be_u32(sidx_body, c + 4) else {
+            break;
+        };
+        if c + 12 > sidx_body.len() {
+            break;
+        }
+        let ref_type = (w0 >> 31) & 1;
+        let ref_size = (w0 & 0x7FFF_FFFF) as u64;
+        if ref_type == 0 {
+            segments.push(SidxSegment {
+                byte_offset: cur_offset,
+                start_secs: cur_time as f64 / timescale as f64,
+            });
+        }
+        cur_offset = cur_offset.saturating_add(ref_size);
+        cur_time = cur_time.saturating_add(dur as u64);
+        c += 12;
+    }
+    segments
+}
+
+/// Parses ISO BMFF init boxes (`ftyp` + `moov`), checks `mvex` (fragmented MP4), and extracts `sidx` seek index.
+fn parse_mp4_init_and_sidx(data: &[u8]) -> Mp4InitIndex {
+    let mut init_buf = Vec::new();
+    let mut is_fmp4 = false;
+    let mut has_sidx = false;
+    let mut sidx_end_offset = 0u64;
+    let mut segments = Vec::new();
+
+    let mut pos = 0usize;
+    while pos + 8 <= data.len() {
+        let Some((box_size, box_type, hdr_len)) = parse_mp4_box_header(data, pos) else {
+            break;
+        };
+        if &box_type == b"moof" || &box_type == b"mdat" {
+            break;
+        }
+        let end_u64 = (pos as u64).saturating_add(box_size);
+        if &box_type == b"sidx" {
+            has_sidx = true;
+            sidx_end_offset = end_u64;
+            if end_u64 <= data.len() as u64 {
+                let sidx_body = &data[pos + hdr_len..end_u64 as usize];
+                segments = parse_sidx_segments(sidx_body, end_u64);
             }
-            if done {
-                return Err("Upstream returned empty stream".to_string());
+            if end_u64 > data.len() as u64 {
+                break;
             }
-            if rx.changed().await.is_err() {
-                return Err("Progressive download aborted".to_string());
+            pos = end_u64 as usize;
+            continue;
+        }
+
+        if end_u64 > data.len() as u64 {
+            break;
+        }
+        let end = end_u64 as usize;
+        if &box_type == b"ftyp" || &box_type == b"moov" {
+            init_buf.extend_from_slice(&data[pos..end]);
+            if &box_type == b"moov" {
+                is_fmp4 = moov_contains_mvex(&data[pos + hdr_len..end]);
             }
         }
-    })
-    .await;
-
-    match res {
-        Ok(inner) => inner,
-        Err(_) => Err("Timed out waiting for initial audio bytes".to_string()),
+        pos = end;
     }
+
+    if !is_fmp4 {
+        // Fallback bounded check in case `moov` exceeded initial buffer boundary
+        is_fmp4 = data.windows(4).take(16 * 1024).any(|w| w == b"mvex");
+    }
+
+    Mp4InitIndex {
+        init_bytes: Bytes::from(init_buf),
+        is_fmp4,
+        has_sidx,
+        sidx_end_offset,
+        segments,
+    }
+}
+
+fn lookup_sidx_seek(segments: &[SidxSegment], target_secs: u64) -> Option<(u64, f64)> {
+    if segments.is_empty() {
+        return None;
+    }
+    let target = target_secs as f64;
+    let idx = segments.partition_point(|seg| seg.start_secs <= target);
+    let chosen = if idx == 0 { 0 } else { idx - 1 };
+    let seg = &segments[chosen];
+    Some((seg.byte_offset, seg.start_secs))
 }
 
 fn maybe_cleanup_progressive_artifacts(state: &Arc<ProgressiveState>) {
-    if state.done.load(Ordering::Acquire) && state.active_readers.load(Ordering::Acquire) == 0 {
-        *state.mem_buf.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        if state.needs_remux && state.remux_done.load(Ordering::Acquire) {
-            let part = state.part_path.clone();
-            tokio::spawn(async move {
-                let _ = tokio::fs::remove_file(&part).await;
-            });
-        }
-    }
-}
+    let ready_to_clean = state.done.load(Ordering::Acquire)
+        && state.active_waiters.load(Ordering::Acquire) == 0
+        && (!state.needs_remux || state.remux_done.load(Ordering::Acquire));
 
-fn create_tailing_stream(
-    state: Arc<ProgressiveState>,
-    start: u64,
-    end: u64,
-    telemetry: Arc<TelemetryState>,
-    guard: ActiveStreamGuard,
-) -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Send {
-    struct TailCtx {
-        state: Arc<ProgressiveState>,
-        rx: watch::Receiver<(u64, bool, Option<String>)>,
-        cursor: u64,
-        end: u64,
-        file: Option<(tokio::fs::File, bool)>,
-        telemetry: Arc<TelemetryState>,
-        _guard: ActiveStreamGuard,
-    }
-
-    impl Drop for TailCtx {
-        fn drop(&mut self) {
-            self.state.active_readers.fetch_sub(1, Ordering::AcqRel);
-            maybe_cleanup_progressive_artifacts(&self.state);
-        }
-    }
-
-    state.active_readers.fetch_add(1, Ordering::AcqRel);
-    let rx = state.progress_tx.subscribe();
-    let ctx = TailCtx {
-        state,
-        rx,
-        cursor: start,
-        end,
-        file: None,
-        telemetry,
-        _guard: guard,
-    };
-
-    stream::unfold(Some(ctx), |opt_ctx| async move {
-        let mut ctx = opt_ctx?;
-        loop {
-            if ctx.cursor > ctx.end {
-                return None;
-            }
-
-            let (avail, done, err) = ctx.rx.borrow_and_update().clone();
-            if let Some(msg) = err {
-                return Some((
-                    Err(std::io::Error::new(std::io::ErrorKind::Other, msg)),
-                    None,
-                ));
-            }
-
-            if avail > ctx.cursor {
-                // Fast RAM-backed read while download is live
-                let ram_slice: Option<Bytes> = {
-                    let mem_guard = ctx.state.mem_buf.lock().unwrap_or_else(|e| e.into_inner());
-                    mem_guard.as_ref().and_then(|buf| {
-                        let start = ctx.cursor as usize;
-                        if start < buf.len() {
-                            let remaining = (ctx.end - ctx.cursor + 1) as usize;
-                            let end = (start + remaining.min(128 * 1024)).min(buf.len());
-                            Some(Bytes::copy_from_slice(&buf[start..end]))
-                        } else {
-                            None
-                        }
-                    })
-                };
-                if let Some(chunk) = ram_slice {
-                    let n = chunk.len() as u64;
-                    ctx.cursor += n;
-                    ctx.telemetry.bytes_streamed.fetch_add(n, Ordering::Relaxed);
-                    return Some((Ok(chunk), Some(ctx)));
-                }
-
-                let need_reopen = match &ctx.file {
-                    None => true,
-                    Some((_, is_final)) => !ctx.state.needs_remux && done && !*is_final,
-                };
-                if need_reopen {
-                    ctx.file = None;
-                    if ctx.state.needs_remux {
-                        // When remuxing to faststart M4A for cache, preserve exact fMP4 offsets via part_path
-                        if let Ok(fh) = open_shared_reader(&ctx.state.part_path).await {
-                            ctx.file = Some((fh, false));
-                        } else {
-                            return Some((
-                                Err(std::io::Error::new(
-                                    std::io::ErrorKind::NotFound,
-                                    "Progressive file unavailable",
-                                )),
-                                None,
-                            ));
-                        }
-                    } else {
-                        let prefer_final = done || ctx.state.final_path.exists();
-                        let primary = if prefer_final {
-                            &ctx.state.final_path
-                        } else {
-                            &ctx.state.part_path
-                        };
-                        let secondary = if prefer_final {
-                            &ctx.state.part_path
-                        } else {
-                            &ctx.state.final_path
-                        };
-                        if let Ok(fh) = open_shared_reader(primary).await {
-                            ctx.file = Some((fh, primary == &ctx.state.final_path));
-                        } else if let Ok(fh) = open_shared_reader(secondary).await {
-                            ctx.file = Some((fh, secondary == &ctx.state.final_path));
-                        } else {
-                            return Some((
-                                Err(std::io::Error::new(
-                                    std::io::ErrorKind::NotFound,
-                                    "Progressive file unavailable",
-                                )),
-                                None,
-                            ));
-                        }
-                    }
-                }
-
-                let available = avail - ctx.cursor;
-                let remaining = ctx.end - ctx.cursor + 1;
-                let to_read = available.min(remaining).min(128 * 1024) as usize;
-                let mut buf = vec![0u8; to_read];
-
-                if let Some((fh, _)) = ctx.file.as_mut() {
-                    if let Err(e) = fh.seek(std::io::SeekFrom::Start(ctx.cursor)).await {
-                        return Some((Err(e), None));
-                    }
-                    match fh.read(&mut buf).await {
-                        Ok(0) => {
-                            if !done {
-                                tokio::time::sleep(Duration::from_millis(10)).await;
-                            }
-                        }
-                        Ok(n) => {
-                            buf.truncate(n);
-                            ctx.cursor += n as u64;
-                            ctx.telemetry
-                                .bytes_streamed
-                                .fetch_add(n as u64, Ordering::Relaxed);
-                            return Some((Ok(Bytes::from(buf)), Some(ctx)));
-                        }
-                        Err(e) => return Some((Err(e), None)),
-                    }
-                }
-            }
-
-            if done {
-                return None;
-            }
-            if ctx.rx.changed().await.is_err() {
-                return None;
-            }
-        }
-    })
-}
-
-async fn open_shared_reader(path: &Path) -> std::io::Result<tokio::fs::File> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        let owned = path.to_path_buf();
-        let std_file = tokio::task::spawn_blocking(move || {
-            // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE allows atomic rename while streaming
-            std::fs::OpenOptions::new()
-                .read(true)
-                .share_mode(0x0000_0001 | 0x0000_0002 | 0x0000_0004)
-                .open(owned)
-        })
-        .await
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))??;
-        Ok(tokio::fs::File::from_std(std_file))
-    }
-    #[cfg(not(windows))]
-    {
-        tokio::fs::File::open(path).await
+    if ready_to_clean && !state.cleaned_up.swap(true, Ordering::AcqRel) && state.needs_remux {
+        let part = state.part_path.clone();
+        tokio::spawn(async move {
+            let _ = tokio::fs::remove_file(&part).await;
+        });
     }
 }
 
@@ -3293,18 +3934,22 @@ async fn fetch_segment_with_retry(
     headers: &HashMap<String, String>,
 ) -> Result<Bytes, String> {
     let mut last_err = String::from("HLS segment failed");
-    for _ in 0..2 {
-        let mut req = http.get(url).timeout(Duration::from_secs(10));
+    for retry in 0..3 {
+        let mut req = http.get(url);
         for (k, v) in headers {
             req = req.header(k, v);
         }
-        match req.send().await {
-            Ok(res) if res.status().is_success() => match res.bytes().await {
+        match timeout(Duration::from_secs(12), req.send()).await {
+            Ok(Ok(res)) if res.status().is_success() => match res.bytes().await {
                 Ok(b) => return Ok(b),
                 Err(e) => last_err = format!("HLS segment bytes: {e}"),
             },
-            Ok(res) => last_err = format!("HLS segment HTTP {}", res.status()),
-            Err(e) => last_err = format!("HLS segment fetch: {e}"),
+            Ok(Ok(res)) => last_err = format!("HLS segment HTTP {}", res.status()),
+            Ok(Err(e)) => last_err = format!("HLS segment fetch: {e}"),
+            Err(_) => last_err = "HLS segment headers timed out".to_string(),
+        }
+        if retry < 2 {
+            tokio::time::sleep(Duration::from_millis(200 * (retry as u64 + 1))).await;
         }
     }
     Err(last_err)
@@ -3379,9 +4024,15 @@ pub fn should_use_fast_hls(
     if !ffmpeg_available {
         return false;
     }
-    let Some(_hls) = resolved.hls.as_ref() else {
+    let Some(hls) = resolved.hls.as_ref() else {
         return false;
     };
+    // When only an HLS manifest is available (no direct adaptive stream), never fall back to raw proxy
+    let is_hls_primary = hls.url == resolved.url
+        || (resolved.total_size == 0 && resolved.url.contains(".m3u8"));
+    if is_hls_primary {
+        return true;
+    }
     let normal_duration = resolved.duration == 0 || resolved.duration <= 1500;
     if !normal_duration {
         return false;
@@ -3753,5 +4404,111 @@ mod tests {
             parse_byte_range(Some("bytes=1200-"), 1000),
             ByteRange::Invalid
         ));
+    }
+
+    #[test]
+    fn parses_content_range_and_mp4_sidx_boxes() {
+        assert_eq!(parse_content_range_bounds("bytes 0-1023/5000"), Some((0, 1023)));
+        assert_eq!(parse_content_range_bounds("bytes 512-1023/*"), Some((512, 1023)));
+        assert_eq!(parse_content_range_bounds("invalid"), None);
+
+        let mk_box = |tag: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+            let size = (8 + payload.len()) as u32;
+            let mut out = Vec::with_capacity(size as usize);
+            out.extend_from_slice(&size.to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(payload);
+            out
+        };
+
+        let ftyp = mk_box(b"ftyp", b"dash\0\0\0\0iso6mp41");
+        let mvex = mk_box(b"mvex", &[0u8; 8]);
+        let moov = mk_box(b"moov", &mvex);
+
+        let mut sidx_body = Vec::new();
+        sidx_body.extend_from_slice(&[0u8, 0, 0, 0]); // version=0, flags=0
+        sidx_body.extend_from_slice(&1u32.to_be_bytes()); // reference_ID
+        sidx_body.extend_from_slice(&44100u32.to_be_bytes()); // timescale
+        sidx_body.extend_from_slice(&0u32.to_be_bytes()); // earliest_presentation_time
+        sidx_body.extend_from_slice(&0u32.to_be_bytes()); // first_offset
+        sidx_body.extend_from_slice(&0u16.to_be_bytes()); // reserved
+        sidx_body.extend_from_slice(&2u16.to_be_bytes()); // reference_count = 2
+        // entry 0: size=1000, dur=220500 (5.0s)
+        sidx_body.extend_from_slice(&1000u32.to_be_bytes());
+        sidx_body.extend_from_slice(&220500u32.to_be_bytes());
+        sidx_body.extend_from_slice(&0u32.to_be_bytes());
+        // entry 1: size=1500, dur=220500 (5.0s)
+        sidx_body.extend_from_slice(&1500u32.to_be_bytes());
+        sidx_body.extend_from_slice(&220500u32.to_be_bytes());
+        sidx_body.extend_from_slice(&0u32.to_be_bytes());
+        let sidx = mk_box(b"sidx", &sidx_body);
+
+        let mut sample = Vec::new();
+        sample.extend_from_slice(&ftyp);
+        sample.extend_from_slice(&moov);
+        sample.extend_from_slice(&sidx);
+        let sidx_end = sample.len() as u64;
+        sample.extend_from_slice(&mk_box(b"moof", &[0u8; 16]));
+
+        let parsed = parse_mp4_init_and_sidx(&sample);
+        assert!(parsed.is_fmp4);
+        assert!(parsed.has_sidx);
+        assert_eq!(parsed.init_bytes.len(), ftyp.len() + moov.len());
+        assert_eq!(parsed.segments.len(), 2);
+        assert_eq!(parsed.segments[0].byte_offset, sidx_end);
+        assert!((parsed.segments[0].start_secs - 0.0).abs() < 0.001);
+        assert_eq!(parsed.segments[1].byte_offset, sidx_end + 1000);
+        assert!((parsed.segments[1].start_secs - 5.0).abs() < 0.001);
+
+        assert_eq!(lookup_sidx_seek(&parsed.segments, 0).unwrap().0, sidx_end);
+        assert_eq!(lookup_sidx_seek(&parsed.segments, 6).unwrap().0, sidx_end + 1000);
+
+        // Non-fragmented MP4 (no mvex inside moov)
+        let plain_moov = mk_box(b"moov", &mk_box(b"mvhd", &[0u8; 16]));
+        let mut plain_mp4 = Vec::new();
+        plain_mp4.extend_from_slice(&ftyp);
+        plain_mp4.extend_from_slice(&plain_moov);
+        let parsed_plain = parse_mp4_init_and_sidx(&plain_mp4);
+        assert!(!parsed_plain.is_fmp4);
+        assert!(!parsed_plain.has_sidx);
+    }
+
+    #[test]
+    fn fast_hls_always_enabled_when_hls_is_primary_even_for_long_videos() {
+        let hls = HlsInfo {
+            format_id: "234".to_string(),
+            url: "https://example.com/playlist.m3u8".to_string(),
+            headers: HashMap::new(),
+            abr: 132,
+            available_at_ms: 0,
+            cache_filename: "test_234.m4a".to_string(),
+            seg_urls: vec![],
+        };
+        let resolved_hls_only = ResolvedAudio {
+            original_id: "abc123def".to_string(),
+            resolved_id: "abc123def".to_string(),
+            used_fallback: false,
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            duration: 3600,
+            thumbnail: String::new(),
+            format_id: "234".to_string(),
+            ext: "m4a".to_string(),
+            acodec: "aac".to_string(),
+            abr: 132,
+            asr: 44100,
+            mime_type: "audio/mp4".to_string(),
+            total_size: 0,
+            url: "https://example.com/playlist.m3u8".to_string(),
+            headers: HashMap::new(),
+            available_at_ms: 0,
+            expires_at_ms: 0,
+            cache_filename: "abc123def_234.m4a".to_string(),
+            hls: Some(hls),
+            client_used: "ios".to_string(),
+        };
+        assert!(should_use_fast_hls(&resolved_hls_only, "aac", "aac", true));
+        assert!(!should_use_fast_hls(&resolved_hls_only, "aac", "aac", false));
     }
 }

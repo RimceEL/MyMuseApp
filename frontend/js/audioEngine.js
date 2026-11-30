@@ -48,7 +48,10 @@ export class AudioEngine extends EventTarget {
     this.currentTrack = null;
     this.pendingSeek = 0;
     this._deferredUrl = '';
+    this._currentStreamUrl = '';
     this._loadSeq = 0;
+    this._activeMediaSeq = 0;
+    this._errorEmittedSeq = 0;
     this._switching = false;
     this._wantPlay = false;
     this._mseAbort = null;
@@ -56,6 +59,10 @@ export class AudioEngine extends EventTarget {
     this._mediaSource = null;
     this._sourceBuffer = null;
     this._mseObjectUrl = '';
+    this._mseActive = false;
+    this._mseSeekable = false;
+    this._mseSeekStart = null;
+    this._mseWakePacer = null;
 
     this._bindEvents();
   }
@@ -68,53 +75,141 @@ export class AudioEngine extends EventTarget {
     return Boolean(this.audio.src) && !this._deferredUrl;
   }
 
+  _isEventForActiveMedia() {
+    return (
+      !this._switching &&
+      this._activeMediaSeq !== 0 &&
+      this._activeMediaSeq === this._loadSeq &&
+      Boolean(this.currentTrack) &&
+      Boolean(this.audio.getAttribute('src'))
+    );
+  }
+
+  _emitStreamError(code, track, loadSeq) {
+    if (!loadSeq || loadSeq !== this._loadSeq) return;
+    if (this._errorEmittedSeq === loadSeq) return;
+    this._errorEmittedSeq = loadSeq;
+    this.dispatchEvent(
+      new CustomEvent('streamerror', {
+        detail: { code, track, loadSeq },
+      })
+    );
+  }
+
+  _clearAudioElement() {
+    this._switching = true;
+    this._activeMediaSeq = 0;
+    try {
+      this.audio.pause();
+      if (typeof this.audio.removeAttribute === 'function') {
+        this.audio.removeAttribute('src');
+      } else {
+        this.audio.src = '';
+      }
+    } catch {
+      // Ignore element reset edge cases
+    } finally {
+      this._switching = false;
+    }
+  }
+
   _applyPendingSeek() {
     const a = this.audio;
+    if (a.readyState < 1) return;
+    if (this._mseSeekStart !== null && Number.isFinite(this._mseSeekStart)) {
+      const sb = this._sourceBuffer;
+      if (!sb || sb.buffered.length === 0) return;
+      const bufStart = sb.buffered.start(0);
+      const bufEnd = sb.buffered.end(sb.buffered.length - 1);
+      const desired = this.pendingSeek > 0 ? this.pendingSeek : this._mseSeekStart;
+      const target = Math.max(bufStart, Math.min(desired, Math.max(bufStart, bufEnd - 0.05)));
+      try {
+        a.currentTime = target;
+        this.pendingSeek = 0;
+        this._mseSeekStart = null;
+        this._updatePositionState();
+        this.dispatchEvent(new CustomEvent('time', { detail: this.getProgress() }));
+      } catch {
+        // Retry once media metadata enables seeking
+      }
+      return;
+    }
+
     if (this.pendingSeek > 0 && Number.isFinite(a.duration) && this.pendingSeek < a.duration - 0.5) {
+      const b = a.buffered;
+      let canSeekNow = !this._mseActive;
+      if (this._mseActive && b) {
+        for (let i = 0; i < b.length; i += 1) {
+          if (this.pendingSeek >= b.start(i) && this.pendingSeek <= b.end(i)) {
+            canSeekNow = true;
+            break;
+          }
+        }
+      }
+      if (!canSeekNow) return;
       const target = this.pendingSeek;
-      this.pendingSeek = 0;
-      a.currentTime = target;
-      this._updatePositionState();
-      this.dispatchEvent(new CustomEvent('time', { detail: this.getProgress() }));
+      try {
+        a.currentTime = target;
+        this.pendingSeek = 0;
+        this._updatePositionState();
+        this.dispatchEvent(new CustomEvent('time', { detail: this.getProgress() }));
+      } catch {
+        // Retry once media metadata enables seeking
+      }
     }
   }
 
   _bindEvents() {
     const a = this.audio;
 
-    a.addEventListener('loadstart', () => this.dispatchEvent(new Event('loading')));
-    a.addEventListener('waiting', () => this.dispatchEvent(new Event('buffering')));
-    a.addEventListener('seeking', () => this.dispatchEvent(new Event('seeking')));
+    a.addEventListener('loadstart', () => {
+      if (!this._isEventForActiveMedia()) return;
+      this.dispatchEvent(new Event('loading'));
+    });
+    a.addEventListener('waiting', () => {
+      if (!this._isEventForActiveMedia()) return;
+      this.dispatchEvent(new Event('buffering'));
+    });
+    a.addEventListener('seeking', () => {
+      if (!this._isEventForActiveMedia()) return;
+      this.dispatchEvent(new Event('seeking'));
+    });
     a.addEventListener('seeked', () => {
+      if (!this._isEventForActiveMedia()) return;
       this._updatePositionState();
       this.dispatchEvent(new Event('seeked'));
       this.dispatchEvent(new CustomEvent('time', { detail: this.getProgress() }));
     });
     a.addEventListener('canplay', () => {
+      if (!this._isEventForActiveMedia()) return;
       this._applyPendingSeek();
       this.dispatchEvent(new Event('ready'));
     });
 
     a.addEventListener('playing', () => {
+      if (!this._isEventForActiveMedia()) return;
+      this.resumeAudioGraph();
       this._updateMediaSessionState('playing');
       this._startNormalizeMeter();
       this.dispatchEvent(new Event('playing'));
     });
 
     a.addEventListener('pause', () => {
+      if (!this._isEventForActiveMedia()) return;
       this._updateMediaSessionState('paused');
       this._stopNormalizeMeter();
       this.dispatchEvent(new Event('paused'));
     });
 
     a.addEventListener('ended', () => {
-      if (this._switching || !this.currentTrack || !a.getAttribute('src')) return;
+      if (!this._isEventForActiveMedia()) return;
       this._stopNormalizeMeter();
       this.dispatchEvent(new Event('ended'));
     });
 
     a.addEventListener('timeupdate', () => {
-      if (this._switching || a.readyState < 1) return;
+      if (!this._isEventForActiveMedia() || a.readyState < 1) return;
+      this._wakeMsePacer();
       const expectedDur = this.currentTrack?.durationSeconds || 0;
       const rawDur = a.duration;
       if (
@@ -132,26 +227,22 @@ export class AudioEngine extends EventTarget {
     });
 
     a.addEventListener('progress', () => {
-      if (this._switching) return;
+      if (!this._isEventForActiveMedia()) return;
       this.dispatchEvent(new CustomEvent('buffer', { detail: this.getProgress() }));
     });
 
     a.addEventListener('loadedmetadata', () => {
-      if (this._switching) return;
+      if (!this._isEventForActiveMedia()) return;
       this._applyPendingSeek();
       this._updatePositionState();
       this.dispatchEvent(new CustomEvent('time', { detail: this.getProgress() }));
     });
 
     a.addEventListener('error', () => {
-      if (this._switching || !this.currentTrack || !a.getAttribute('src')) return;
-      const code = a.error?.code || 0;
+      if (!this._isEventForActiveMedia() || !a.error) return;
+      const code = a.error.code || 0;
       if (code === 1) return;
-      this.dispatchEvent(
-        new CustomEvent('streamerror', {
-          detail: { code, track: this.currentTrack, loadSeq: this._loadSeq },
-        })
-      );
+      this._emitStreamError(code, this.currentTrack, this._loadSeq);
     });
   }
 
@@ -177,6 +268,15 @@ export class AudioEngine extends EventTarget {
       param.setTargetAtTime(value, now, timeConstant);
     } catch {
       param.value = value;
+    }
+  }
+
+  resumeAudioGraph() {
+    if (!this.ctx && !this._deferredUrl) {
+      this._ensureAudioGraph();
+    }
+    if (this.ctx?.state === 'suspended') {
+      this.ctx.resume().catch(() => {});
     }
   }
 
@@ -444,7 +544,74 @@ export class AudioEngine extends EventTarget {
     }
   }
 
+  _wakeMsePacer() {
+    if (this._mseWakePacer) {
+      const fn = this._mseWakePacer;
+      this._mseWakePacer = null;
+      fn();
+    }
+  }
+
+  _getBufferedAhead() {
+    const cur = this.audio.currentTime || 0;
+    try {
+      const b = this.audio.buffered;
+      for (let i = 0; i < b.length; i += 1) {
+        if (cur >= b.start(i) - 0.5 && cur <= b.end(i)) {
+          return Math.max(0, b.end(i) - cur);
+        }
+      }
+      if (b.length > 0 && cur < b.start(0)) {
+        return Math.max(0, b.end(0) - b.start(0));
+      }
+    } catch {
+      // Ignore buffered read errors
+    }
+    return 0;
+  }
+
+  _isSeekTargetBuffered(target) {
+    try {
+      const b = this.audio.buffered;
+      for (let i = 0; i < b.length; i += 1) {
+        if (target >= b.start(i) && target <= b.end(i)) {
+          return true;
+        }
+      }
+    } catch {
+      // Ignore buffered read errors
+    }
+    return false;
+  }
+
+  async _waitForMseBufferSpace(myLoadSeq, ms) {
+    while (
+      myLoadSeq === this._loadSeq &&
+      this._mediaSource === ms &&
+      ms.readyState === 'open' &&
+      this._getBufferedAhead() > 120
+    ) {
+      await new Promise((resolve) => {
+        let timer = null;
+        const done = () => {
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          if (this._mseWakePacer === done) this._mseWakePacer = null;
+          resolve();
+        };
+        this._mseWakePacer = done;
+        timer = setTimeout(done, 1000);
+      });
+    }
+  }
+
   _teardownMse() {
+    this._mseActive = false;
+    this._mseSeekable = false;
+    this._mseSeekStart = null;
+    this._wakeMsePacer();
     if (this._mseAbort) {
       try {
         this._mseAbort.abort();
@@ -490,11 +657,13 @@ export class AudioEngine extends EventTarget {
   }
 
   async _playDirectSrc(streamUrl, autoplay, myLoadSeq) {
+    if (myLoadSeq !== this._loadSeq) return;
     this._switching = true;
+    this._activeMediaSeq = myLoadSeq;
     try {
       this.audio.pause();
       if (this.audio.src === streamUrl) {
-        this.audio.load();
+        if (typeof this.audio.load === 'function') this.audio.load();
       } else {
         this.audio.src = streamUrl;
       }
@@ -502,34 +671,47 @@ export class AudioEngine extends EventTarget {
       this._switching = false;
     }
 
-    if (autoplay) {
+    if (autoplay && this._wantPlay && myLoadSeq === this._loadSeq) {
       try {
         await this.audio.play();
       } catch (err) {
-        if (myLoadSeq === this._loadSeq && err.name !== 'AbortError') {
+        if (myLoadSeq === this._loadSeq && err?.name === 'NotAllowedError') {
           this.dispatchEvent(new CustomEvent('autoplayblocked', { detail: err }));
         }
       }
     }
   }
 
-  async _streamResponseViaMse(res, fallbackUrl, myLoadSeq) {
+  _streamResponseViaMse(res, fallbackUrl, myLoadSeq) {
     let mime = res.headers.get('x-mymuse-codec-mime') || 'audio/mp4; codecs="mp4a.40.2"';
     if (!window.MediaSource.isTypeSupported(mime)) {
       mime = 'audio/mp4; codecs="mp4a.40.2"';
+    }
+    const seekable = res.headers.get('x-mymuse-seekable') === '1';
+    const seekApplied = res.headers.get('x-mymuse-seek-applied') === '1';
+    const seekStartRaw = res.headers.get('x-mymuse-seek-start');
+    const seekStartVal = seekApplied && seekStartRaw !== null ? Number(seekStartRaw) : null;
+
+    if (!seekApplied && ((!seekable && this.pendingSeek > 15) || this.pendingSeek > 110)) {
+      this.pendingSeek = 0;
     }
 
     const ms = new window.MediaSource();
     const objUrl = URL.createObjectURL(ms);
     this._mediaSource = ms;
     this._mseObjectUrl = objUrl;
+    this._mseActive = true;
+    this._mseSeekable = seekable;
+    this._mseSeekStart = Number.isFinite(seekStartVal) ? seekStartVal : null;
 
     const opened = new Promise((resolve, reject) => {
       ms.addEventListener('sourceopen', () => resolve(), { once: true });
       ms.addEventListener('error', () => reject(new Error('MediaSource open error')), { once: true });
+      ms.addEventListener('sourceclose', () => reject(new Error('MediaSource closed')), { once: true });
     });
 
     this._switching = true;
+    this._activeMediaSeq = myLoadSeq;
     try {
       this.audio.pause();
       this.audio.src = objUrl;
@@ -537,70 +719,192 @@ export class AudioEngine extends EventTarget {
       this._switching = false;
     }
 
-    let appendedFirst = false;
-    try {
-      await opened;
-      if (myLoadSeq !== this._loadSeq || this._mediaSource !== ms) return;
-
-      const sb = ms.addSourceBuffer(mime);
-      this._sourceBuffer = sb;
-
-      const waitIdle = () =>
-        sb.updating
-          ? new Promise((resolve) => sb.addEventListener('updateend', resolve, { once: true }))
-          : Promise.resolve();
-
-      const reader = res.body.getReader();
-      this._mseReader = reader;
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (myLoadSeq !== this._loadSeq || this._mediaSource !== ms || ms.readyState !== 'open') {
-          return;
+    return new Promise((resolveInitial) => {
+      let settledInitial = false;
+      const finishInitial = () => {
+        if (!settledInitial) {
+          settledInitial = true;
+          resolveInitial();
         }
-        if (done) break;
-        if (!value || value.byteLength === 0) continue;
+      };
 
-        await waitIdle();
-        if (myLoadSeq !== this._loadSeq || this._mediaSource !== ms || ms.readyState !== 'open') {
-          return;
-        }
-        sb.appendBuffer(value);
-        await waitIdle();
+      (async () => {
+        let appendedFirst = false;
+        try {
+          await opened;
+          if (myLoadSeq !== this._loadSeq || this._mediaSource !== ms) return;
 
-        if (!appendedFirst) {
-          appendedFirst = true;
-          this._applyPendingSeek();
-          this.dispatchEvent(new Event('ready'));
-          if (this._wantPlay && myLoadSeq === this._loadSeq) {
-            this.audio.play().catch((err) => {
-              if (myLoadSeq === this._loadSeq && err.name !== 'AbortError') {
-                this.dispatchEvent(new CustomEvent('autoplayblocked', { detail: err }));
-              }
+          const sb = ms.addSourceBuffer(mime);
+          this._sourceBuffer = sb;
+
+          const waitIdle = () => {
+            if (!sb.updating) return Promise.resolve();
+            return new Promise((resolve) => {
+              const done = () => {
+                sb.removeEventListener('updateend', done);
+                sb.removeEventListener('error', done);
+                sb.removeEventListener('abort', done);
+                resolve();
+              };
+              sb.addEventListener('updateend', done, { once: true });
+              sb.addEventListener('error', done, { once: true });
+              sb.addEventListener('abort', done, { once: true });
             });
-          } else {
-            this.dispatchEvent(new Event('paused'));
-          }
-        }
-      }
+          };
 
-      await waitIdle();
-      if (myLoadSeq === this._loadSeq && this._mediaSource === ms && ms.readyState === 'open') {
-        ms.endOfStream();
-      }
-      this._mseReader = null;
-      this._mseAbort = null;
-    } catch (err) {
-      if (myLoadSeq !== this._loadSeq || err?.name === 'AbortError') return;
-      this._teardownMse();
-      if (!appendedFirst) {
-        await this._playDirectSrc(fallbackUrl, true, myLoadSeq);
-      } else {
-        this.dispatchEvent(
-          new CustomEvent('streamerror', {
-            detail: { code: 2, track: this.currentTrack, loadSeq: myLoadSeq },
-          })
-        );
+          const evictPlayed = async (keepTailSeconds) => {
+            const cur = this.audio.currentTime || 0;
+            if (sb.buffered.length === 0 || cur <= keepTailSeconds + 5) return false;
+            const removeEnd = cur - keepTailSeconds;
+            const bufStart = sb.buffered.start(0);
+            if (removeEnd <= bufStart + 1) return false;
+            await waitIdle();
+            if (myLoadSeq !== this._loadSeq || this._mediaSource !== ms || ms.readyState !== 'open') return false;
+            sb.remove(0, removeEnd);
+            await waitIdle();
+            return true;
+          };
+
+          const reader = res.body.getReader();
+          this._mseReader = reader;
+
+          while (true) {
+            if (appendedFirst) {
+              await this._waitForMseBufferSpace(myLoadSeq, ms);
+            }
+            if (myLoadSeq !== this._loadSeq || this._mediaSource !== ms || ms.readyState !== 'open') {
+              return;
+            }
+
+            const { done, value } = await reader.read();
+            if (myLoadSeq !== this._loadSeq || this._mediaSource !== ms || ms.readyState !== 'open') {
+              return;
+            }
+            if (done) break;
+            if (!value || value.byteLength === 0) continue;
+
+            await waitIdle();
+            if (myLoadSeq !== this._loadSeq || this._mediaSource !== ms || ms.readyState !== 'open') {
+              return;
+            }
+
+            // For long tracks (> 25 min), proactively slide buffer window to keep WebKit MSE RAM compact
+            if (this.getDuration() > 1500 && sb.buffered.length > 0) {
+              const cur = this.audio.currentTime || 0;
+              if (cur - sb.buffered.start(0) > 180) {
+                try {
+                  await evictPlayed(60);
+                } catch {
+                  // Ignore proactive eviction failures
+                }
+              }
+            }
+
+            if (myLoadSeq !== this._loadSeq || this._mediaSource !== ms || ms.readyState !== 'open') {
+              return;
+            }
+
+            try {
+              sb.appendBuffer(value);
+              await waitIdle();
+            } catch (appendErr) {
+              if (appendErr?.name === 'QuotaExceededError') {
+                const evicted = await evictPlayed(15).catch(() => false);
+                if (!evicted || myLoadSeq !== this._loadSeq || this._mediaSource !== ms || ms.readyState !== 'open') {
+                  throw appendErr;
+                }
+                sb.appendBuffer(value);
+                await waitIdle();
+              } else {
+                throw appendErr;
+              }
+            }
+
+            if (myLoadSeq !== this._loadSeq || this._mediaSource !== ms) return;
+
+            if (!appendedFirst && sb.buffered.length > 0) {
+              appendedFirst = true;
+              this._applyPendingSeek();
+              this.dispatchEvent(new Event('ready'));
+              if (this._wantPlay && myLoadSeq === this._loadSeq) {
+                this.audio.play().catch((err) => {
+                  if (myLoadSeq === this._loadSeq && err?.name === 'NotAllowedError') {
+                    this.dispatchEvent(new CustomEvent('autoplayblocked', { detail: err }));
+                  }
+                });
+              } else {
+                this.dispatchEvent(new Event('paused'));
+              }
+              finishInitial();
+            }
+          }
+
+          await waitIdle();
+          if (myLoadSeq === this._loadSeq && this._mediaSource === ms && ms.readyState === 'open') {
+            ms.endOfStream();
+          }
+          if (!appendedFirst && myLoadSeq === this._loadSeq) {
+            throw new Error('Empty MSE stream');
+          }
+          this._mseReader = null;
+          this._mseAbort = null;
+        } catch (err) {
+          if (myLoadSeq !== this._loadSeq || err?.name === 'AbortError') return;
+          this._clearAudioElement();
+          this._teardownMse();
+          if (!appendedFirst) {
+            await this._playDirectSrc(fallbackUrl, this._wantPlay, myLoadSeq);
+          } else {
+            this._emitStreamError(2, this.currentTrack, myLoadSeq);
+          }
+        } finally {
+          finishInitial();
+        }
+      })().catch(() => finishInitial());
+    });
+  }
+
+  async _startMseFetch(streamUrl, myLoadSeq, seekSec = 0) {
+    let baseFetchUrl = this._withQueryParam(streamUrl, 'mse', '1');
+    if (seekSec > 2) {
+      baseFetchUrl = this._withQueryParam(baseFetchUrl, 'seek', String(Math.floor(seekSec)));
+    }
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (myLoadSeq !== this._loadSeq) return;
+      const ctrl = new AbortController();
+      this._mseAbort = ctrl;
+
+      const seqToken = attempt === 0 ? String(myLoadSeq) : `${myLoadSeq}_${attempt}`;
+      const fetchUrl = this._withQueryParam(baseFetchUrl, 'mse_seq', seqToken);
+
+      try {
+        const res = await fetch(fetchUrl, { signal: ctrl.signal, cache: 'no-store' });
+        if (myLoadSeq !== this._loadSeq) {
+          res.body?.cancel?.().catch(() => {});
+          return;
+        }
+
+        if (res.status === 204 || !res.ok || res.headers.get('x-mymuse-mode') !== 'mse-fmp4' || !res.body) {
+          res.body?.cancel?.().catch(() => {});
+          if (this._mseAbort === ctrl) this._mseAbort = null;
+          if (!res.ok && res.status !== 204) {
+            this._emitStreamError(2, this.currentTrack, myLoadSeq);
+            return;
+          }
+          await this._playDirectSrc(streamUrl, this._wantPlay, myLoadSeq);
+          return;
+        }
+
+        await this._streamResponseViaMse(res, streamUrl, myLoadSeq);
+        return;
+      } catch (err) {
+        if (myLoadSeq !== this._loadSeq || err?.name === 'AbortError') return;
+        if (this._mseAbort === ctrl) this._mseAbort = null;
+        if (attempt === 0) {
+          continue;
+        }
+        await this._playDirectSrc(streamUrl, this._wantPlay, myLoadSeq);
       }
     }
   }
@@ -608,22 +912,17 @@ export class AudioEngine extends EventTarget {
   async load(track, streamUrl, { autoplay = true, startPosition = 0, deferLoad = false } = {}) {
     const myLoadSeq = ++this._loadSeq;
     this._stopNormalizeMeter();
+    this._clearAudioElement();
     this._teardownMse();
     this._resetNormalizeMeter();
     this.currentTrack = track;
     this.pendingSeek = Number(startPosition) || 0;
     this._wantPlay = Boolean(autoplay);
+    this._currentStreamUrl = streamUrl;
     this._updateMediaMetadata(track);
 
     if (deferLoad && !autoplay) {
-      this._switching = true;
-      try {
-        this.audio.pause();
-        this._deferredUrl = streamUrl;
-        this.audio.removeAttribute('src');
-      } finally {
-        this._switching = false;
-      }
+      this._deferredUrl = streamUrl;
       this.dispatchEvent(new CustomEvent('time', { detail: this.getProgress() }));
       return;
     }
@@ -637,7 +936,6 @@ export class AudioEngine extends EventTarget {
 
     const wantsMse =
       autoplay &&
-      this.pendingSeek <= 2 &&
       !streamUrl.includes('format=opus') &&
       this._supportsMseAac();
 
@@ -647,40 +945,25 @@ export class AudioEngine extends EventTarget {
     }
 
     this.dispatchEvent(new Event('loading'));
-    const ctrl = new AbortController();
-    this._mseAbort = ctrl;
+    await this._startMseFetch(streamUrl, myLoadSeq, this.pendingSeek);
+  }
 
-    try {
-      const res = await fetch(this._withQueryParam(streamUrl, 'mse', '1'), {
-        signal: ctrl.signal,
-      });
-      if (myLoadSeq !== this._loadSeq) return;
-
-      if (res.status === 204 || !res.ok || res.headers.get('x-mymuse-mode') !== 'mse-fmp4' || !res.body) {
-        if (this._mseAbort === ctrl) this._mseAbort = null;
-        if (!res.ok && res.status !== 204) {
-          this.dispatchEvent(
-            new CustomEvent('streamerror', {
-              detail: { code: 2, track: this.currentTrack, loadSeq: myLoadSeq },
-            })
-          );
-          return;
-        }
-        await this._playDirectSrc(streamUrl, true, myLoadSeq);
-        return;
-      }
-
-      await this._streamResponseViaMse(res, streamUrl, myLoadSeq);
-    } catch (err) {
-      if (myLoadSeq !== this._loadSeq || err?.name === 'AbortError') return;
-      if (this._mseAbort === ctrl) this._mseAbort = null;
-      await this._playDirectSrc(streamUrl, true, myLoadSeq);
-    }
+  stop() {
+    ++this._loadSeq;
+    this._stopNormalizeMeter();
+    this._clearAudioElement();
+    this._teardownMse();
+    this._resetNormalizeMeter();
+    this.currentTrack = null;
+    this.pendingSeek = 0;
+    this._deferredUrl = '';
+    this._currentStreamUrl = '';
+    this._wantPlay = false;
   }
 
   async play() {
     this._wantPlay = true;
-    this._ensureAudioGraph();
+    this.resumeAudioGraph();
     if (this._deferredUrl) {
       const url = this._deferredUrl;
       this._deferredUrl = '';
@@ -716,9 +999,7 @@ export class AudioEngine extends EventTarget {
   }
 
   seekTo(seconds) {
-    if (this.ctx?.state === 'suspended') {
-      this.ctx.resume().catch(() => {});
-    }
+    this.resumeAudioGraph();
     const dur = this.getDuration();
     if (!dur) return;
     const target = Math.max(0, Math.min(dur, Number(seconds) || 0));
@@ -729,14 +1010,34 @@ export class AudioEngine extends EventTarget {
       return;
     }
 
+    if (
+      this._mseActive &&
+      this._mseSeekable &&
+      this._currentStreamUrl &&
+      !this._isSeekTargetBuffered(target)
+    ) {
+      const myLoadSeq = ++this._loadSeq;
+      this._clearAudioElement();
+      this._teardownMse();
+      this.pendingSeek = target;
+      this.dispatchEvent(new Event('seeking'));
+      this.dispatchEvent(new CustomEvent('time', { detail: this.getProgress() }));
+      this._startMseFetch(this._currentStreamUrl, myLoadSeq, target);
+      return;
+    }
+
     this.pendingSeek = 0;
     this.audio.currentTime = target;
+    this._wakeMsePacer();
     this._updatePositionState();
     this.dispatchEvent(new CustomEvent('time', { detail: this.getProgress() }));
   }
 
   seekBy(deltaSeconds) {
-    const base = this._deferredUrl ? this.pendingSeek : (this.audio.currentTime || 0);
+    const base =
+      this._deferredUrl || (this.pendingSeek > 0 && this.audio.readyState < 1)
+        ? this.pendingSeek
+        : (this.audio.currentTime || 0);
     this.seekTo(base + deltaSeconds);
   }
 
@@ -753,7 +1054,10 @@ export class AudioEngine extends EventTarget {
   }
 
   getProgress() {
-    const current = this._deferredUrl ? this.pendingSeek : (this.audio.currentTime || 0);
+    const current =
+      this._deferredUrl || (this.pendingSeek > 0 && this.audio.readyState < 1)
+        ? this.pendingSeek
+        : (this.audio.currentTime || 0);
     const duration = this.getDuration();
     let bufferedEnd = 0;
 

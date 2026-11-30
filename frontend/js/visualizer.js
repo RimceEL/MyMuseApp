@@ -9,6 +9,7 @@ export class VisualizerController {
     this.visible = false;
     this.rafId = null;
     this.lastRenderMs = 0;
+    this._zeroFrames = 0;
     this.freqBuf = new Uint8Array(64);
     this.smoothed = new Float32Array(36);
     this.accentColor = '#18181b';
@@ -42,6 +43,10 @@ export class VisualizerController {
 
   start() {
     if (this.rafId || !this.enabled || !this.visible) return;
+    if (this.engine?.audio && !this.engine.audio.paused) {
+      this.engine.resumeAudioGraph?.();
+    }
+    this._zeroFrames = 0;
     const render = (now) => {
       if (!this.enabled || !this.visible || this.engine.audio.paused) {
         this.rafId = null;
@@ -49,7 +54,7 @@ export class VisualizerController {
       }
       if (now - this.lastRenderMs >= 32) {
         this.lastRenderMs = now;
-        this._drawFrame();
+        this._drawFrame(now);
       }
       this.rafId = requestAnimationFrame(render);
     };
@@ -67,20 +72,60 @@ export class VisualizerController {
     this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
   }
 
-  _drawFrame() {
+  _drawFrame(now = 0) {
     const { width, height } = this.canvas;
     const ctx = this.ctx;
     ctx.clearRect(0, 0, width, height);
 
     const hasData = this.engine.getFrequencyData(this.freqBuf);
+    let peak = 0;
+    if (hasData) {
+      for (let i = 0; i < 40; i += 1) {
+        if (this.freqBuf[i] > peak) peak = this.freqBuf[i];
+      }
+    }
+
+    const audio = this.engine.audio;
+    const activelyPlaying =
+      audio &&
+      !audio.paused &&
+      (audio.readyState === undefined || audio.readyState >= 2);
+
+    let useHarmonicFallback = false;
+    if (hasData && peak > 0) {
+      this._zeroFrames = 0;
+    } else if (hasData && activelyPlaying) {
+      this._zeroFrames += 1;
+      if (this._zeroFrames === 4) {
+        this.engine.resumeAudioGraph?.();
+      }
+      if (this._zeroFrames >= 18) {
+        useHarmonicFallback = true;
+      }
+    } else {
+      this._zeroFrames = 0;
+    }
+
     const accent = this.accentColor;
     const bars = this.smoothed.length;
     const gap = 4;
     const barW = (width - gap * (bars + 1)) / bars;
+    const phase = now * 0.004;
 
     ctx.fillStyle = accent;
     for (let i = 0; i < bars; i += 1) {
-      const raw = hasData ? this.freqBuf[i % 40] / 255 : 0.12;
+      let raw = 0.12;
+      if (useHarmonicFallback) {
+        raw = Math.max(
+          0.08,
+          Math.min(
+            0.48,
+            0.2 + 0.14 * Math.sin(phase + i * 0.45) + 0.08 * Math.cos(phase * 1.7 - i * 0.28)
+          )
+        );
+      } else if (hasData) {
+        raw = this.freqBuf[i % 40] / 255;
+      }
       this.smoothed[i] = this.smoothed[i] * 0.72 + raw * 0.28;
       const barH = Math.max(3, this.smoothed[i] * (height - 10));
       const x = gap + i * (barW + gap);

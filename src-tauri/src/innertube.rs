@@ -296,10 +296,10 @@ impl ClientHealth {
 
     fn record_client_block(&self, now_ms: u64) {
         let fails = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
-        if fails >= 2 {
-            // Short 45s cooldown per client on repeated block/network/403 errors
+        if fails >= 4 {
+            // Brief 20s cooldown per client only after repeated block/network/403 errors
             self.cooldown_until_ms
-                .store(now_ms + 45 * 1000, Ordering::Relaxed);
+                .store(now_ms + 20 * 1000, Ordering::Relaxed);
         }
     }
 }
@@ -3868,9 +3868,7 @@ impl InnertubeClient {
             .and_then(|v| v.as_str())
             .unwrap_or("");
         if status != "OK" {
-            if status == "LOGIN_REQUIRED" {
-                health.record_client_block(now_ms);
-            }
+            // Do not penalize client health for per-video restrictions (age/region/login)
             return None;
         }
 
@@ -3948,7 +3946,7 @@ impl InnertubeClient {
             .http
             .get(master_hls)
             .header("User-Agent", IOS_UA)
-            .timeout(Duration::from_millis(1800))
+            .timeout(Duration::from_millis(3500))
             .send()
             .await
             .ok()?;
@@ -3963,7 +3961,7 @@ impl InnertubeClient {
             .http
             .get(&audio_playlist_url)
             .header("User-Agent", IOS_UA)
-            .timeout(Duration::from_millis(1800))
+            .timeout(Duration::from_millis(3500))
             .send()
             .await
             .ok()?;

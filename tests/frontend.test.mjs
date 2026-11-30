@@ -420,3 +420,541 @@ test('new Home discovery shelves, topic pills, artist cards, and follow controls
   assert.equal(/\.shelf-end-loader\s*\{/.test(css), true, 'shelf end loader style missing');
   assert.equal(/\.artist-card-follow\.following\s*\{/.test(css), true, 'artist follow button active style missing');
 });
+
+test('AudioEngine stops previous track immediately on rapid switch and suppresses stale error/ended events', async () => {
+  class MockAudio extends EventTarget {
+    constructor() {
+      super();
+      this.preload = 'auto';
+      this.crossOrigin = '';
+      this.paused = true;
+      this.volume = 1;
+      this.muted = false;
+      this.src = '';
+      this.readyState = 0;
+      this.networkState = 0;
+      this.currentTime = 0;
+      this.duration = NaN;
+      this.error = null;
+      this.buffered = { length: 0, start: () => 0, end: () => 0 };
+      this.loadCalls = 0;
+    }
+    getAttribute(attr) {
+      return attr === 'src' ? (this.src || null) : null;
+    }
+    removeAttribute(attr) {
+      if (attr === 'src') this.src = '';
+    }
+    load() {
+      this.loadCalls += 1;
+      this.error = null;
+      this.readyState = 0;
+      this.networkState = 0;
+    }
+    pause() {
+      this.paused = true;
+    }
+    play() {
+      this.paused = false;
+      return Promise.resolve();
+    }
+  }
+
+  class MockMediaSource extends EventTarget {
+    static isTypeSupported() {
+      return true;
+    }
+    constructor() {
+      super();
+      this.readyState = 'closed';
+      this._sb = null;
+    }
+    addSourceBuffer() {
+      const sb = new EventTarget();
+      sb.updating = false;
+      sb.buffered = { length: 1, start: () => 0, end: () => 5 };
+      sb.appendBuffer = () => {};
+      sb.abort = () => {};
+      sb.remove = () => {};
+      this._sb = sb;
+      return sb;
+    }
+    endOfStream() {
+      this.readyState = 'ended';
+    }
+  }
+
+  const prevAudio = globalThis.Audio;
+  const prevWindow = globalThis.window;
+  const prevFetch = globalThis.fetch;
+  const prevURL = globalThis.URL;
+
+  const abortedUrls = [];
+  let fetchResolvers = [];
+
+  globalThis.Audio = MockAudio;
+  globalThis.window = {
+    MediaSource: MockMediaSource,
+    location: { href: 'http://127.0.0.1:5000/' },
+  };
+  globalThis.URL = class extends prevURL {
+    static createObjectURL() {
+      return `blob:mock-${Math.random()}`;
+    }
+    static revokeObjectURL() {}
+  };
+  globalThis.fetch = (url, opts = {}) =>
+    new Promise((resolve, reject) => {
+      if (opts.signal) {
+        opts.signal.addEventListener('abort', () => {
+          abortedUrls.push(String(url));
+          const err = new Error('Aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+      }
+      fetchResolvers.push({ url: String(url), resolve, reject });
+    });
+
+  try {
+    const { AudioEngine } = await import(`../frontend/js/audioEngine.js?race=${Date.now()}`);
+    const engine = new AudioEngine();
+    const streamErrors = [];
+    const endedEvents = [];
+    engine.addEventListener('streamerror', (e) => streamErrors.push(e.detail));
+    engine.addEventListener('ended', () => endedEvents.push(true));
+
+    const trackA = { id: 'track_A_1234', title: 'Track A', artist: 'Artist A', durationSeconds: 200 };
+    const trackB = { id: 'track_B_5678', title: 'Track B', artist: 'Artist B', durationSeconds: 3600 };
+
+    // 1. Load cached Track A (204 -> direct audio playing)
+    const loadA = engine.load(trackA, 'http://127.0.0.1:5000/api/stream/track_A_1234?format=aac');
+    assert.equal(fetchResolvers.length, 1);
+    fetchResolvers[0].resolve({
+      status: 204,
+      ok: false,
+      headers: new Headers({ 'x-mymuse-mode': 'native-cache' }),
+      body: null,
+    });
+    await loadA;
+    assert.equal(engine.audio.paused, false, 'Cached Track A should be playing');
+    assert.ok(engine.audio.src.includes('track_A_1234'));
+
+    // 2. Rapidly click uncached Track B while Track A is playing
+    fetchResolvers = [];
+    const loadB = engine.load(trackB, 'http://127.0.0.1:5000/api/stream/track_B_5678?format=aac');
+
+    // Immediately upon calling load(B), Track A MUST be paused and detached BEFORE fetch(B) completes
+    assert.equal(engine.audio.paused, true, 'Old track audio must pause immediately on new load');
+    assert.equal(engine.audio.src, '', 'Old track src must clear immediately while new track fetches');
+    assert.equal(engine._activeMediaSeq, 0);
+
+    // Simulate a late stray error/ended firing on Audio element while Track B is still fetching
+    engine.audio.error = { code: 2 };
+    engine.audio.dispatchEvent(new Event('error'));
+    engine.audio.dispatchEvent(new Event('ended'));
+    assert.equal(streamErrors.length, 0, 'Stale error during pending fetch must not fire streamerror');
+    assert.equal(endedEvents.length, 0, 'Stale ended during pending fetch must not fire ended');
+
+    // 3. Rapidly switch back to Track A BEFORE Track B fetch resolves
+    const loadA2 = engine.load(trackA, 'http://127.0.0.1:5000/api/stream/track_A_1234?format=aac');
+    assert.equal(abortedUrls.length, 1, 'Pending Track B MSE fetch must be aborted immediately');
+    assert.ok(abortedUrls[0].includes('track_B_5678'));
+
+    // Resolve Track B late (should be ignored cleanly) and Track A2 as 204
+    fetchResolvers[0].resolve({
+      status: 204,
+      ok: false,
+      headers: new Headers({ 'x-mymuse-mode': 'native-cache' }),
+      body: null,
+    });
+    fetchResolvers[1].resolve({
+      status: 204,
+      ok: false,
+      headers: new Headers({ 'x-mymuse-mode': 'native-cache' }),
+      body: null,
+    });
+    await Promise.all([loadB, loadA2]);
+    assert.ok(engine.audio.src.includes('track_A_1234'), 'Final active audio src must belong to Track A');
+    assert.equal(streamErrors.length, 0);
+
+    // 4. Verify stop() clears active state cleanly
+    engine.stop();
+    assert.equal(engine.currentTrack, null);
+    assert.equal(engine.audio.src, '');
+    assert.equal(engine.audio.paused, true);
+  } finally {
+    globalThis.Audio = prevAudio;
+    globalThis.window = prevWindow;
+    globalThis.fetch = prevFetch;
+    globalThis.URL = prevURL;
+  }
+});
+
+test('AudioEngine defers currentTime assignment until loadedmetadata when resuming boot track', async () => {
+  class StrictSeekMockAudio extends EventTarget {
+    constructor() {
+      super();
+      this.preload = 'auto';
+      this.crossOrigin = '';
+      this.paused = true;
+      this.volume = 1;
+      this.muted = false;
+      this.src = '';
+      this.readyState = 0;
+      this.networkState = 0;
+      this._currentTime = 0;
+      this.duration = NaN;
+      this.error = null;
+      this.buffered = { length: 1, start: () => 120, end: () => 135 };
+    }
+    get currentTime() {
+      return this._currentTime;
+    }
+    set currentTime(val) {
+      if (this.readyState < 1) {
+        const err = new Error('InvalidStateError');
+        err.name = 'InvalidStateError';
+        throw err;
+      }
+      this._currentTime = val;
+    }
+    getAttribute(attr) {
+      return attr === 'src' ? (this.src || null) : null;
+    }
+    removeAttribute(attr) {
+      if (attr === 'src') this.src = '';
+    }
+    load() {
+      throw new Error('clearAudioElement must not call audio.load()');
+    }
+    pause() {
+      this.paused = true;
+    }
+    play() {
+      this.paused = false;
+      return Promise.resolve();
+    }
+  }
+
+  class AutoOpenMediaSource extends EventTarget {
+    static isTypeSupported() {
+      return true;
+    }
+    constructor() {
+      super();
+      this.readyState = 'closed';
+      queueMicrotask(() => {
+        this.readyState = 'open';
+        this.dispatchEvent(new Event('sourceopen'));
+      });
+    }
+    addSourceBuffer() {
+      const sb = new EventTarget();
+      sb.updating = false;
+      sb.buffered = { length: 1, start: () => 120, end: () => 135 };
+      sb.appendBuffer = () => {};
+      sb.abort = () => {};
+      sb.remove = () => {};
+      return sb;
+    }
+    endOfStream() {
+      this.readyState = 'ended';
+    }
+  }
+
+  const prevAudio = globalThis.Audio;
+  const prevWindow = globalThis.window;
+  const prevFetch = globalThis.fetch;
+  const prevURL = globalThis.URL;
+
+  const makeChunkBody = () => {
+    let sent = false;
+    return {
+      getReader() {
+        return {
+          async read() {
+            if (!sent) {
+              sent = true;
+              return { done: false, value: new Uint8Array([1, 2, 3, 4]) };
+            }
+            return { done: true, value: undefined };
+          },
+          async cancel() {},
+        };
+      },
+      async cancel() {},
+    };
+  };
+
+  let fetchCount = 0;
+  globalThis.Audio = StrictSeekMockAudio;
+  globalThis.window = {
+    MediaSource: AutoOpenMediaSource,
+    location: { href: 'http://127.0.0.1:5000/' },
+  };
+  globalThis.URL = class extends prevURL {
+    static createObjectURL() {
+      return `blob:mock-${Math.random()}`;
+    }
+    static revokeObjectURL() {}
+  };
+  globalThis.fetch = async (url) => {
+    fetchCount += 1;
+    if (fetchCount === 1) {
+      return {
+        status: 200,
+        ok: true,
+        headers: new Headers({
+          'x-mymuse-mode': 'mse-fmp4',
+          'x-mymuse-seekable': '1',
+          'x-mymuse-seek-applied': '1',
+          'x-mymuse-seek-start': '120',
+        }),
+        body: makeChunkBody(),
+      };
+    }
+    return {
+      status: 200,
+      ok: true,
+      headers: new Headers({
+        'x-mymuse-mode': 'mse-fmp4',
+        'x-mymuse-seekable': '0',
+        'x-mymuse-seek-applied': '0',
+      }),
+      body: makeChunkBody(),
+    };
+  };
+
+  try {
+    const { AudioEngine } = await import(`../frontend/js/audioEngine.js?resume=${Date.now()}`);
+    const engine = new AudioEngine();
+    const streamErrors = [];
+    engine.addEventListener('streamerror', (e) => streamErrors.push(e.detail));
+
+    const track = { id: 'boot_track_1', title: 'Boot Track', artist: 'Artist', durationSeconds: 300 };
+    await engine.load(track, 'http://127.0.0.1:5000/api/stream/boot_track_1?format=aac', {
+      autoplay: false,
+      startPosition: 120,
+      deferLoad: true,
+    });
+
+    assert.equal(engine.pendingSeek, 120);
+    await engine.play();
+
+    // Must not throw InvalidStateError or emit streamerror before readyState >= 1
+    assert.equal(streamErrors.length, 0);
+    assert.equal(engine.pendingSeek, 120);
+    assert.equal(engine.audio.currentTime, 0);
+
+    // Once metadata loads, pending seek applies cleanly
+    engine.audio.readyState = 1;
+    engine.audio.dispatchEvent(new Event('loadedmetadata'));
+    assert.equal(engine.audio.currentTime, 120);
+    assert.equal(engine.pendingSeek, 0);
+    assert.equal(streamErrors.length, 0);
+
+    // Unseekable stream with startPosition > 15 resets pendingSeek instead of stalling
+    await engine.load(track, 'http://127.0.0.1:5000/api/stream/boot_track_2?format=aac', {
+      autoplay: true,
+      startPosition: 45,
+    });
+    assert.equal(engine.pendingSeek, 0);
+    assert.equal(streamErrors.length, 0);
+  } finally {
+    globalThis.Audio = prevAudio;
+    globalThis.window = prevWindow;
+    globalThis.fetch = prevFetch;
+    globalThis.URL = prevURL;
+  }
+});
+
+test('VisualizerController keeps bars animating with zero-FFT fallback during active playback', async () => {
+  const { VisualizerController } = await import(`../frontend/js/visualizer.js?viz=${Date.now()}`);
+  const drawnHeights = [];
+  const canvas = {
+    width: 300,
+    height: 100,
+    getContext() {
+      return {
+        globalAlpha: 1,
+        fillStyle: '#000',
+        clearRect() {},
+        beginPath() {},
+        roundRect(_x, _y, _w, h) {
+          drawnHeights.push(h);
+        },
+        fill() {},
+      };
+    },
+  };
+  let freqPeak = 0;
+  const engine = {
+    audio: { paused: false, readyState: 3 },
+    resumeCalls: 0,
+    resumeAudioGraph() {
+      this.resumeCalls += 1;
+    },
+    getFrequencyData(buf) {
+      buf.fill(freqPeak);
+      return true;
+    },
+  };
+
+  const viz = new VisualizerController(canvas, engine);
+  viz.enabled = true;
+  viz.visible = true;
+
+  for (let i = 1; i <= 20; i += 1) {
+    drawnHeights.length = 0;
+    viz._drawFrame(i * 40);
+  }
+
+  assert.equal(engine.resumeCalls, 1, 'should attempt resumeAudioGraph once when FFT stays zero');
+  assert.ok(
+    Math.max(...drawnHeights) > 3,
+    'harmonic fallback should animate bar heights above minimum 3px when WebKit returns zero FFT'
+  );
+
+  freqPeak = 180;
+  viz._drawFrame(900);
+  assert.equal(viz._zeroFrames, 0, 'real FFT data should reset zero-frame counter');
+});
+
+test('AudioEngine.load resolves after first MSE chunk so queue/lyrics work does not wait for EOF', async () => {
+  class InstantReadyAudio extends EventTarget {
+    constructor() {
+      super();
+      this.preload = 'auto';
+      this.crossOrigin = '';
+      this.paused = true;
+      this.volume = 1;
+      this.muted = false;
+      this.src = '';
+      this.readyState = 1;
+      this.networkState = 1;
+      this.currentTime = 0;
+      this.duration = 300;
+      this.error = null;
+      this.buffered = { length: 1, start: () => 0, end: () => 12 };
+    }
+    getAttribute(attr) {
+      return attr === 'src' ? (this.src || null) : null;
+    }
+    removeAttribute(attr) {
+      if (attr === 'src') this.src = '';
+    }
+    pause() {
+      this.paused = true;
+    }
+    play() {
+      this.paused = false;
+      return Promise.resolve();
+    }
+  }
+
+  class StreamingMediaSource extends EventTarget {
+    static isTypeSupported() {
+      return true;
+    }
+    constructor() {
+      super();
+      this.readyState = 'closed';
+      queueMicrotask(() => {
+        this.readyState = 'open';
+        this.dispatchEvent(new Event('sourceopen'));
+      });
+    }
+    addSourceBuffer() {
+      const sb = new EventTarget();
+      sb.updating = false;
+      sb.buffered = { length: 1, start: () => 0, end: () => 12 };
+      sb.appendBuffer = () => {};
+      sb.abort = () => {};
+      sb.remove = () => {};
+      return sb;
+    }
+    endOfStream() {
+      this.readyState = 'ended';
+    }
+  }
+
+  const prevAudio = globalThis.Audio;
+  const prevWindow = globalThis.window;
+  const prevFetch = globalThis.fetch;
+  const prevURL = globalThis.URL;
+
+  let secondReadCancelled = false;
+  let releaseSecondRead = null;
+  globalThis.Audio = InstantReadyAudio;
+  globalThis.window = {
+    MediaSource: StreamingMediaSource,
+    location: { href: 'http://127.0.0.1:5000/' },
+  };
+  globalThis.URL = class extends prevURL {
+    static createObjectURL() {
+      return `blob:mock-${Math.random()}`;
+    }
+    static revokeObjectURL() {}
+  };
+  globalThis.fetch = async () => {
+    let readIdx = 0;
+    return {
+      status: 200,
+      ok: true,
+      headers: new Headers({
+        'x-mymuse-mode': 'mse-fmp4',
+        'x-mymuse-seekable': '1',
+        'x-mymuse-seek-applied': '0',
+      }),
+      body: {
+        getReader() {
+          return {
+            read() {
+              readIdx += 1;
+              if (readIdx === 1) {
+                return Promise.resolve({ done: false, value: new Uint8Array([1, 2, 3, 4]) });
+              }
+              return new Promise((resolve) => {
+                releaseSecondRead = resolve;
+              });
+            },
+            async cancel() {
+              secondReadCancelled = true;
+              releaseSecondRead?.({ done: true, value: undefined });
+            },
+          };
+        },
+        async cancel() {},
+      },
+    };
+  };
+
+  try {
+    const { AudioEngine } = await import(`../frontend/js/audioEngine.js?nonblock=${Date.now()}`);
+    const engine = new AudioEngine();
+    const track = { id: 'stream_track_1', title: 'Long Mix', artist: 'DJ', durationSeconds: 3600 };
+
+    // Must resolve right after chunk #1 even while chunk #2 stays pending indefinitely
+    let loadTimer = null;
+    try {
+      await Promise.race([
+        engine.load(track, 'http://127.0.0.1:5000/api/stream/stream_track_1?format=aac', { autoplay: true }),
+        new Promise((_, reject) => {
+          loadTimer = setTimeout(() => reject(new Error('load() blocked on remaining MSE stream')), 500);
+        }),
+      ]);
+    } finally {
+      if (loadTimer) clearTimeout(loadTimer);
+    }
+
+    assert.equal(engine.audio.paused, false, 'track should already be playing while stream continues in background');
+    engine.stop();
+    assert.equal(secondReadCancelled, true, 'stopping engine should cancel background MSE reader');
+  } finally {
+    globalThis.Audio = prevAudio;
+    globalThis.window = prevWindow;
+    globalThis.fetch = prevFetch;
+    globalThis.URL = prevURL;
+  }
+});

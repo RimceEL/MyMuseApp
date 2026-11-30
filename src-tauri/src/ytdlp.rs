@@ -114,35 +114,40 @@ impl YtdlpRunner {
     }
 
     pub async fn extract(&self, video_id: &str) -> Result<ExtractedMedia, ExtractError> {
-        let mut rx_opt = None;
-        {
-            let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(tx) = guard.get(video_id) {
-                rx_opt = Some(tx.subscribe());
-            } else {
-                let (tx, _) = broadcast::channel(1);
-                guard.insert(video_id.to_string(), tx);
+        for _ in 0..2 {
+            let mut rx_opt = None;
+            {
+                let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(tx) = guard.get(video_id) {
+                    rx_opt = Some(tx.subscribe());
+                } else {
+                    let (tx, _) = broadcast::channel(1);
+                    guard.insert(video_id.to_string(), tx);
+                }
             }
-        }
 
-        if let Some(mut rx) = rx_opt {
-            return match rx.recv().await {
-                Ok(res) => res,
-                Err(_) => Err(ExtractError {
-                    kind: ExtractErrorKind::Other,
-                    message: "Extraction waiter dropped".to_string(),
-                }),
+            if let Some(mut rx) = rx_opt {
+                match rx.recv().await {
+                    Ok(res) => return res,
+                    // If the original caller dropped/cancelled mid-extraction, take over cleanly
+                    Err(_) => continue,
+                }
+            }
+
+            let guard = InflightExtractGuard {
+                map: &self.inflight,
+                key: video_id.to_string(),
+                done: false,
             };
+            let res = self.run_extract_inner(video_id).await;
+            guard.complete(&res);
+            return res;
         }
 
-        let guard = InflightExtractGuard {
-            map: &self.inflight,
-            key: video_id.to_string(),
-            done: false,
-        };
-        let res = self.run_extract_inner(video_id).await;
-        guard.complete(&res);
-        res
+        Err(ExtractError {
+            kind: ExtractErrorKind::Other,
+            message: "Extraction waiter dropped".to_string(),
+        })
     }
 
     async fn run_extract_inner(&self, video_id: &str) -> Result<ExtractedMedia, ExtractError> {
@@ -197,7 +202,7 @@ impl YtdlpRunner {
         cmd.arg(format!("https://www.youtube.com/watch?v={video_id}"));
         configure_background_command(&mut cmd);
 
-        let output = timeout(Duration::from_secs(28), cmd.output())
+        let output = timeout(Duration::from_secs(40), cmd.output())
             .await
             .map_err(|_| ExtractError {
                 kind: ExtractErrorKind::Other,

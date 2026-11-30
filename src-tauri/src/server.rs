@@ -108,6 +108,9 @@ pub async fn start_local_server(
             header::HeaderName::from_static("x-mymuse-mp3-bitrate"),
             header::HeaderName::from_static("x-mymuse-mode"),
             header::HeaderName::from_static("x-mymuse-codec-mime"),
+            header::HeaderName::from_static("x-mymuse-seekable"),
+            header::HeaderName::from_static("x-mymuse-seek-start"),
+            header::HeaderName::from_static("x-mymuse-seek-applied"),
         ]);
 
     let app = Router::new()
@@ -695,6 +698,7 @@ struct TrackQuery {
     duration: Option<u64>,
     reload: Option<u8>,
     mse: Option<u8>,
+    seek: Option<u64>,
 }
 
 async fn track_info_handler(
@@ -874,6 +878,7 @@ async fn stream_handler(
             &hint,
             force_reload,
             params.mse == Some(1),
+            params.seek.unwrap_or(0),
         )
         .await
     {

@@ -237,6 +237,7 @@ let currentSuggestions = [];
 let consecutiveErrors = 0;
 let playbackSeq = 0;
 let activeExtendPromise = null;
+let activeExtendSeq = 0;
 let isLoadingMoreQueue = false;
 let isSeekingDrag = false;
 let batchDownloadCancel = false;
@@ -251,6 +252,9 @@ let appliedZenBackdropUrl = '';
 let loadedStreamFormat = store.prefs.streamFormat || 'aac';
 let lastQueueSignature = '';
 let prefetchedPlaybackSeq = 0;
+let prefetchSettleTimer = null;
+let upnextAbortCtrl = null;
+let lyricsAbortCtrl = null;
 let lastTimeCurrentText = '';
 let lastTimeTotalText = '';
 let lastSeekRatioStr = '';
@@ -2406,6 +2410,28 @@ function trimPlayedQueueIfOversized() {
   store.currentIndex -= dropCount;
 }
 
+function clearTrackAuxWork() {
+  if (prefetchSettleTimer) {
+    clearTimeout(prefetchSettleTimer);
+    prefetchSettleTimer = null;
+  }
+  if (upnextAbortCtrl) {
+    upnextAbortCtrl.abort();
+    upnextAbortCtrl = null;
+  }
+  if (lyricsAbortCtrl) {
+    lyricsAbortCtrl.abort();
+    lyricsAbortCtrl = null;
+  }
+}
+
+function ensureNowPlayingOpen() {
+  if (!dockOpen) {
+    dockOpen = true;
+    syncDockVisibility();
+  }
+}
+
 async function playTrack(track) {
   const clean = sanitizeTrack(track);
   if (!clean) return;
@@ -2414,13 +2440,13 @@ async function playTrack(track) {
   store.currentIndex = 0;
   store.lastPosition = 0;
   persistState();
+  ensureNowPlayingOpen();
 
   const mySeq = playbackSeq + 1;
-  const loadPromise = startCurrentQueueTrack(true, 0, { skipAutoplayBuffer: true });
-  const radioPromise = store.prefs.autoplay
-    ? extendQueueTracks({ seedVideoId: clean.id, replaceUpcoming: true, expectedSeq: mySeq })
-    : Promise.resolve(0);
-  await Promise.all([loadPromise, radioPromise]);
+  await startCurrentQueueTrack(true, 0, { skipAutoplayBuffer: true });
+  if (playbackSeq === mySeq && store.prefs.autoplay) {
+    await extendQueueTracks({ seedVideoId: clean.id, replaceUpcoming: true, expectedSeq: mySeq });
+  }
 }
 
 async function playTrackFromList(tracks, startIdx = 0) {
@@ -2432,6 +2458,7 @@ async function playTrackFromList(tracks, startIdx = 0) {
   shufflePlayedIds = current ? new Set([current.id]) : new Set();
   store.lastPosition = 0;
   persistState();
+  ensureNowPlayingOpen();
 
   await startCurrentQueueTrack(true);
   ensureAutoplayBuffer();
@@ -2440,11 +2467,15 @@ async function playTrackFromList(tracks, startIdx = 0) {
 async function startCurrentQueueTrack(
   autoplay = true,
   startPosition = 0,
-  { skipAutoplayBuffer = false, forceReload = false, deferLoad = false } = {}
+  { skipAutoplayBuffer = false, forceReload = false, deferLoad = false, isAutoErrorSkip = false } = {}
 ) {
   const track = getCurrentTrack();
   if (!track) return;
 
+  clearTrackAuxWork();
+  if (!isAutoErrorSkip) {
+    consecutiveErrors = 0;
+  }
   const mySeq = ++playbackSeq;
   lastSavedPosition = -1;
   loadedStreamFormat = store.prefs.streamFormat || 'aac';
@@ -2462,7 +2493,7 @@ async function startCurrentQueueTrack(
   await engine.load(track, streamUrl, { autoplay, startPosition, deferLoad });
   if (playbackSeq !== mySeq) return;
 
-  if (activeZenTab === 'lyrics') {
+  if (!deferLoad && activeZenTab === 'lyrics') {
     loadLyricsForTrack(track.id);
   }
   if (!deferLoad && !skipAutoplayBuffer) {
@@ -2505,7 +2536,7 @@ async function extendQueueTracks({
   expectedSeq = playbackSeq,
   limit = 20,
 } = {}) {
-  if (activeExtendPromise && !replaceUpcoming) {
+  if (activeExtendPromise && !replaceUpcoming && activeExtendSeq === expectedSeq) {
     return activeExtendPromise;
   }
 
@@ -2529,69 +2560,88 @@ async function extendQueueTracks({
       const excludeStrict = Array.from(new Set([...queueIds, ...historyIds]));
       const excludeQueueOnly = Array.from(queueIds);
 
-      let freshTracks = [];
-      for (const seed of candidateSeeds) {
-        if (playbackSeq !== expectedSeq) return 0;
-        const fetched = await api.fetchUpNext(seed, excludeStrict, store.skippedIds, limit).catch(() => []);
-        freshTracks = fetched.filter((x) => !queueIds.has(x.id));
-        if (freshTracks.length > 0) break;
+      if (upnextAbortCtrl) {
+        upnextAbortCtrl.abort();
       }
+      const ctrl = new AbortController();
+      upnextAbortCtrl = ctrl;
 
-      if (freshTracks.length === 0) {
-        for (const seed of candidateSeeds.slice(0, 2)) {
-          if (playbackSeq !== expectedSeq) return 0;
-          const fetched = await api.fetchUpNext(seed, excludeQueueOnly, store.skippedIds, limit).catch(() => []);
+      try {
+        let freshTracks = [];
+        for (const seed of candidateSeeds) {
+          if (playbackSeq !== expectedSeq || ctrl.signal.aborted) return 0;
+          const fetched = await api
+            .fetchUpNext(seed, excludeStrict, store.skippedIds, limit, { signal: ctrl.signal })
+            .catch(() => []);
           freshTracks = fetched.filter((x) => !queueIds.has(x.id));
           if (freshTracks.length > 0) break;
         }
-      }
 
-      if (freshTracks.length === 0) {
-        if (smartRecommendations.length > 0) {
-          freshTracks = smartRecommendations.filter((x) => !queueIds.has(x.id)).slice(0, limit);
-        }
         if (freshTracks.length === 0) {
-          const exploreRes = await api.fetchExplore({
-            history: store.history,
-            likes: store.likes,
-            vibes: store.prefs.vibes,
-            skippedIds: store.skippedIds,
-          }).catch(() => ({ tracks: [] }));
-          freshTracks = (exploreRes.tracks || []).filter((x) => !queueIds.has(x.id)).slice(0, limit);
-        }
-      }
-
-      if (playbackSeq !== expectedSeq || freshTracks.length === 0) return 0;
-
-      trimPlayedQueueIfOversized();
-      const activeTrack = getCurrentTrack();
-      if (replaceUpcoming && activeTrack) {
-        store.queue = [activeTrack, ...freshTracks.map(sanitizeTrack).filter(Boolean)];
-        store.currentIndex = 0;
-      } else {
-        const seen = new Set(store.queue.map((t) => t.id));
-        for (const item of freshTracks) {
-          const clean = sanitizeTrack(item);
-          if (clean && !seen.has(clean.id)) {
-            seen.add(clean.id);
-            store.queue.push(clean);
+          for (const seed of candidateSeeds.slice(0, 2)) {
+            if (playbackSeq !== expectedSeq || ctrl.signal.aborted) return 0;
+            const fetched = await api
+              .fetchUpNext(seed, excludeQueueOnly, store.skippedIds, limit, { signal: ctrl.signal })
+              .catch(() => []);
+            freshTracks = fetched.filter((x) => !queueIds.has(x.id));
+            if (freshTracks.length > 0) break;
           }
         }
-      }
 
-      persistState();
-      renderQueue();
-      maybePrefetchUpcoming();
-      return freshTracks.length;
+        if (freshTracks.length === 0) {
+          if (smartRecommendations.length > 0) {
+            freshTracks = smartRecommendations.filter((x) => !queueIds.has(x.id)).slice(0, limit);
+          }
+          if (freshTracks.length === 0 && !ctrl.signal.aborted) {
+            const exploreRes = await api.fetchExplore({
+              history: store.history,
+              likes: store.likes,
+              vibes: store.prefs.vibes,
+              skippedIds: store.skippedIds,
+            }).catch(() => ({ tracks: [] }));
+            freshTracks = (exploreRes.tracks || []).filter((x) => !queueIds.has(x.id)).slice(0, limit);
+          }
+        }
+
+        if (playbackSeq !== expectedSeq || ctrl.signal.aborted || freshTracks.length === 0) return 0;
+
+        trimPlayedQueueIfOversized();
+        const activeTrack = getCurrentTrack();
+        if (replaceUpcoming && activeTrack) {
+          store.queue = [activeTrack, ...freshTracks.map(sanitizeTrack).filter(Boolean)];
+          store.currentIndex = 0;
+          prefetchedPlaybackSeq = 0;
+        } else {
+          const seen = new Set(store.queue.map((t) => t.id));
+          for (const item of freshTracks) {
+            const clean = sanitizeTrack(item);
+            if (clean && !seen.has(clean.id)) {
+              seen.add(clean.id);
+              store.queue.push(clean);
+            }
+          }
+        }
+
+        persistState();
+        renderQueue();
+        maybePrefetchUpcoming();
+        return freshTracks.length;
+      } finally {
+        if (upnextAbortCtrl === ctrl) {
+          upnextAbortCtrl = null;
+        }
+      }
     } finally {
       if (activeExtendPromise === job) {
         activeExtendPromise = null;
+        activeExtendSeq = 0;
       }
     }
   })();
 
   if (!replaceUpcoming) {
     activeExtendPromise = job;
+    activeExtendSeq = expectedSeq;
   }
   return job;
 }
@@ -2627,23 +2677,37 @@ async function loadMoreQueue(manual = false) {
 
 function prefetchUpcoming() {
   if (store.currentIndex < 0) return;
+  const current = getCurrentTrack();
   const upcoming = store.queue.slice(store.currentIndex + 1, store.currentIndex + 2);
   const lookaheadResolve = store.queue.slice(store.currentIndex + 2, store.currentIndex + 3);
-  if (upcoming.length > 0 || lookaheadResolve.length > 0) {
-    api.prefetchTracks(upcoming, store.prefs.streamFormat, lookaheadResolve);
+  const fullTargets = [];
+  if (current && (!current.durationSeconds || current.durationSeconds <= 1500)) {
+    fullTargets.push(current);
+  }
+  for (const t of upcoming) {
+    if (t && t.id !== current?.id) fullTargets.push(t);
+  }
+  if (fullTargets.length > 0 || lookaheadResolve.length > 0) {
+    api.prefetchTracks(fullTargets, store.prefs.streamFormat, lookaheadResolve);
   }
 }
 
 function maybePrefetchUpcoming() {
-  if (!engine.audio.paused || engine.audio.readyState >= 2) {
-    prefetchedPlaybackSeq = playbackSeq;
+  if (engine.audio.paused || engine.audio.readyState < 2) return;
+  if (prefetchedPlaybackSeq === playbackSeq || prefetchSettleTimer) return;
+  const targetSeq = playbackSeq;
+  prefetchSettleTimer = setTimeout(() => {
+    prefetchSettleTimer = null;
+    if (playbackSeq !== targetSeq || engine.audio.paused || engine.audio.readyState < 2) return;
+    prefetchedPlaybackSeq = targetSeq;
     prefetchUpcoming();
-  }
+  }, 2000);
 }
 
-async function playNext(isAuto = false) {
+async function playNext(isAuto = false, { isErrorSkip = false } = {}) {
   if (store.queue.length === 0) return;
 
+  const mySeq = playbackSeq;
   if (!isAuto) {
     const current = getCurrentTrack();
     const played = engine.audio.currentTime || 0;
@@ -2660,7 +2724,8 @@ async function playNext(isAuto = false) {
       }
     }
     if (unplayedIndices.length === 0 && store.prefs.autoplay) {
-      await extendQueueTracks({ expectedSeq: playbackSeq });
+      await extendQueueTracks({ expectedSeq: mySeq });
+      if (playbackSeq !== mySeq) return;
       for (let i = 0; i < store.queue.length; i += 1) {
         if (i !== store.currentIndex && !shufflePlayedIds.has(store.queue[i].id)) {
           unplayedIndices.push(i);
@@ -2675,7 +2740,7 @@ async function playNext(isAuto = false) {
     store.currentIndex = nextIdx;
     store.lastPosition = 0;
     persistState();
-    await startCurrentQueueTrack(true);
+    await startCurrentQueueTrack(true, 0, { isAutoErrorSkip: isErrorSkip });
     return;
   }
 
@@ -2683,7 +2748,7 @@ async function playNext(isAuto = false) {
     store.currentIndex += 1;
     store.lastPosition = 0;
     persistState();
-    await startCurrentQueueTrack(true);
+    await startCurrentQueueTrack(true, 0, { isAutoErrorSkip: isErrorSkip });
     return;
   }
 
@@ -2691,19 +2756,18 @@ async function playNext(isAuto = false) {
     store.currentIndex = 0;
     store.lastPosition = 0;
     persistState();
-    await startCurrentQueueTrack(true);
+    await startCurrentQueueTrack(true, 0, { isAutoErrorSkip: isErrorSkip });
     return;
   }
 
   if (store.prefs.autoplay) {
-    const mySeq = playbackSeq;
     const added = await extendQueueTracks({ expectedSeq: mySeq });
     if (playbackSeq !== mySeq) return;
     if (added > 0 && store.currentIndex + 1 < store.queue.length) {
       store.currentIndex += 1;
       store.lastPosition = 0;
       persistState();
-      await startCurrentQueueTrack(true);
+      await startCurrentQueueTrack(true, 0, { isAutoErrorSkip: isErrorSkip });
       return;
     }
   }
@@ -2846,8 +2910,7 @@ function renderQueue({ force = false } = {}) {
       store.queue.splice(idx, 1);
       if (store.queue.length === 0) {
         store.currentIndex = -1;
-        engine.pause();
-        engine.audio.removeAttribute('src');
+        engine.stop();
         updatePlayerMetadataUI(null);
       } else if (idx < store.currentIndex) {
         store.currentIndex -= 1;
@@ -3044,12 +3107,17 @@ async function toggleBatchDownloadResults() {
 }
 
 async function loadLyricsForTrack(videoId) {
+  if (lyricsAbortCtrl) {
+    lyricsAbortCtrl.abort();
+  }
+  const ctrl = new AbortController();
+  lyricsAbortCtrl = ctrl;
   els.lyricsSource.textContent = '';
   els.lyricsBody.classList.add('is-loading');
   els.lyricsBody.textContent = t('lyricsLoading');
   try {
-    const data = await api.fetchLyrics(videoId);
-    if (getCurrentTrack()?.id !== videoId) return;
+    const data = await api.fetchLyrics(videoId, { signal: ctrl.signal });
+    if (ctrl.signal.aborted || getCurrentTrack()?.id !== videoId) return;
     els.lyricsBody.classList.remove('is-loading');
     if (data?.lyrics) {
       els.lyricsBody.textContent = data.lyrics;
@@ -3057,10 +3125,14 @@ async function loadLyricsForTrack(videoId) {
     } else {
       els.lyricsBody.textContent = t('lyricsUnavailable');
     }
-  } catch {
-    if (getCurrentTrack()?.id !== videoId) return;
+  } catch (err) {
+    if (err?.name === 'AbortError' || ctrl.signal.aborted || getCurrentTrack()?.id !== videoId) return;
     els.lyricsBody.classList.remove('is-loading');
     els.lyricsBody.textContent = t('lyricsError');
+  } finally {
+    if (lyricsAbortCtrl === ctrl) {
+      lyricsAbortCtrl = null;
+    }
   }
 }
 
@@ -3580,6 +3652,9 @@ function bindEvents() {
     }
   });
   engine.addEventListener('time', (e) => {
+    if (visualizer.visible && visualizer.enabled && !visualizer.rafId && !engine.audio.paused) {
+      visualizer.start();
+    }
     if (isSeekingDrag) return;
     const { current, duration, ratio, bufferedRatio } = e.detail;
     const nextCurrentText = formatTime(current);
@@ -3622,12 +3697,12 @@ function bindEvents() {
     const detail = e.detail || {};
     const current = getCurrentTrack();
     if (detail.track?.id && current?.id && detail.track.id !== current.id) return;
-    if (detail.loadSeq && detail.loadSeq !== engine._loadSeq) return;
+    if (!detail.loadSeq || detail.loadSeq !== engine._loadSeq) return;
     updatePlayStateIcons(false, true);
     consecutiveErrors += 1;
     if (consecutiveErrors <= 3 && store.queue.length > 1) {
       showToast(t('toastStreamAutoSkip'));
-      playNext(true);
+      playNext(true, { isErrorSkip: true });
     } else {
       showToast(t('toastStreamError'));
     }
@@ -4373,7 +4448,14 @@ async function init() {
 
   const restored = getCurrentTrack();
   if (restored) {
-    startCurrentQueueTrack(false, store.lastPosition, { deferLoad: true });
+    let resumePos = Number(store.lastPosition) || 0;
+    const dur = Number(restored.durationSeconds) || 0;
+    if (dur > 0 && resumePos >= Math.max(0, dur - 5)) {
+      resumePos = 0;
+      store.lastPosition = 0;
+      persistState();
+    }
+    startCurrentQueueTrack(false, resumePos, { deferLoad: true });
   }
 }
 

@@ -166,18 +166,18 @@ export async function fetchMoreArtistsForYou({ cursor = '', signal } = {}) {
   return requestJson(`/api/artists-for-you?${params.toString()}`, { signal });
 }
 
-export async function fetchUpNext(videoId, excludeIds = [], skippedIds = [], limit = 25) {
+export async function fetchUpNext(videoId, excludeIds = [], skippedIds = [], limit = 25, { signal } = {}) {
   const params = new URLSearchParams({
     exclude: excludeIds.slice(0, 60).join(','),
     skipped: skippedIds.slice(0, 40).join(','),
     limit: String(limit),
   });
-  const data = await requestJson(`/api/upnext/${encodeURIComponent(videoId)}?${params.toString()}`);
+  const data = await requestJson(`/api/upnext/${encodeURIComponent(videoId)}?${params.toString()}`, { signal });
   return data.tracks || [];
 }
 
-export async function fetchLyrics(videoId) {
-  return requestJson(`/api/lyrics/${encodeURIComponent(videoId)}`);
+export async function fetchLyrics(videoId, { signal } = {}) {
+  return requestJson(`/api/lyrics/${encodeURIComponent(videoId)}`, { signal });
 }
 
 export async function fetchTrackStreamInfo(track, format = 'aac') {
