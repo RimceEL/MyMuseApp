@@ -3917,7 +3917,7 @@ impl InnertubeClient {
 
         let mut media = parse_player_adaptive_formats(&json, video_id, IOS_UA);
 
-        // If direct AAC/Opus adaptive formats already satisfy preferred codec, return immediately!
+        // Prefer direct AAC/Opus adaptive formats for fastest (~450-600ms) MSE startup
         if let Some(ref mut m) = media {
             m.client_used = "ios".to_string();
             let has_preferred = m.audio_formats.iter().any(|f| {
@@ -3941,7 +3941,17 @@ impl InnertubeClient {
             .pointer("/streamingData/hlsManifestUrl")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())?;
+        self.extract_ios_hls_media(&json, video_id, master_hls, now_ms)
+            .await
+    }
 
+    async fn extract_ios_hls_media(
+        &self,
+        json: &Value,
+        video_id: &str,
+        master_hls: &str,
+        now_ms: u64,
+    ) -> Option<ExtractedMedia> {
         let master_res = self
             .http
             .get(master_hls)
@@ -4006,12 +4016,7 @@ impl InnertubeClient {
             hls_segments: seg_urls,
         };
 
-        if let Some(ref mut m) = media {
-            m.audio_formats.push(hls_fmt);
-            return media;
-        }
-
-        let (title, artist, duration, thumbnail) = extract_player_video_details(&json, video_id);
+        let (title, artist, duration, thumbnail) = extract_player_video_details(json, video_id);
         Some(ExtractedMedia {
             id: video_id.to_string(),
             title,
@@ -4020,7 +4025,7 @@ impl InnertubeClient {
             duration,
             thumbnail,
             audio_formats: vec![hls_fmt],
-            client_used: "ios".to_string(),
+            client_used: "ios_hls".to_string(),
         })
     }
 }

@@ -588,8 +588,6 @@ impl StreamPipeline {
                     return Ok(cached);
                 }
             }
-        } else {
-            self.resolved_cache.delete(&cache_key);
         }
 
         for _ in 0..3 {
@@ -667,12 +665,38 @@ impl StreamPipeline {
         format_pref: &str,
         hint: &TrackHint,
     ) -> Result<ResolvedAudio, StreamError> {
-        self.innertube.mark_client_download_403(&current.client_used);
+        self.refresh_after_403_opts(
+            current,
+            failed_clients,
+            preferred_codec,
+            format_pref,
+            hint,
+            true,
+        )
+        .await
+    }
+
+    async fn refresh_after_403_opts(
+        self: &Arc<Self>,
+        current: &ResolvedAudio,
+        failed_clients: &mut Vec<String>,
+        preferred_codec: &str,
+        format_pref: &str,
+        hint: &TrackHint,
+        penalize_client: bool,
+    ) -> Result<ResolvedAudio, StreamError> {
+        if penalize_client {
+            self.innertube.mark_client_download_403(&current.client_used);
+        }
         if !current.client_used.is_empty() && !failed_clients.contains(&current.client_used) {
             failed_clients.push(current.client_used.clone());
         }
+        // Mid-stream 403 (~900KB PO-Token gate) affects both ios and android adaptive URLs:
+        // skip the guaranteed-403 android retry and go straight to yt-dlp without poisoning client health.
+        let bypass_fast = !penalize_client
+            || current.client_used == "ytdlp"
+            || current.client_used.is_empty();
         let excl: Vec<&str> = failed_clients.iter().map(String::as_str).collect();
-        let bypass_fast = current.client_used == "ytdlp" || current.client_used.is_empty();
         self.resolve_audio_internal(
             &current.original_id,
             preferred_codec,
@@ -1159,7 +1183,9 @@ impl StreamPipeline {
                     .await;
             }
 
-            if use_fast_hls {
+            // For normal-length tracks (<= 25 min), skip live MSE HLS transcoding and go straight
+            // to fast-hls-remux (~500ms full parallel download + disk cache -> 0ms instant replay).
+            if use_fast_hls && resolved.duration > 1500 {
                 if let Some(ref ff) = ffmpeg_path {
                     if let Ok(resp) = self
                         .stream_hls_live_fmp4(&resolved, ff, video_id, fg_epoch)
@@ -1697,6 +1723,30 @@ impl StreamPipeline {
         } else {
             None
         };
+        let head_cache_hit = fetched_head.is_some();
+
+        // If this initial head probe is cancelled/aborted before completing, evict the half-used
+        // googlevideo.com URL from resolved_cache so re-clicking gets a fresh URL/cpn instead of
+        // hitting a stalled/throttled edge session on the next click.
+        struct AbortedHeadGuard<'a> {
+            resolved_cache: &'a TTLCache<ResolvedAudio>,
+            cache_key: String,
+            completed: bool,
+        }
+        impl Drop for AbortedHeadGuard<'_> {
+            fn drop(&mut self) {
+                if !self.completed {
+                    self.resolved_cache.delete(&self.cache_key);
+                }
+            }
+        }
+        let mode_bucket = if format_pref == "turbo" { "turbo" } else { "std" };
+        let res_cache_key = format!("{video_id}:{preferred_codec}:{mode_bucket}");
+        let mut head_guard = AbortedHeadGuard {
+            resolved_cache: &self.resolved_cache,
+            cache_key: res_cache_key,
+            completed: head_cache_hit,
+        };
 
         // Fetch initial head probe only when uncached (re-clicking an unfinished track serves cached head_bytes in <1ms)
         if cached_index.is_none() || (seek_seconds == 0 && fetched_head.is_none()) {
@@ -1733,8 +1783,11 @@ impl StreamPipeline {
             if total_size > 0 || !parsed.init_bytes.is_empty() {
                 self.mp4_init_cache.set(init_cache_key.clone(), parsed.clone());
             }
+            head_guard.completed = true;
             cached_index = Some(parsed);
             fetched_head = Some(head_bytes);
+        } else {
+            head_guard.completed = true;
         }
 
         let mut mp4_index = cached_index.unwrap_or_else(|| Mp4InitIndex {
@@ -2145,16 +2198,25 @@ impl StreamPipeline {
                     if cancel.as_deref().is_some_and(CancelSignal::is_cancelled) {
                         return Err("Download superseded".to_string());
                     }
-                    *active = self
-                        .refresh_after_403(
-                            active,
-                            failed_clients,
-                            preferred_codec,
-                            format_pref,
-                            hint,
-                        )
-                        .await
-                        .map_err(|e| e.message)?;
+                    let is_initial_chunk = range.starts_with("bytes=0-");
+                    let refresh_fut = self.refresh_after_403_opts(
+                        active,
+                        failed_clients,
+                        preferred_codec,
+                        format_pref,
+                        hint,
+                        is_initial_chunk,
+                    );
+                    let refreshed = if let Some(sig) = cancel.as_deref_mut() {
+                        tokio::select! {
+                            biased;
+                            _ = sig.cancelled() => return Err("Download superseded".to_string()),
+                            res = refresh_fut => res.map_err(|e| e.message)?,
+                        }
+                    } else {
+                        refresh_fut.await.map_err(|e| e.message)?
+                    };
+                    *active = refreshed;
                 }
                 other => return Ok(other),
             }
