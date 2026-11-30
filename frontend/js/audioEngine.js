@@ -658,14 +658,15 @@ export class AudioEngine extends EventTarget {
 
   async _playDirectSrc(streamUrl, autoplay, myLoadSeq) {
     if (myLoadSeq !== this._loadSeq) return;
+    const directUrl = this._withQueryParam(streamUrl, 's', String(myLoadSeq));
     this._switching = true;
     this._activeMediaSeq = myLoadSeq;
     try {
       this.audio.pause();
-      if (this.audio.src === streamUrl) {
+      if (this.audio.src === directUrl) {
         if (typeof this.audio.load === 'function') this.audio.load();
       } else {
-        this.audio.src = streamUrl;
+        this.audio.src = directUrl;
       }
     } finally {
       this._switching = false;
@@ -682,7 +683,7 @@ export class AudioEngine extends EventTarget {
     }
   }
 
-  _streamResponseViaMse(res, fallbackUrl, myLoadSeq) {
+  _streamResponseViaMse(res, fallbackUrl, myLoadSeq, { allowFallback = true } = {}) {
     let mime = res.headers.get('x-mymuse-codec-mime') || 'audio/mp4; codecs="mp4a.40.2"';
     if (!window.MediaSource.isTypeSupported(mime)) {
       mime = 'audio/mp4; codecs="mp4a.40.2"';
@@ -719,12 +720,18 @@ export class AudioEngine extends EventTarget {
       this._switching = false;
     }
 
-    return new Promise((resolveInitial) => {
+    return new Promise((resolveInitial, rejectInitial) => {
       let settledInitial = false;
       const finishInitial = () => {
         if (!settledInitial) {
           settledInitial = true;
           resolveInitial();
+        }
+      };
+      const failInitial = (err) => {
+        if (!settledInitial) {
+          settledInitial = true;
+          rejectInitial(err);
         }
       };
 
@@ -853,6 +860,10 @@ export class AudioEngine extends EventTarget {
           this._clearAudioElement();
           this._teardownMse();
           if (!appendedFirst) {
+            if (!allowFallback) {
+              failInitial(err);
+              return;
+            }
             await this._playDirectSrc(fallbackUrl, this._wantPlay, myLoadSeq);
           } else {
             this._emitStreamError(2, this.currentTrack, myLoadSeq);
@@ -896,7 +907,7 @@ export class AudioEngine extends EventTarget {
           return;
         }
 
-        await this._streamResponseViaMse(res, streamUrl, myLoadSeq);
+        await this._streamResponseViaMse(res, streamUrl, myLoadSeq, { allowFallback: attempt > 0 });
         return;
       } catch (err) {
         if (myLoadSeq !== this._loadSeq || err?.name === 'AbortError') return;

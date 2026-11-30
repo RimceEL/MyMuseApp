@@ -136,9 +136,17 @@ struct ProgressiveState {
     done: AtomicBool,
     cleaned_up: AtomicBool,
     abort_flag: AtomicBool,
+    cancel_tx: watch::Sender<bool>,
     active_waiters: AtomicUsize,
     error: StdMutex<Option<String>>,
     progress_tx: watch::Sender<(u64, bool, Option<String>)>,
+}
+
+impl ProgressiveState {
+    fn trigger_abort(&self) {
+        self.abort_flag.store(true, Ordering::Release);
+        self.cancel_tx.send_replace(true);
+    }
 }
 
 struct ProgressiveConsumerGuard {
@@ -161,6 +169,8 @@ struct SidxSegment {
 #[derive(Debug, Clone)]
 struct Mp4InitIndex {
     init_bytes: Bytes,
+    head_bytes: Bytes,
+    total_size: u64,
     is_fmp4: bool,
     has_sidx: bool,
     sidx_end_offset: u64,
@@ -326,7 +336,9 @@ pub struct StreamPipeline {
     prefetch_seen: StdMutex<HashSet<String>>,
     active_prefetches: AtomicUsize,
     foreground_epoch: AtomicU64,
+    foreground_epoch_tx: watch::Sender<u64>,
     prefetch_epoch: Arc<AtomicU64>,
+    prefetch_epoch_tx: watch::Sender<u64>,
     foreground_video: StdMutex<String>,
     telemetry: Arc<TelemetryState>,
 }
@@ -340,11 +352,14 @@ impl StreamPipeline {
     ) -> Arc<Self> {
         // Avoid setting a total body `.timeout()` on the shared streaming client:
         // reqwest `.timeout()` covers the entire response body transfer and aborts long streams.
+        // Use HTTP/1.1 per stream so dropping a cancelled googlevideo.com chunk closes only its own
+        // socket instead of causing HTTP/2 RST_STREAM head-of-line blocking on a shared edge host.
         let http = Client::builder()
+            .http1_only()
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(20))
             .tcp_nodelay(true)
-            .pool_max_idle_per_host(8)
+            .pool_max_idle_per_host(16)
             .pool_idle_timeout(Duration::from_secs(45))
             .build()
             .unwrap_or_else(|_| Client::new());
@@ -353,6 +368,8 @@ impl StreamPipeline {
             cfg.audio_cache_dir.clone(),
             MAX_AUDIO_CACHE_BYTES,
         ));
+        let (foreground_epoch_tx, _) = watch::channel(0u64);
+        let (prefetch_epoch_tx, _) = watch::channel(0u64);
 
         Arc::new(Self {
             cfg,
@@ -372,22 +389,41 @@ impl StreamPipeline {
             prefetch_seen: StdMutex::new(HashSet::new()),
             active_prefetches: AtomicUsize::new(0),
             foreground_epoch: AtomicU64::new(0),
+            foreground_epoch_tx,
             prefetch_epoch: Arc::new(AtomicU64::new(0)),
+            prefetch_epoch_tx,
             foreground_video: StdMutex::new(String::new()),
             telemetry: Arc::new(TelemetryState::default()),
         })
     }
 
-    fn record_foreground_video(&self, video_id: &str, force_reload: bool) -> u64 {
+    fn record_foreground_video(&self, video_id: &str, bump_fg: bool) -> u64 {
         let mut guard = self
             .foreground_video
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if force_reload || *guard != video_id {
+        if bump_fg || *guard != video_id {
             *guard = video_id.to_string();
             let fg = self.foreground_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-            self.prefetch_epoch.fetch_add(1, Ordering::AcqRel);
+            let pref = self.prefetch_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            self.foreground_epoch_tx.send_replace(fg);
+            self.prefetch_epoch_tx.send_replace(pref);
             drop(guard);
+
+            // Immediately abort any running background progressive prefetches so in-flight HTTP requests drop at once.
+            {
+                let active = self
+                    .active_downloads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for entry in active.values() {
+                    if let ActiveDownloadEntry::Progressive(st) = entry {
+                        if st.is_bg_prefetch {
+                            st.trigger_abort();
+                        }
+                    }
+                }
+            }
 
             // Cancel any queued background prefetch items for prior tracks so new track starts uncontested.
             let mut q = self
@@ -1053,8 +1089,8 @@ impl StreamPipeline {
             .and_then(|v| v.to_str().ok());
         let preferred_codec = detect_preferred_codec(format_pref, ua);
 
-        let _fg_epoch = if *method == Method::GET {
-            self.record_foreground_video(video_id, force_reload)
+        let fg_epoch = if *method == Method::GET {
+            self.record_foreground_video(video_id, force_reload || mse_mode)
         } else {
             self.foreground_epoch.load(Ordering::Acquire)
         };
@@ -1118,13 +1154,17 @@ impl StreamPipeline {
                         format_pref,
                         hint,
                         seek_seconds,
+                        fg_epoch,
                     )
                     .await;
             }
 
             if use_fast_hls {
                 if let Some(ref ff) = ffmpeg_path {
-                    if let Ok(resp) = self.stream_hls_live_fmp4(&resolved, ff, video_id).await {
+                    if let Ok(resp) = self
+                        .stream_hls_live_fmp4(&resolved, ff, video_id, fg_epoch)
+                        .await
+                    {
                         return Ok(resp);
                     }
                 }
@@ -1135,7 +1175,11 @@ impl StreamPipeline {
 
         // 3. Fast-path HLS + faststart remux (non-MSE fallback for <= 25 min tracks)
         if use_fast_hls && (resolved.duration == 0 || resolved.duration <= 1500) {
-            if let Ok(hls_path) = self.download_fast_hls_to_cache(&resolved, None).await {
+            let fg_cancel = CancelSignal::from_epoch_rx(self.foreground_epoch_tx.subscribe(), fg_epoch);
+            if let Ok(hls_path) = self
+                .download_fast_hls_to_cache(&resolved, Some(fg_cancel), false)
+                .await
+            {
                 let abr = resolved.hls.as_ref().map(|h| h.abr).unwrap_or(132);
                 if let Some(meta) = self.inspect_verified_disk_file(
                     &hls_path,
@@ -1169,8 +1213,9 @@ impl StreamPipeline {
             && resolved.total_size > 0
             && resolved.total_size <= MAX_M4A_REMUX_BYTES
         {
+            let fg_cancel = CancelSignal::from_epoch_rx(self.foreground_epoch_tx.subscribe(), fg_epoch);
             if let Ok(m4a_path) = self
-                .download_and_remux_m4a(&resolved, preferred_codec, format_pref, hint)
+                .download_and_remux_m4a(&resolved, preferred_codec, format_pref, hint, Some(fg_cancel))
                 .await
             {
                 if let Some(meta) = self.inspect_verified_disk_file(
@@ -1225,6 +1270,7 @@ impl StreamPipeline {
             format_pref,
             hint,
             "direct-range-proxy",
+            fg_epoch,
         )
         .await
     }
@@ -1343,6 +1389,7 @@ impl StreamPipeline {
         format_pref: &str,
         hint: &TrackHint,
         mode_label: &str,
+        fg_epoch: u64,
     ) -> Result<Response, StreamError> {
         let range_str = match end_opt {
             Some(end) => format!("bytes={start}-{end}"),
@@ -1384,6 +1431,7 @@ impl StreamPipeline {
         let mut headers = HeaderMap::new();
         set_header(&mut headers, header::CONTENT_TYPE, &active.mime_type);
         set_header(&mut headers, header::ACCEPT_RANGES, "bytes");
+        set_header(&mut headers, header::CACHE_CONTROL, "no-store");
         set_custom_header(&mut headers, "x-mymuse-pipeline", mode_label);
         set_custom_header(
             &mut headers,
@@ -1432,6 +1480,8 @@ impl StreamPipeline {
 
         struct DirectResumeState {
             pipeline: Arc<StreamPipeline>,
+            video_id: String,
+            fg_epoch: u64,
             active: ResolvedAudio,
             failed_clients: Vec<String>,
             preferred_codec: String,
@@ -1449,6 +1499,8 @@ impl StreamPipeline {
 
         let st = DirectResumeState {
             pipeline: self.clone(),
+            video_id: video_id.to_string(),
+            fg_epoch,
             active,
             failed_clients,
             preferred_codec: preferred_codec.to_string(),
@@ -1466,6 +1518,9 @@ impl StreamPipeline {
             use futures::StreamExt;
             let mut st = opt_st?;
             loop {
+                if st.pipeline.is_download_abandoned(st.fg_epoch, &st.video_id) {
+                    return None;
+                }
                 match st.bs.next().await {
                     Some(Ok(chunk)) => {
                         if !chunk.is_empty() {
@@ -1480,7 +1535,11 @@ impl StreamPipeline {
                     }
                     Some(Err(e)) => {
                         let incomplete = st.expected_end.is_none_or(|end| st.cursor <= end);
-                        if !st.accepts_ranges || !incomplete || st.resumes_left == 0 {
+                        if !st.accepts_ranges
+                            || !incomplete
+                            || st.resumes_left == 0
+                            || st.pipeline.is_download_abandoned(st.fg_epoch, &st.video_id)
+                        {
                             return Some((Err(std::io::Error::other(e.to_string())), None));
                         }
                         st.resumes_left -= 1;
@@ -1489,7 +1548,11 @@ impl StreamPipeline {
                         let incomplete = st
                             .expected_end
                             .is_some_and(|end| st.cursor <= end);
-                        if !st.accepts_ranges || !incomplete || st.resumes_left == 0 {
+                        if !st.accepts_ranges
+                            || !incomplete
+                            || st.resumes_left == 0
+                            || st.pipeline.is_download_abandoned(st.fg_epoch, &st.video_id)
+                        {
                             return None;
                         }
                         st.resumes_left -= 1;
@@ -1503,6 +1566,9 @@ impl StreamPipeline {
                     None => format!("bytes={}-", st.cursor),
                 };
                 tokio::time::sleep(Duration::from_millis(200)).await;
+                if st.pipeline.is_download_abandoned(st.fg_epoch, &st.video_id) {
+                    return None;
+                }
                 let mut next_res = st
                     .pipeline
                     .fetch_upstream_with_retry(&st.active, Some(&resume_range))
@@ -1597,10 +1663,13 @@ impl StreamPipeline {
         format_pref: &str,
         hint: &TrackHint,
         seek_seconds: u64,
+        fg_epoch: u64,
     ) -> Result<Response, StreamError> {
         const CHUNK_SIZE: u64 = 512 * 1024;
-        const HEAD_PROBE_BYTES: u64 = 64 * 1024;
+        const EARLY_CHUNK_SIZE: u64 = 128 * 1024;
+        const HEAD_PROBE_BYTES: u64 = 128 * 1024;
         const SEEK_PROBE_BYTES: u64 = 256 * 1024;
+        const MAX_CACHED_HEAD_BYTES: usize = 256 * 1024;
 
         let mut active = resolved.clone();
         let mut failed_clients: Vec<String> = Vec::new();
@@ -1608,13 +1677,29 @@ impl StreamPipeline {
         if total_size == 0 {
             total_size = extract_clen_from_url(&active.url);
         }
+        let mut init_cancel =
+            CancelSignal::from_epoch_rx(self.foreground_epoch_tx.subscribe(), fg_epoch);
 
         let init_cache_key = format!("{}:{}", active.resolved_id, active.format_id);
         let mut cached_index = self.mp4_init_cache.get(&init_cache_key);
-        let mut fetched_head: Option<Bytes> = None;
+        if total_size == 0 {
+            if let Some(ref idx) = cached_index {
+                if idx.total_size > 0 {
+                    total_size = idx.total_size;
+                }
+            }
+        }
+        let mut fetched_head: Option<Bytes> = if seek_seconds == 0 {
+            cached_index
+                .as_ref()
+                .filter(|idx| idx.is_fmp4 && !idx.head_bytes.is_empty())
+                .map(|idx| idx.head_bytes.clone())
+        } else {
+            None
+        };
 
-        // Fetch initial 64KB if we need to inspect MP4 boxes or stream linearly from byte 0
-        if seek_seconds == 0 || cached_index.is_none() {
+        // Fetch initial head probe only when uncached (re-clicking an unfinished track serves cached head_bytes in <1ms)
+        if cached_index.is_none() || (seek_seconds == 0 && fetched_head.is_none()) {
             let head_end = if total_size > 0 {
                 (HEAD_PROBE_BYTES - 1).min(total_size - 1)
             } else {
@@ -1629,7 +1714,7 @@ impl StreamPipeline {
                     format_pref,
                     hint,
                     &range,
-                    None,
+                    Some(&mut init_cancel),
                 )
                 .await?;
             if total_size == 0 {
@@ -1640,7 +1725,11 @@ impl StreamPipeline {
             if head_bytes.is_empty() {
                 return Ok((StatusCode::BAD_GATEWAY, "Upstream returned empty stream").into_response());
             }
-            let parsed = parse_mp4_init_and_sidx(&head_bytes);
+            let mut parsed = parse_mp4_init_and_sidx(&head_bytes);
+            parsed.total_size = total_size;
+            if parsed.is_fmp4 && head_bytes.len() <= MAX_CACHED_HEAD_BYTES {
+                parsed.head_bytes = head_bytes.clone();
+            }
             if total_size > 0 || !parsed.init_bytes.is_empty() {
                 self.mp4_init_cache.set(init_cache_key.clone(), parsed.clone());
             }
@@ -1650,6 +1739,8 @@ impl StreamPipeline {
 
         let mut mp4_index = cached_index.unwrap_or_else(|| Mp4InitIndex {
             init_bytes: Bytes::new(),
+            head_bytes: Bytes::new(),
+            total_size: 0,
             is_fmp4: false,
             has_sidx: false,
             sidx_end_offset: 0,
@@ -1660,7 +1751,7 @@ impl StreamPipeline {
             return Ok(mode_hint_response("native-stream"));
         }
 
-        // For ultra-long mixes where `sidx` spans past the first 64KB, fetch full `sidx` on seek
+        // For ultra-long mixes where `sidx` spans past the initial head probe, fetch full `sidx` on seek
         if seek_seconds > 0
             && mp4_index.has_sidx
             && mp4_index.segments.is_empty()
@@ -1681,7 +1772,7 @@ impl StreamPipeline {
                     format_pref,
                     hint,
                     &range,
-                    None,
+                    Some(&mut init_cancel),
                 )
                 .await
             {
@@ -1690,8 +1781,14 @@ impl StreamPipeline {
                         total_size = t;
                     }
                 }
-                let parsed = parse_mp4_init_and_sidx(&full_head);
-                self.mp4_init_cache.set(init_cache_key, parsed.clone());
+                let mut parsed = parse_mp4_init_and_sidx(&full_head);
+                parsed.total_size = total_size;
+                if parsed.is_fmp4 && !mp4_index.head_bytes.is_empty() {
+                    parsed.head_bytes = mp4_index.head_bytes.clone();
+                } else if parsed.is_fmp4 && full_head.len() <= MAX_CACHED_HEAD_BYTES {
+                    parsed.head_bytes = full_head;
+                }
+                self.mp4_init_cache.set(init_cache_key.clone(), parsed.clone());
                 mp4_index = parsed;
             }
         }
@@ -1718,7 +1815,7 @@ impl StreamPipeline {
                             format_pref,
                             hint,
                             &format!("bytes={seg_offset}-{first_seg_end}"),
-                            None,
+                            Some(&mut init_cancel),
                         )
                         .await?;
                     if total_size == 0 {
@@ -1744,7 +1841,7 @@ impl StreamPipeline {
         let first_payload = match first_payload {
             Some(p) => p,
             None => {
-                let head = match fetched_head {
+                let mut head = match fetched_head {
                     Some(h) => h,
                     None => {
                         let head_end = if total_size > 0 {
@@ -1760,7 +1857,7 @@ impl StreamPipeline {
                                 format_pref,
                                 hint,
                                 &format!("bytes=0-{head_end}"),
-                                None,
+                                Some(&mut init_cancel),
                             )
                             .await?;
                         if total_size == 0 {
@@ -1771,6 +1868,51 @@ impl StreamPipeline {
                         head_bytes
                     }
                 };
+                // For very long tracks (>1h) whose large `sidx` consumes or exceeds the initial head probe,
+                // extend the first chunk past `sidx` so WebKit MSE receives playable audio frames immediately.
+                let head_len = head.len() as u64;
+                if mp4_index.has_sidx
+                    && mp4_index.sidx_end_offset + 64 * 1024 > head_len
+                    && mp4_index.sidx_end_offset <= 1024 * 1024
+                    && (total_size == 0 || head_len < total_size)
+                {
+                    let target_end = if total_size > 0 {
+                        (mp4_index.sidx_end_offset + 128 * 1024 - 1).min(total_size - 1)
+                    } else {
+                        mp4_index.sidx_end_offset + 128 * 1024 - 1
+                    };
+                    if target_end >= head_len {
+                        if let Ok((extra, extra_total)) = self
+                            .fetch_chunk_with_403_refresh(
+                                &mut active,
+                                &mut failed_clients,
+                                preferred_codec,
+                                format_pref,
+                                hint,
+                                &format!("bytes={head_len}-{target_end}"),
+                                Some(&mut init_cancel),
+                            )
+                            .await
+                        {
+                            if total_size == 0 {
+                                if let Some(t) = extra_total {
+                                    total_size = t;
+                                }
+                            }
+                            if !extra.is_empty() {
+                                let mut combined = Vec::with_capacity(head.len() + extra.len());
+                                combined.extend_from_slice(&head);
+                                combined.extend_from_slice(&extra);
+                                head = Bytes::from(combined);
+                            }
+                        }
+                    }
+                }
+                if head.len() <= MAX_CACHED_HEAD_BYTES && head.len() > mp4_index.head_bytes.len() {
+                    mp4_index.head_bytes = head.clone();
+                    mp4_index.total_size = total_size;
+                    self.mp4_init_cache.set(init_cache_key, mp4_index.clone());
+                }
                 next_offset = head.len() as u64;
                 head
             }
@@ -1817,15 +1959,19 @@ impl StreamPipeline {
 
         struct ChunkedCancelGuard {
             cancelled: Arc<AtomicBool>,
+            cancel_tx: watch::Sender<bool>,
         }
         impl Drop for ChunkedCancelGuard {
             fn drop(&mut self) {
                 self.cancelled.store(true, Ordering::Release);
+                self.cancel_tx.send_replace(true);
             }
         }
         let cancelled = Arc::new(AtomicBool::new(false));
+        let (cancel_tx, cancel_rx) = watch::channel(false);
         let cancel_guard = ChunkedCancelGuard {
             cancelled: cancelled.clone(),
+            cancel_tx,
         };
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
@@ -1834,22 +1980,34 @@ impl StreamPipeline {
         let fmt_pref = format_pref.to_string();
         let hint_clone = hint.clone();
         let cancelled_bg = cancelled.clone();
+        let fg_epoch_rx = self.foreground_epoch_tx.subscribe();
 
         tokio::spawn(async move {
-            if tx.send(Ok(first_payload)).await.is_err() {
+            let mut bg_cancel = CancelSignal::combined(
+                Some(cancelled_bg.clone()),
+                Some(cancel_rx),
+                Some((fg_epoch_rx, fg_epoch)),
+            );
+            if bg_cancel.is_cancelled() || tx.send(Ok(first_payload)).await.is_err() {
                 return;
             }
+            let mut chunks_sent: u32 = 0;
             loop {
-                if cancelled_bg.load(Ordering::Acquire) {
+                if bg_cancel.is_cancelled() {
                     break;
                 }
                 if total_size > 0 && next_offset >= total_size {
                     break;
                 }
-                let end = if total_size > 0 {
-                    (next_offset + CHUNK_SIZE - 1).min(total_size - 1)
+                let step = if chunks_sent < 2 {
+                    EARLY_CHUNK_SIZE
                 } else {
-                    next_offset + CHUNK_SIZE - 1
+                    CHUNK_SIZE
+                };
+                let end = if total_size > 0 {
+                    (next_offset + step - 1).min(total_size - 1)
+                } else {
+                    next_offset + step - 1
                 };
                 let range = format!("bytes={next_offset}-{end}");
                 match pipeline
@@ -1860,20 +2018,26 @@ impl StreamPipeline {
                         &fmt_pref,
                         &hint_clone,
                         &range,
-                        Some(&cancelled_bg),
+                        Some(&mut bg_cancel),
                     )
                     .await
                 {
                     Ok(ChunkFetchOutcome::Bytes { data: bytes, .. }) => {
-                        if cancelled_bg.load(Ordering::Acquire) || bytes.is_empty() {
+                        if bg_cancel.is_cancelled() || bytes.is_empty() {
                             break;
                         }
                         let len = bytes.len() as u64;
                         next_offset += len;
-                        if tx.send(Ok(bytes)).await.is_err() {
+                        chunks_sent = chunks_sent.saturating_add(1);
+                        let send_ok = tokio::select! {
+                            biased;
+                            _ = bg_cancel.cancelled() => false,
+                            res = tx.send(Ok(bytes)) => res.is_ok(),
+                        };
+                        if !send_ok {
                             break;
                         }
-                        if total_size == 0 && len < CHUNK_SIZE {
+                        if total_size == 0 && len < step {
                             break;
                         }
                     }
@@ -1888,7 +2052,7 @@ impl StreamPipeline {
                         break;
                     }
                     Err(e) => {
-                        if !cancelled_bg.load(Ordering::Acquire) {
+                        if !bg_cancel.is_cancelled() {
                             let _ = tx.send(Err(std::io::Error::other(e))).await;
                         }
                         break;
@@ -1934,7 +2098,7 @@ impl StreamPipeline {
         format_pref: &str,
         hint: &TrackHint,
         range: &str,
-        abort_flag: Option<&AtomicBool>,
+        cancel: Option<&mut CancelSignal>,
     ) -> Result<(Bytes, Option<u64>), StreamError> {
         match self
             .fetch_chunk_with_403_refresh_outcome(
@@ -1944,7 +2108,7 @@ impl StreamPipeline {
                 format_pref,
                 hint,
                 range,
-                abort_flag,
+                cancel,
             )
             .await
         {
@@ -1964,20 +2128,23 @@ impl StreamPipeline {
         format_pref: &str,
         hint: &TrackHint,
         range: &str,
-        abort_flag: Option<&AtomicBool>,
+        mut cancel: Option<&mut CancelSignal>,
     ) -> Result<ChunkFetchOutcome, String> {
         for attempt in 0..3 {
-            wait_until_ms(active.available_at_ms).await;
+            wait_until_ms_cancellable(active.available_at_ms, cancel.as_deref_mut()).await?;
             match fetch_range_chunk_with_retry(
                 &self.http,
                 &active.url,
                 &active.headers,
                 Some(range),
-                abort_flag,
+                cancel.as_deref_mut(),
             )
             .await?
             {
                 ChunkFetchOutcome::Forbidden if attempt < 2 => {
+                    if cancel.as_deref().is_some_and(CancelSignal::is_cancelled) {
+                        return Err("Download superseded".to_string());
+                    }
                     *active = self
                         .refresh_after_403(
                             active,
@@ -1998,7 +2165,8 @@ impl StreamPipeline {
     async fn download_fast_hls_to_cache(
         self: &Arc<Self>,
         resolved: &ResolvedAudio,
-        abort_epoch: Option<u64>,
+        cancel: Option<CancelSignal>,
+        is_bg_prefetch: bool,
     ) -> Result<PathBuf, String> {
         let Some(hls) = resolved.hls.clone() else {
             return Err("No HLS stream available".to_string());
@@ -2012,37 +2180,58 @@ impl StreamPipeline {
             return Ok(final_path);
         }
 
-        let mut rx_opt = None;
-        {
-            let mut guard = self
-                .active_downloads
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = guard.get(&final_path) {
-                if let ActiveDownloadEntry::Batch(tx) = entry {
-                    rx_opt = Some(tx.subscribe());
+        for _ in 0..2 {
+            if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+                return Err(if is_bg_prefetch {
+                    "Prefetch superseded".to_string()
+                } else {
+                    "Download superseded".to_string()
+                });
+            }
+            let mut rx_opt = None;
+            {
+                let mut guard = self
+                    .active_downloads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = guard.get(&final_path) {
+                    if let ActiveDownloadEntry::Batch(tx) = entry {
+                        rx_opt = Some(tx.subscribe());
+                    }
+                }
+                if rx_opt.is_none() {
+                    let (tx, _) = broadcast::channel(1);
+                    guard.insert(final_path.clone(), ActiveDownloadEntry::Batch(tx));
                 }
             }
-            if rx_opt.is_none() {
-                let (tx, _) = broadcast::channel(1);
-                guard.insert(final_path.clone(), ActiveDownloadEntry::Batch(tx));
+            if let Some(mut rx) = rx_opt {
+                match rx.recv().await {
+                    Ok(Ok(path)) => return Ok(path),
+                    Ok(Err(e))
+                        if !is_bg_prefetch
+                            && (e == "Prefetch superseded" || e == "Download superseded") =>
+                    {
+                        continue
+                    }
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) if !is_bg_prefetch => continue,
+                    Err(_) => return Err("HLS waiter dropped".to_string()),
+                }
             }
-        }
-        if let Some(mut rx) = rx_opt {
-            return rx.recv().await.map_err(|_| "HLS waiter dropped".to_string())?;
-        }
 
-        let batch_guard = ActiveBatchGuard {
-            map: &self.active_downloads,
-            key: final_path.clone(),
-            done: false,
-        };
-        let res = self
-            .run_fast_hls_download(&hls, &final_path, &ffmpeg_path, abort_epoch)
-            .await;
-        batch_guard.complete(&res);
-        self.process_prefetch_queue();
-        res
+            let batch_guard = ActiveBatchGuard {
+                map: &self.active_downloads,
+                key: final_path.clone(),
+                done: false,
+            };
+            let res = self
+                .run_fast_hls_download(&hls, &final_path, &ffmpeg_path, cancel.clone(), is_bg_prefetch)
+                .await;
+            batch_guard.complete(&res);
+            self.process_prefetch_queue();
+            return res;
+        }
+        Err("HLS download retry exhausted".to_string())
     }
 
     async fn stream_hls_live_fmp4(
@@ -2050,13 +2239,16 @@ impl StreamPipeline {
         resolved: &ResolvedAudio,
         ffmpeg_path: &Path,
         video_id: &str,
+        fg_epoch: u64,
     ) -> Result<Response, String> {
         let hls = resolved
             .hls
             .as_ref()
             .ok_or_else(|| "No HLS stream".to_string())?
             .clone();
-        wait_until_ms(hls.available_at_ms).await;
+        let mut init_cancel =
+            CancelSignal::from_epoch_rx(self.foreground_epoch_tx.subscribe(), fg_epoch);
+        wait_until_ms_cancellable(hls.available_at_ms, Some(&mut init_cancel)).await?;
 
         let seg_urls: Vec<String> = if !hls.seg_urls.is_empty() {
             hls.seg_urls.clone()
@@ -2065,14 +2257,19 @@ impl StreamPipeline {
             for (k, v) in &hls.headers {
                 req = req.header(k, v);
             }
-            let m3u8_res = req.send().await.map_err(|e| format!("HLS playlist: {e}"))?;
+            let m3u8_res = tokio::select! {
+                biased;
+                _ = init_cancel.cancelled() => return Err("Download superseded".to_string()),
+                res = req.send() => res.map_err(|e| format!("HLS playlist: {e}"))?,
+            };
             if !m3u8_res.status().is_success() {
                 return Err(format!("HLS playlist HTTP {}", m3u8_res.status()));
             }
-            let m3u8_text = m3u8_res
-                .text()
-                .await
-                .map_err(|e| format!("HLS playlist body: {e}"))?;
+            let m3u8_text = tokio::select! {
+                biased;
+                _ = init_cancel.cancelled() => return Err("Download superseded".to_string()),
+                res = m3u8_res.text() => res.map_err(|e| format!("HLS playlist body: {e}"))?,
+            };
             let base_url = Url::parse(&hls.url).ok();
             m3u8_text
                 .lines()
@@ -2128,50 +2325,67 @@ impl StreamPipeline {
 
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
         let cancelled = Arc::new(AtomicBool::new(false));
+        let (cancel_tx, cancel_rx) = watch::channel(false);
         let notify = Arc::new(tokio::sync::Notify::new());
         let feed_progress_notify = Arc::new(tokio::sync::Notify::new());
 
         struct HlsCancelGuard {
             cancelled: Arc<AtomicBool>,
+            cancel_tx: watch::Sender<bool>,
             notify: Arc<tokio::sync::Notify>,
             feed_progress: Arc<tokio::sync::Notify>,
         }
         impl Drop for HlsCancelGuard {
             fn drop(&mut self) {
                 self.cancelled.store(true, Ordering::Release);
+                self.cancel_tx.send_replace(true);
                 self.notify.notify_waiters();
                 self.feed_progress.notify_waiters();
             }
         }
         let cancel_guard = HlsCancelGuard {
             cancelled: cancelled.clone(),
+            cancel_tx,
             notify: notify.clone(),
             feed_progress: feed_progress_notify.clone(),
         };
 
         let cancelled_out = cancelled.clone();
+        let mut out_cancel = CancelSignal::combined(
+            Some(cancelled_out.clone()),
+            Some(cancel_rx.clone()),
+            Some((self.foreground_epoch_tx.subscribe(), fg_epoch)),
+        );
         let tx_out = tx.clone();
 
         tokio::spawn(async move {
             let mut buf = vec![0u8; 32 * 1024];
             loop {
-                if cancelled_out.load(Ordering::Acquire) {
+                if out_cancel.is_cancelled() {
                     break;
                 }
-                match stdout.read(&mut buf).await {
+                let read_res = tokio::select! {
+                    biased;
+                    _ = out_cancel.cancelled() => break,
+                    res = stdout.read(&mut buf) => res,
+                };
+                match read_res {
                     Ok(0) => break,
                     Ok(n) => {
-                        if tx_out
-                            .send(Ok(Bytes::copy_from_slice(&buf[..n])))
-                            .await
-                            .is_err()
-                        {
+                        let send_ok = tokio::select! {
+                            biased;
+                            _ = out_cancel.cancelled() => false,
+                            res = tx_out.send(Ok(Bytes::copy_from_slice(&buf[..n]))) => res.is_ok(),
+                        };
+                        if !send_ok {
                             cancelled_out.store(true, Ordering::Release);
                             break;
                         }
                     }
                     Err(e) => {
-                        let _ = tx_out.send(Err(e)).await;
+                        if !out_cancel.is_cancelled() {
+                            let _ = tx_out.send(Err(e)).await;
+                        }
                         break;
                     }
                 }
@@ -2184,6 +2398,7 @@ impl StreamPipeline {
         let cancelled_feed = cancelled.clone();
         let notify_feed = notify.clone();
         let feed_prog_feed = feed_progress_notify.clone();
+        let feed_cancel_rx = cancel_rx;
 
         tokio::spawn(async move {
             const MAX_LOOKAHEAD_SEGS: usize = 16;
@@ -2207,9 +2422,14 @@ impl StreamPipeline {
                 let fp = feed_prog_feed.clone();
                 let fe = fetch_err.clone();
                 let canc = cancelled_feed.clone();
+                let mut worker_cancel = CancelSignal::combined(
+                    Some(canc.clone()),
+                    Some(feed_cancel_rx.clone()),
+                    Some((pipeline.foreground_epoch_tx.subscribe(), fg_epoch)),
+                );
                 workers.push(tokio::spawn(async move {
                     loop {
-                        if canc.load(Ordering::Acquire)
+                        if worker_cancel.is_cancelled()
                             || fe.lock().unwrap_or_else(|e| e.into_inner()).is_some()
                         {
                             break;
@@ -2220,22 +2440,35 @@ impl StreamPipeline {
                         }
                         // Backpressure: cap worker lookahead so long HLS streams keep tiny RAM footprint
                         while idx > nfeed.load(Ordering::Acquire).saturating_add(MAX_LOOKAHEAD_SEGS) {
-                            if canc.load(Ordering::Acquire)
+                            if worker_cancel.is_cancelled()
                                 || fe.lock().unwrap_or_else(|e| e.into_inner()).is_some()
                             {
                                 return;
                             }
-                            fp.notified().await;
+                            tokio::select! {
+                                biased;
+                                _ = worker_cancel.cancelled() => return,
+                                _ = fp.notified() => {}
+                            }
                         }
-                        match fetch_segment_with_retry(&http, &urls[idx], &hdrs).await {
+                        match fetch_segment_with_retry(
+                            &http,
+                            &urls[idx],
+                            &hdrs,
+                            Some(&mut worker_cancel),
+                        )
+                        .await
+                        {
                             Ok(bytes) => {
                                 rm.lock().await.insert(idx, bytes);
                                 ntf.notify_one();
                             }
                             Err(e) => {
-                                let mut g = fe.lock().unwrap_or_else(|err| err.into_inner());
-                                if g.is_none() {
-                                    *g = Some(e);
+                                if !worker_cancel.is_cancelled() {
+                                    let mut g = fe.lock().unwrap_or_else(|err| err.into_inner());
+                                    if g.is_none() {
+                                        *g = Some(e);
+                                    }
                                 }
                                 ntf.notify_one();
                                 break;
@@ -2245,14 +2478,24 @@ impl StreamPipeline {
                 }));
             }
 
+            let mut feed_cancel = CancelSignal::combined(
+                Some(cancelled_feed.clone()),
+                Some(feed_cancel_rx),
+                Some((pipeline.foreground_epoch_tx.subscribe(), fg_epoch)),
+            );
             let mut next_feed = 0usize;
             while next_feed < total_segs {
-                if cancelled_feed.load(Ordering::Acquire) {
+                if feed_cancel.is_cancelled() {
                     break;
                 }
                 let maybe_seg = ready_map.lock().await.remove(&next_feed);
                 if let Some(seg) = maybe_seg {
-                    if stdin.write_all(&seg).await.is_err() {
+                    let write_ok = tokio::select! {
+                        biased;
+                        _ = feed_cancel.cancelled() => false,
+                        res = stdin.write_all(&seg) => res.is_ok(),
+                    };
+                    if !write_ok {
                         break;
                     }
                     next_feed += 1;
@@ -2270,7 +2513,11 @@ impl StreamPipeline {
                         .await;
                     break;
                 }
-                notify_feed.notified().await;
+                tokio::select! {
+                    biased;
+                    _ = feed_cancel.cancelled() => break,
+                    _ = notify_feed.notified() => {}
+                }
             }
 
             feed_prog_feed.notify_waiters();
@@ -2358,13 +2605,19 @@ impl StreamPipeline {
         hls: &HlsInfo,
         final_path: &Path,
         ffmpeg_path: &Path,
-        abort_epoch: Option<u64>,
+        mut cancel: Option<CancelSignal>,
+        is_bg_prefetch: bool,
     ) -> Result<PathBuf, String> {
-        wait_until_ms(hls.available_at_ms).await;
-        if let Some(expected) = abort_epoch {
-            if self.prefetch_epoch.load(Ordering::Acquire) != expected {
-                return Err("Prefetch superseded".to_string());
-            }
+        let cancel_err = if is_bg_prefetch {
+            "Prefetch superseded"
+        } else {
+            "Download superseded"
+        };
+        wait_until_ms_cancellable(hls.available_at_ms, cancel.as_mut())
+            .await
+            .map_err(|_| cancel_err.to_string())?;
+        if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+            return Err(cancel_err.to_string());
         }
 
         let seg_urls: Vec<String> = if !hls.seg_urls.is_empty() {
@@ -2374,14 +2627,30 @@ impl StreamPipeline {
             for (k, v) in &hls.headers {
                 req = req.header(k, v);
             }
-            let m3u8_res = req.send().await.map_err(|e| format!("HLS playlist: {e}"))?;
+            let m3u8_res = if let Some(sig) = cancel.as_mut() {
+                tokio::select! {
+                    biased;
+                    _ = sig.cancelled() => return Err(cancel_err.to_string()),
+                    res = req.send() => res.map_err(|e| format!("HLS playlist: {e}"))?,
+                }
+            } else {
+                req.send().await.map_err(|e| format!("HLS playlist: {e}"))?
+            };
             if !m3u8_res.status().is_success() {
                 return Err(format!("HLS playlist HTTP {}", m3u8_res.status()));
             }
-            let m3u8_text = m3u8_res
-                .text()
-                .await
-                .map_err(|e| format!("HLS playlist body: {e}"))?;
+            let m3u8_text = if let Some(sig) = cancel.as_mut() {
+                tokio::select! {
+                    biased;
+                    _ = sig.cancelled() => return Err(cancel_err.to_string()),
+                    res = m3u8_res.text() => res.map_err(|e| format!("HLS playlist body: {e}"))?,
+                }
+            } else {
+                m3u8_res
+                    .text()
+                    .await
+                    .map_err(|e| format!("HLS playlist body: {e}"))?
+            };
             let base_url = Url::parse(&hls.url).ok();
             m3u8_text
                 .lines()
@@ -2405,7 +2674,9 @@ impl StreamPipeline {
         let buffers: Arc<Vec<StdMutex<Option<Bytes>>>> =
             Arc::new((0..total_segs).map(|_| StdMutex::new(None)).collect());
         let cursor = Arc::new(AtomicUsize::new(0));
-        let concurrency = total_segs.min(6);
+        // Keep background prefetch gentle (2 workers) so it never starves foreground streaming.
+        let max_workers = if is_bg_prefetch { 2 } else { 6 };
+        let concurrency = total_segs.min(max_workers);
 
         let mut workers = Vec::with_capacity(concurrency);
         for _ in 0..concurrency {
@@ -2414,19 +2685,31 @@ impl StreamPipeline {
             let urls = seg_urls.clone();
             let bufs = buffers.clone();
             let cur = cursor.clone();
-            let pref_ep = self.prefetch_epoch.clone();
+            let mut worker_cancel = cancel.clone();
+            let worker_cancel_err = cancel_err;
             workers.push(tokio::spawn(async move {
                 loop {
-                    if let Some(expected) = abort_epoch {
-                        if pref_ep.load(Ordering::Acquire) != expected {
-                            return Err("Prefetch superseded".to_string());
-                        }
+                    if worker_cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+                        return Err(worker_cancel_err.to_string());
                     }
                     let idx = cur.fetch_add(1, Ordering::Relaxed);
                     if idx >= urls.len() {
                         break;
                     }
-                    let data = fetch_segment_with_retry(&http, &urls[idx], &headers).await?;
+                    let data = fetch_segment_with_retry(
+                        &http,
+                        &urls[idx],
+                        &headers,
+                        worker_cancel.as_mut(),
+                    )
+                    .await
+                    .map_err(|e| {
+                        if worker_cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+                            worker_cancel_err.to_string()
+                        } else {
+                            e
+                        }
+                    })?;
                     *bufs[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(data);
                 }
                 Ok::<(), String>(())
@@ -2435,6 +2718,9 @@ impl StreamPipeline {
 
         for w in workers {
             w.await.map_err(|e| format!("HLS worker join: {e}"))??;
+        }
+        if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+            return Err(cancel_err.to_string());
         }
 
         let stamp = now_ms();
@@ -2487,6 +2773,7 @@ impl StreamPipeline {
         preferred_codec: &str,
         format_pref: &str,
         hint: &TrackHint,
+        cancel: Option<CancelSignal>,
     ) -> Result<PathBuf, String> {
         let Some(ffmpeg_path) = self.sidecars.binaries.read().await.ffmpeg_path.clone() else {
             return Err("ffmpeg unavailable".to_string());
@@ -2495,6 +2782,9 @@ impl StreamPipeline {
         let final_path = self.audio_disk_cache.file_path(&resolved.cache_filename);
         if final_path.exists() && !is_fragmented_mp4(&final_path) {
             return Ok(final_path);
+        }
+        if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+            return Err("Download superseded".to_string());
         }
 
         let mut rx_opt = None;
@@ -2512,6 +2802,7 @@ impl StreamPipeline {
                     if st.needs_remux
                         && !st.cleaned_up.load(Ordering::Acquire)
                         && !st.abort_flag.load(Ordering::Acquire)
+                        && !self.is_progressive_abandoned(st)
                         && st.error.lock().unwrap_or_else(|e| e.into_inner()).is_none() =>
                 {
                     st.active_waiters.fetch_add(1, Ordering::AcqRel);
@@ -2562,8 +2853,17 @@ impl StreamPipeline {
 
         let res: Result<PathBuf, String> = async {
             let raw_bytes = self
-                .download_parallel_to_bytes(resolved, preferred_codec, format_pref, hint)
+                .download_parallel_to_bytes(
+                    resolved,
+                    preferred_codec,
+                    format_pref,
+                    hint,
+                    cancel.clone(),
+                )
                 .await?;
+            if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+                return Err("Download superseded".to_string());
+            }
             tokio::fs::write(&raw_part, &raw_bytes)
                 .await
                 .map_err(|e| format!("M4A temp write: {e}"))?;
@@ -2594,13 +2894,17 @@ impl StreamPipeline {
         preferred_codec: &str,
         format_pref: &str,
         hint: &TrackHint,
+        mut cancel: Option<CancelSignal>,
     ) -> Result<Vec<u8>, String> {
         const CONCURRENCY: usize = 6;
 
         let mut current = resolved.clone();
         let mut failed_clients: Vec<String> = Vec::new();
         for attempt in 1..=3 {
-            wait_until_ms(current.available_at_ms).await;
+            wait_until_ms_cancellable(current.available_at_ms, cancel.as_mut()).await?;
+            if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+                return Err("Download superseded".to_string());
+            }
             let total_size = if current.total_size > 0 {
                 current.total_size
             } else {
@@ -2613,10 +2917,19 @@ impl StreamPipeline {
                 } else {
                     None
                 };
-                let res = self
-                    .fetch_upstream_with_retry(&current, range.as_deref())
-                    .await
-                    .map_err(|e| e.message)?;
+                let res = if let Some(sig) = cancel.as_mut() {
+                    tokio::select! {
+                        biased;
+                        _ = sig.cancelled() => return Err("Download superseded".to_string()),
+                        r = self.fetch_upstream_with_retry(&current, range.as_deref()) => {
+                            r.map_err(|e| e.message)?
+                        }
+                    }
+                } else {
+                    self.fetch_upstream_with_retry(&current, range.as_deref())
+                        .await
+                        .map_err(|e| e.message)?
+                };
                 if res.status().as_u16() == 403 && attempt < 3 {
                     current = self
                         .refresh_after_403(
@@ -2633,10 +2946,15 @@ impl StreamPipeline {
                 if !res.status().is_success() {
                     return Err(format!("Upstream HTTP {}", res.status()));
                 }
-                let bytes = res
-                    .bytes()
-                    .await
-                    .map_err(|e| format!("Stream read: {e}"))?;
+                let bytes = if let Some(sig) = cancel.as_mut() {
+                    tokio::select! {
+                        biased;
+                        _ = sig.cancelled() => return Err("Download superseded".to_string()),
+                        b = res.bytes() => b.map_err(|e| format!("Stream read: {e}"))?,
+                    }
+                } else {
+                    res.bytes().await.map_err(|e| format!("Stream read: {e}"))?
+                };
                 return Ok(bytes.to_vec());
             }
 
@@ -2655,7 +2973,9 @@ impl StreamPipeline {
             let shared_chunks = Arc::new(chunks);
             let cursor = Arc::new(AtomicUsize::new(0));
             let saw_403 = Arc::new(AtomicBool::new(false));
+            let (cancel_tx, _) = watch::channel(false);
             let workers_n = num_chunks.min(CONCURRENCY);
+            let parent_epoch = cancel.as_ref().and_then(|c| c.epoch_rx.clone());
 
             let mut workers = Vec::with_capacity(workers_n);
             for _ in 0..workers_n {
@@ -2666,11 +2986,20 @@ impl StreamPipeline {
                 let sc = shared_chunks.clone();
                 let cur = cursor.clone();
                 let flag_403 = saw_403.clone();
+                let c_tx = cancel_tx.clone();
+                let mut worker_cancel = CancelSignal::combined(
+                    Some(flag_403.clone()),
+                    Some(cancel_tx.subscribe()),
+                    parent_epoch.clone(),
+                );
 
                 workers.push(tokio::spawn(async move {
                     loop {
                         if flag_403.load(Ordering::Acquire) {
                             return Err("Upstream HTTP 403".to_string());
+                        }
+                        if worker_cancel.is_cancelled() {
+                            return Err("Download superseded".to_string());
                         }
                         let idx = cur.fetch_add(1, Ordering::Relaxed);
                         if idx >= sc.len() {
@@ -2683,20 +3012,27 @@ impl StreamPipeline {
                             &url,
                             &headers,
                             Some(&range),
-                            Some(&flag_403),
+                            Some(&mut worker_cancel),
                         )
-                        .await?
+                        .await
                         {
-                            ChunkFetchOutcome::Bytes { data: bytes, .. } => {
+                            Ok(ChunkFetchOutcome::Bytes { data: bytes, .. }) => {
                                 *sb[idx].lock().unwrap_or_else(|err| err.into_inner()) =
                                     Some(bytes);
                             }
-                            ChunkFetchOutcome::Forbidden => {
+                            Ok(ChunkFetchOutcome::Forbidden) => {
                                 flag_403.store(true, Ordering::Release);
+                                c_tx.send_replace(true);
                                 return Err("Upstream HTTP 403".to_string());
                             }
-                            ChunkFetchOutcome::Eof => {
+                            Ok(ChunkFetchOutcome::Eof) => {
                                 return Err("Unexpected empty range chunk".to_string());
+                            }
+                            Err(e) => {
+                                if flag_403.load(Ordering::Acquire) {
+                                    return Err("Upstream HTTP 403".to_string());
+                                }
+                                return Err(e);
                             }
                         }
                     }
@@ -2765,6 +3101,7 @@ impl StreamPipeline {
         let video_id = resolved.original_id.clone();
         let part_path = PathBuf::from(format!("{}.{}.part", final_path.display(), now_ms()));
         let (progress_tx, _) = watch::channel((0u64, false, None));
+        let (cancel_tx, _) = watch::channel(false);
         let new_state = Arc::new(ProgressiveState {
             final_path: final_path.clone(),
             part_path: part_path.clone(),
@@ -2778,6 +3115,7 @@ impl StreamPipeline {
             done: AtomicBool::new(false),
             cleaned_up: AtomicBool::new(false),
             abort_flag: AtomicBool::new(false),
+            cancel_tx,
             active_waiters: AtomicUsize::new(1),
             error: StdMutex::new(None),
             progress_tx,
@@ -2792,6 +3130,7 @@ impl StreamPipeline {
             if let Some(ActiveDownloadEntry::Progressive(existing)) = guard.get(&final_path) {
                 if !existing.cleaned_up.load(Ordering::Acquire)
                     && !existing.abort_flag.load(Ordering::Acquire)
+                    && !self.is_progressive_abandoned(existing)
                     && existing.error.lock().unwrap_or_else(|e| e.into_inner()).is_none()
                 {
                     existing.active_waiters.fetch_add(1, Ordering::AcqRel);
@@ -2815,7 +3154,7 @@ impl StreamPipeline {
         };
         if !inserted_new {
             // Avoid colliding with an active Batch download on the exact same final_path
-            state.abort_flag.store(true, Ordering::Release);
+            state.trigger_abort();
             *state.error.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some("Concurrent batch download active".to_string());
             let _ = state.progress_tx.send((0, false, Some("Concurrent batch download active".to_string())));
@@ -2832,9 +3171,19 @@ impl StreamPipeline {
                     if st.abort_flag.load(Ordering::Acquire)
                         || pipeline.is_progressive_abandoned(&st)
                     {
-                        st.abort_flag.store(true, Ordering::Release);
+                        st.trigger_abort();
                         return Err("Download superseded".to_string());
                     }
+
+                    let mut head_cancel = CancelSignal::combined(
+                        None,
+                        Some(st.cancel_tx.subscribe()),
+                        if st.is_bg_prefetch {
+                            Some((pipeline.prefetch_epoch_tx.subscribe(), st.epoch))
+                        } else {
+                            None
+                        },
+                    );
 
                     let mut total_size = current.total_size;
                     if total_size == 0 {
@@ -2853,10 +3202,16 @@ impl StreamPipeline {
                         None
                     };
 
-                    let head_res = pipeline
-                        .fetch_upstream_with_retry(&current, first_range.as_deref())
-                        .await
-                        .map_err(|e| e.message)?;
+                    let head_res = tokio::select! {
+                        biased;
+                        _ = head_cancel.cancelled() => {
+                            st.trigger_abort();
+                            return Err("Download superseded".to_string());
+                        }
+                        res = pipeline.fetch_upstream_with_retry(&current, first_range.as_deref()) => {
+                            res.map_err(|e| e.message)?
+                        }
+                    };
 
                     if head_res.status().as_u16() == 403 {
                         return Err("Upstream HTTP 403".to_string());
@@ -2890,11 +3245,22 @@ impl StreamPipeline {
                         .map_err(|e| format!("Create part file: {e}"))?;
                     let mut head_stream = head_res.bytes_stream();
                     use futures::StreamExt;
-                    while let Some(chunk_res) = head_stream.next().await {
+                    loop {
+                        let next_item = tokio::select! {
+                            biased;
+                            _ = head_cancel.cancelled() => {
+                                st.trigger_abort();
+                                return Err("Download superseded".to_string());
+                            }
+                            item = head_stream.next() => item,
+                        };
+                        let Some(chunk_res) = next_item else {
+                            break;
+                        };
                         if st.abort_flag.load(Ordering::Acquire)
                             || pipeline.is_progressive_abandoned(&st)
                         {
-                            st.abort_flag.store(true, Ordering::Release);
+                            st.trigger_abort();
                             return Err("Download superseded".to_string());
                         }
                         let chunk = chunk_res.map_err(|e| format!("Head read: {e}"))?;
@@ -2927,7 +3293,9 @@ impl StreamPipeline {
                         let commit_lock = Arc::new(Mutex::new(()));
                         let shared_file = Arc::new(Mutex::new(file));
                         let shared_ranges = Arc::new(ranges);
-                        let workers_n = shared_ranges.len().min(5);
+                        // Keep background prefetch gentle (2 workers) so it never starves foreground streaming.
+                        let max_workers = if st.is_bg_prefetch { 2 } else { 5 };
+                        let workers_n = shared_ranges.len().min(max_workers);
 
                         let mut workers = Vec::with_capacity(workers_n);
                         for _ in 0..workers_n {
@@ -2942,13 +3310,22 @@ impl StreamPipeline {
                             let cl = commit_lock.clone();
                             let sf = shared_file.clone();
                             let st_ref = st.clone();
+                            let mut worker_cancel = CancelSignal::combined(
+                                None,
+                                Some(st_ref.cancel_tx.subscribe()),
+                                if st_ref.is_bg_prefetch {
+                                    Some((p_ref.prefetch_epoch_tx.subscribe(), st_ref.epoch))
+                                } else {
+                                    None
+                                },
+                            );
 
                             workers.push(tokio::spawn(async move {
                                 loop {
                                     if st_ref.abort_flag.load(Ordering::Acquire)
                                         || p_ref.is_progressive_abandoned(&st_ref)
                                     {
-                                        st_ref.abort_flag.store(true, Ordering::Release);
+                                        st_ref.trigger_abort();
                                         return Err("Download superseded".to_string());
                                     }
                                     let idx = ntf.fetch_add(1, Ordering::Relaxed);
@@ -2962,21 +3339,21 @@ impl StreamPipeline {
                                         &url,
                                         &headers,
                                         Some(&range),
-                                        Some(&st_ref.abort_flag),
+                                        Some(&mut worker_cancel),
                                     )
                                     .await
                                     {
                                         Ok(ChunkFetchOutcome::Bytes { data: b, .. }) => b,
                                         Ok(ChunkFetchOutcome::Forbidden) => {
-                                            st_ref.abort_flag.store(true, Ordering::Release);
+                                            st_ref.trigger_abort();
                                             return Err("Upstream HTTP 403".to_string());
                                         }
                                         Ok(ChunkFetchOutcome::Eof) => {
-                                            st_ref.abort_flag.store(true, Ordering::Release);
+                                            st_ref.trigger_abort();
                                             return Err("Unexpected empty range chunk".to_string());
                                         }
                                         Err(e) => {
-                                            st_ref.abort_flag.store(true, Ordering::Release);
+                                            st_ref.trigger_abort();
                                             return Err(e);
                                         }
                                     };
@@ -3044,6 +3421,13 @@ impl StreamPipeline {
                         drop(file);
                     }
 
+                    if st.abort_flag.load(Ordering::Acquire)
+                        || pipeline.is_progressive_abandoned(&st)
+                    {
+                        st.trigger_abort();
+                        return Err("Download superseded".to_string());
+                    }
+
                     if st.needs_remux {
                         let final_bytes = st.downloaded_bytes.load(Ordering::Relaxed);
                         st.total_size.store(final_bytes, Ordering::Relaxed);
@@ -3093,6 +3477,7 @@ impl StreamPipeline {
                         let was_superseded = err == "Download superseded";
                         if !was_superseded && attempt < 3 && err == "Upstream HTTP 403" {
                             st.abort_flag.store(false, Ordering::Release);
+                            st.cancel_tx.send_replace(false);
                             st.downloaded_bytes.store(0, Ordering::Relaxed);
                             if let Ok(refreshed) = pipeline
                                 .refresh_after_403(
@@ -3264,26 +3649,37 @@ impl StreamPipeline {
                     item.video_id, item.preferred_codec
                 );
                 let item_epoch = pipeline.prefetch_epoch.load(Ordering::Acquire);
+                let mut resolve_cancel = CancelSignal::from_epoch_rx(
+                    pipeline.prefetch_epoch_tx.subscribe(),
+                    item_epoch,
+                );
 
-                let resolve_res = if item.mode == PrefetchMode::Resolve {
-                    pipeline
-                        .resolve_audio_fast_only(
-                            &item.video_id,
-                            &item.preferred_codec,
-                            &item.format_pref,
-                            &item.hint,
-                        )
-                        .await
-                } else {
-                    pipeline
-                        .resolve_audio(
-                            &item.video_id,
-                            &item.preferred_codec,
-                            &item.format_pref,
-                            &item.hint,
-                            false,
-                        )
-                        .await
+                let resolve_fut = async {
+                    if item.mode == PrefetchMode::Resolve {
+                        pipeline
+                            .resolve_audio_fast_only(
+                                &item.video_id,
+                                &item.preferred_codec,
+                                &item.format_pref,
+                                &item.hint,
+                            )
+                            .await
+                    } else {
+                        pipeline
+                            .resolve_audio(
+                                &item.video_id,
+                                &item.preferred_codec,
+                                &item.format_pref,
+                                &item.hint,
+                                false,
+                            )
+                            .await
+                    }
+                };
+                let resolve_res = tokio::select! {
+                    biased;
+                    _ = resolve_cancel.cancelled() => Err(StreamError::internal("Prefetch superseded")),
+                    res = resolve_fut => res,
                 };
 
                 if pipeline.prefetch_epoch.load(Ordering::Acquire) == item_epoch {
@@ -3304,8 +3700,12 @@ impl StreamPipeline {
                         {
                             if use_fast_hls && (resolved.duration == 0 || resolved.duration <= 1500)
                             {
+                                let pref_cancel = CancelSignal::from_epoch_rx(
+                                    pipeline.prefetch_epoch_tx.subscribe(),
+                                    item_epoch,
+                                );
                                 completed_ok = pipeline
-                                    .download_fast_hls_to_cache(&resolved, Some(item_epoch))
+                                    .download_fast_hls_to_cache(&resolved, Some(pref_cancel), true)
                                     .await
                                     .is_ok();
                             } else if resolved.total_size > 0
@@ -3325,12 +3725,12 @@ impl StreamPipeline {
                                     )
                                     .await;
                                 let mut rx = state.progress_tx.subscribe();
-                                let mut poll = tokio::time::interval(Duration::from_millis(120));
+                                let mut epoch_rx = pipeline.prefetch_epoch_tx.subscribe();
                                 loop {
                                     if pipeline.prefetch_epoch.load(Ordering::Acquire)
                                         != item_epoch
                                     {
-                                        state.abort_flag.store(true, Ordering::Release);
+                                        state.trigger_abort();
                                         completed_ok = false;
                                         break;
                                     }
@@ -3343,13 +3743,20 @@ impl StreamPipeline {
                                         break;
                                     }
                                     tokio::select! {
+                                        biased;
+                                        _ = epoch_rx.changed() => {
+                                            if *epoch_rx.borrow_and_update() != item_epoch {
+                                                state.trigger_abort();
+                                                completed_ok = false;
+                                                break;
+                                            }
+                                        }
                                         res = rx.changed() => {
                                             if res.is_err() {
                                                 completed_ok = false;
                                                 break;
                                             }
                                         }
-                                        _ = poll.tick() => {}
                                     }
                                 }
                             }
@@ -3426,7 +3833,7 @@ impl StreamPipeline {
             && resolved.available_at_ms.saturating_sub(now_ms()) > 1500
             && (resolved.duration == 0 || resolved.duration <= 1500)
         {
-            if let Ok(hls_file) = self.download_fast_hls_to_cache(&resolved, None).await {
+            if let Ok(hls_file) = self.download_fast_hls_to_cache(&resolved, None, false).await {
                 return Ok((hls_file, resolved, false));
             }
         }
@@ -3636,16 +4043,100 @@ enum ChunkFetchOutcome {
     Eof,
 }
 
+#[derive(Clone)]
+struct CancelSignal {
+    flag: Option<Arc<AtomicBool>>,
+    cancel_rx: Option<watch::Receiver<bool>>,
+    epoch_rx: Option<(watch::Receiver<u64>, u64)>,
+}
+
+impl CancelSignal {
+    fn from_epoch_rx(rx: watch::Receiver<u64>, expected: u64) -> Self {
+        Self {
+            flag: None,
+            cancel_rx: None,
+            epoch_rx: Some((rx, expected)),
+        }
+    }
+
+    fn combined(
+        flag: Option<Arc<AtomicBool>>,
+        cancel_rx: Option<watch::Receiver<bool>>,
+        epoch_rx: Option<(watch::Receiver<u64>, u64)>,
+    ) -> Self {
+        Self {
+            flag,
+            cancel_rx,
+            epoch_rx,
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        if self.flag.as_ref().is_some_and(|f| f.load(Ordering::Acquire)) {
+            return true;
+        }
+        if self.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return true;
+        }
+        if self
+            .epoch_rx
+            .as_ref()
+            .is_some_and(|(rx, expected)| *rx.borrow() != *expected)
+        {
+            return true;
+        }
+        false
+    }
+
+    async fn wait_cancel_rx(rx: &mut Option<watch::Receiver<bool>>) {
+        match rx {
+            Some(r) => loop {
+                if *r.borrow_and_update() {
+                    return;
+                }
+                if r.changed().await.is_err() {
+                    return;
+                }
+            },
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn wait_epoch_rx(rx: &mut Option<(watch::Receiver<u64>, u64)>) {
+        match rx {
+            Some((r, expected)) => loop {
+                if *r.borrow_and_update() != *expected {
+                    return;
+                }
+                if r.changed().await.is_err() {
+                    return;
+                }
+            },
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn cancelled(&mut self) {
+        if self.is_cancelled() {
+            return;
+        }
+        tokio::select! {
+            _ = Self::wait_cancel_rx(&mut self.cancel_rx) => {}
+            _ = Self::wait_epoch_rx(&mut self.epoch_rx) => {}
+        }
+    }
+}
+
 async fn fetch_range_chunk_with_retry(
     http: &Client,
     url: &str,
     headers: &HashMap<String, String>,
     range_header: Option<&str>,
-    abort_flag: Option<&AtomicBool>,
+    mut cancel: Option<&mut CancelSignal>,
 ) -> Result<ChunkFetchOutcome, String> {
     let mut last_err = String::from("Range chunk failed");
     for retry in 0..3 {
-        if abort_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+        if cancel.as_deref().is_some_and(CancelSignal::is_cancelled) {
             return Err("Download superseded".to_string());
         }
         let mut req = http.get(url);
@@ -3655,7 +4146,16 @@ async fn fetch_range_chunk_with_retry(
         if let Some(range) = range_header {
             req = req.header(header::RANGE, range);
         }
-        match timeout(Duration::from_secs(15), req.send()).await {
+        let send_res = if let Some(sig) = cancel.as_deref_mut() {
+            tokio::select! {
+                biased;
+                _ = sig.cancelled() => return Err("Download superseded".to_string()),
+                res = timeout(Duration::from_secs(15), req.send()) => res,
+            }
+        } else {
+            timeout(Duration::from_secs(15), req.send()).await
+        };
+        match send_res {
             Ok(Ok(res)) => {
                 let code = res.status().as_u16();
                 if code == 403 {
@@ -3684,7 +4184,16 @@ async fn fetch_range_chunk_with_retry(
                                 None
                             }
                         });
-                    match res.bytes().await {
+                    let bytes_res = if let Some(sig) = cancel.as_deref_mut() {
+                        tokio::select! {
+                            biased;
+                            _ = sig.cancelled() => return Err("Download superseded".to_string()),
+                            res = res.bytes() => res,
+                        }
+                    } else {
+                        res.bytes().await
+                    };
+                    match bytes_res {
                         Ok(b) => {
                             return Ok(ChunkFetchOutcome::Bytes {
                                 data: b,
@@ -3699,7 +4208,16 @@ async fn fetch_range_chunk_with_retry(
             Err(_) => last_err = "Range chunk headers timed out".to_string(),
         }
         if retry < 2 {
-            tokio::time::sleep(Duration::from_millis(200 * (retry as u64 + 1))).await;
+            let backoff = Duration::from_millis(200 * (retry as u64 + 1));
+            if let Some(sig) = cancel.as_deref_mut() {
+                tokio::select! {
+                    biased;
+                    _ = sig.cancelled() => return Err("Download superseded".to_string()),
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+            } else {
+                tokio::time::sleep(backoff).await;
+            }
         }
     }
     Err(last_err)
@@ -3879,12 +4397,14 @@ fn parse_mp4_init_and_sidx(data: &[u8]) -> Mp4InitIndex {
     }
 
     if !is_fmp4 {
-        // Fallback bounded check in case `moov` exceeded initial buffer boundary
-        is_fmp4 = data.windows(4).take(16 * 1024).any(|w| w == b"mvex");
+        // Fallback check across full head probe in case `moov` exceeded initial buffer boundary
+        is_fmp4 = data.windows(4).any(|w| w == b"mvex");
     }
 
     Mp4InitIndex {
         init_bytes: Bytes::from(init_buf),
+        head_bytes: Bytes::new(),
+        total_size: 0,
         is_fmp4,
         has_sidx,
         sidx_end_offset,
@@ -3932,24 +4452,57 @@ async fn fetch_segment_with_retry(
     http: &Client,
     url: &str,
     headers: &HashMap<String, String>,
+    mut cancel: Option<&mut CancelSignal>,
 ) -> Result<Bytes, String> {
     let mut last_err = String::from("HLS segment failed");
     for retry in 0..3 {
+        if cancel.as_deref().is_some_and(CancelSignal::is_cancelled) {
+            return Err("Download superseded".to_string());
+        }
         let mut req = http.get(url);
         for (k, v) in headers {
             req = req.header(k, v);
         }
-        match timeout(Duration::from_secs(12), req.send()).await {
-            Ok(Ok(res)) if res.status().is_success() => match res.bytes().await {
-                Ok(b) => return Ok(b),
-                Err(e) => last_err = format!("HLS segment bytes: {e}"),
-            },
+        let send_res = if let Some(sig) = cancel.as_deref_mut() {
+            tokio::select! {
+                biased;
+                _ = sig.cancelled() => return Err("Download superseded".to_string()),
+                res = timeout(Duration::from_secs(12), req.send()) => res,
+            }
+        } else {
+            timeout(Duration::from_secs(12), req.send()).await
+        };
+        match send_res {
+            Ok(Ok(res)) if res.status().is_success() => {
+                let bytes_res = if let Some(sig) = cancel.as_deref_mut() {
+                    tokio::select! {
+                        biased;
+                        _ = sig.cancelled() => return Err("Download superseded".to_string()),
+                        res = res.bytes() => res,
+                    }
+                } else {
+                    res.bytes().await
+                };
+                match bytes_res {
+                    Ok(b) => return Ok(b),
+                    Err(e) => last_err = format!("HLS segment bytes: {e}"),
+                }
+            }
             Ok(Ok(res)) => last_err = format!("HLS segment HTTP {}", res.status()),
             Ok(Err(e)) => last_err = format!("HLS segment fetch: {e}"),
             Err(_) => last_err = "HLS segment headers timed out".to_string(),
         }
         if retry < 2 {
-            tokio::time::sleep(Duration::from_millis(200 * (retry as u64 + 1))).await;
+            let backoff = Duration::from_millis(200 * (retry as u64 + 1));
+            if let Some(sig) = cancel.as_deref_mut() {
+                tokio::select! {
+                    biased;
+                    _ = sig.cancelled() => return Err("Download superseded".to_string()),
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+            } else {
+                tokio::time::sleep(backoff).await;
+            }
         }
     }
     Err(last_err)
@@ -4280,6 +4833,30 @@ async fn wait_until_ms(target_ms: u64) {
     let now = now_ms();
     if target_ms > now {
         tokio::time::sleep(Duration::from_millis(target_ms - now)).await;
+    }
+}
+
+async fn wait_until_ms_cancellable(
+    target_ms: u64,
+    cancel: Option<&mut CancelSignal>,
+) -> Result<(), String> {
+    if cancel.as_deref().is_some_and(CancelSignal::is_cancelled) {
+        return Err("Download superseded".to_string());
+    }
+    let now = now_ms();
+    if target_ms <= now {
+        return Ok(());
+    }
+    let dur = Duration::from_millis(target_ms - now);
+    if let Some(sig) = cancel {
+        tokio::select! {
+            biased;
+            _ = sig.cancelled() => Err("Download superseded".to_string()),
+            _ = tokio::time::sleep(dur) => Ok(()),
+        }
+    } else {
+        tokio::time::sleep(dur).await;
+        Ok(())
     }
 }
 

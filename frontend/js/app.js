@@ -260,7 +260,8 @@ let lastTimeTotalText = '';
 let lastSeekRatioStr = '';
 let lastBufferRatioStr = '';
 let lastPointerResolveAt = 0;
-const preResolvedKeys = new Set();
+const PRE_RESOLVE_TTL_MS = 15_000;
+const preResolvedKeys = new Map();
 let shufflePlayedIds = new Set();
 const loadedOptionalFonts = new Set();
 const navHistory = [];
@@ -1086,14 +1087,15 @@ function bindHoverResolve(el, track) {
       if (getCurrentTrack()?.id === track.id) return;
       const fmt = store.prefs.streamFormat || 'aac';
       const key = `${track.id}:${fmt}`;
-      if (preResolvedKeys.has(key)) return;
       const now = Date.now();
+      const prevAt = preResolvedKeys.get(key) || 0;
+      if (now - prevAt < PRE_RESOLVE_TTL_MS) return;
       if (now - lastPointerResolveAt < 400) return;
       lastPointerResolveAt = now;
       if (preResolvedKeys.size > 120) {
         preResolvedKeys.clear();
       }
-      preResolvedKeys.add(key);
+      preResolvedKeys.set(key, now);
       api.prefetchTracks([], fmt, [track]);
     },
     { passive: true }
@@ -4205,6 +4207,7 @@ function bindEvents() {
     els.clearCacheBtn.textContent = t('clearingCacheBtn');
     try {
       const res = await api.clearServerCache();
+      preResolvedKeys.clear();
       await refreshCacheStatsUI();
       showToast(t('toastCacheCleared', {
         files: res.deletedFiles || 0,

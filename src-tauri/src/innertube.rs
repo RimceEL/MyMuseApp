@@ -3712,7 +3712,7 @@ impl InnertubeClient {
                 self.try_direct_player_client(video_id, preferred_codec, PlayerClientKind::AndroidVr, now_ms);
             tokio::pin!(vr_fut);
 
-            match tokio::time::timeout(Duration::from_millis(240), &mut vr_fut).await {
+            match tokio::time::timeout(Duration::from_millis(500), &mut vr_fut).await {
                 Ok(Some(media)) => return Some(media),
                 Ok(None) => {
                     if let Some(media) = self.try_ios_player_client(video_id, preferred_codec, now_ms).await {
