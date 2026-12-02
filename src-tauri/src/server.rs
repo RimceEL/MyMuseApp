@@ -108,6 +108,9 @@ pub async fn start_local_server(
             header::HeaderName::from_static("x-mymuse-mp3-bitrate"),
             header::HeaderName::from_static("x-mymuse-mode"),
             header::HeaderName::from_static("x-mymuse-codec-mime"),
+            header::HeaderName::from_static("x-mymuse-pcm-rate"),
+            header::HeaderName::from_static("x-mymuse-pcm-channels"),
+            header::HeaderName::from_static("x-mymuse-duration"),
             header::HeaderName::from_static("x-mymuse-seekable"),
             header::HeaderName::from_static("x-mymuse-seek-start"),
             header::HeaderName::from_static("x-mymuse-seek-applied"),
@@ -698,6 +701,8 @@ struct TrackQuery {
     duration: Option<u64>,
     reload: Option<u8>,
     mse: Option<u8>,
+    pcm: Option<u8>,
+    sr: Option<u32>,
     seek: Option<u64>,
 }
 
@@ -878,6 +883,8 @@ async fn stream_handler(
             &hint,
             force_reload,
             params.mse == Some(1),
+            params.pcm == Some(1),
+            params.sr,
             params.seek.unwrap_or(0),
         )
         .await

@@ -1851,7 +1851,7 @@ function createTrackRow(track) {
   row.innerHTML = `
     <div class="track-thumb-wrap">
       <img src="${escapeHtml(thumbSrc)}" alt="" loading="lazy">
-      <div class="track-play-overlay">${isPlayingThis && !engine.audio.paused ? '❚❚' : '▶'}</div>
+      <div class="track-play-overlay">${isPlayingThis && !engine.isPaused() ? '❚❚' : '▶'}</div>
     </div>
     <div class="track-meta">
       <p class="track-title">${escapeHtml(track.title)}</p>
@@ -2507,14 +2507,14 @@ async function restartCurrentTrack({ forceReload = false } = {}) {
   const track = getCurrentTrack();
   if (!track) return;
 
-  const currentSec = engine._deferredUrl ? engine.pendingSeek : (engine.audio.currentTime || 0);
+  const currentSec = engine._deferredUrl ? engine.pendingSeek : engine.getCurrentTime();
   const formatChanged = loadedStreamFormat !== (store.prefs.streamFormat || 'aac');
   const needsElementReload =
     forceReload ||
     formatChanged ||
     engine.hasError() ||
     !engine.isLoaded() ||
-    engine.audio.readyState < 1 ||
+    engine.getReadyState() < 1 ||
     currentSec <= 1.5;
 
   store.lastPosition = 0;
@@ -2695,12 +2695,12 @@ function prefetchUpcoming() {
 }
 
 function maybePrefetchUpcoming() {
-  if (engine.audio.paused || engine.audio.readyState < 2) return;
+  if (engine.isPaused() || engine.getReadyState() < 2) return;
   if (prefetchedPlaybackSeq === playbackSeq || prefetchSettleTimer) return;
   const targetSeq = playbackSeq;
   prefetchSettleTimer = setTimeout(() => {
     prefetchSettleTimer = null;
-    if (playbackSeq !== targetSeq || engine.audio.paused || engine.audio.readyState < 2) return;
+    if (playbackSeq !== targetSeq || engine.isPaused() || engine.getReadyState() < 2) return;
     prefetchedPlaybackSeq = targetSeq;
     prefetchUpcoming();
   }, 2000);
@@ -2712,7 +2712,7 @@ async function playNext(isAuto = false, { isErrorSkip = false } = {}) {
   const mySeq = playbackSeq;
   if (!isAuto) {
     const current = getCurrentTrack();
-    const played = engine.audio.currentTime || 0;
+    const played = engine.getCurrentTime();
     if (current && played > 1 && played < 20) {
       recordSkip(current.id);
     }
@@ -2781,7 +2781,7 @@ async function playNext(isAuto = false, { isErrorSkip = false } = {}) {
 
 async function playPrev() {
   if (store.queue.length === 0) return;
-  if ((engine.audio.currentTime || 0) > 3) {
+  if (engine.getCurrentTime() > 3) {
     engine.seekTo(0);
     return;
   }
@@ -2908,7 +2908,7 @@ function renderQueue({ force = false } = {}) {
 
     item.querySelector('.q-remove').addEventListener('click', (e) => {
       e.stopPropagation();
-      const wasPlaying = !engine.audio.paused;
+      const wasPlaying = !engine.isPaused();
       store.queue.splice(idx, 1);
       if (store.queue.length === 0) {
         store.currentIndex = -1;
@@ -2988,7 +2988,7 @@ function highlightPlayingRows() {
     row.classList.toggle('is-playing', Boolean(active));
     const overlay = row.querySelector('.track-play-overlay');
     if (overlay) {
-      overlay.textContent = active && !engine.audio.paused ? '❚❚' : '▶';
+      overlay.textContent = active && !engine.isPaused() ? '❚❚' : '▶';
     }
   });
 }
@@ -3618,13 +3618,13 @@ function bindEvents() {
 
   engine.addEventListener('loading', () => updatePlayStateIcons(true, true));
   engine.addEventListener('buffering', () => updatePlayStateIcons(true, false));
-  engine.addEventListener('seeking', () => updatePlayStateIcons(true, engine.audio.paused));
+  engine.addEventListener('seeking', () => updatePlayStateIcons(true, engine.isPaused()));
   engine.addEventListener('seeked', () => {
-    updatePlayStateIcons(false, engine.audio.paused);
-    store.lastPosition = Math.floor(engine.audio.currentTime || 0);
+    updatePlayStateIcons(false, engine.isPaused());
+    store.lastPosition = Math.floor(engine.getCurrentTime());
     persistState();
   });
-  engine.addEventListener('ready', () => updatePlayStateIcons(false, engine.audio.paused));
+  engine.addEventListener('ready', () => updatePlayStateIcons(false, engine.isPaused()));
   engine.addEventListener('playing', () => {
     consecutiveErrors = 0;
     updatePlayStateIcons(false, false);
@@ -3639,7 +3639,7 @@ function bindEvents() {
     highlightPlayingRows();
     visualizer.stop();
     if (!engine._deferredUrl) {
-      store.lastPosition = Math.floor(engine.audio.currentTime || 0);
+      store.lastPosition = Math.floor(engine.getCurrentTime());
       persistState();
     }
   });
@@ -3654,7 +3654,7 @@ function bindEvents() {
     }
   });
   engine.addEventListener('time', (e) => {
-    if (visualizer.visible && visualizer.enabled && !visualizer.rafId && !engine.audio.paused) {
+    if (visualizer.visible && visualizer.enabled && !visualizer.rafId && !engine.isPaused()) {
       visualizer.start();
     }
     if (isSeekingDrag) return;
@@ -4162,8 +4162,8 @@ function bindEvents() {
     showToast(t('toastFormatUpdated'));
     const cur = getCurrentTrack();
     if (cur && !engine._deferredUrl) {
-      const pos = Math.floor(engine.audio.currentTime || 0);
-      const wasPlaying = !engine.audio.paused;
+      const pos = Math.floor(engine.getCurrentTime());
+      const wasPlaying = !engine.isPaused();
       startCurrentQueueTrack(wasPlaying, pos);
     }
   });

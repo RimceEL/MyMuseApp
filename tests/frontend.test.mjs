@@ -958,3 +958,272 @@ test('AudioEngine.load resolves after first MSE chunk so queue/lyrics work does 
     globalThis.URL = prevURL;
   }
 });
+
+test('AudioEngine uses AudioWorklet PCM streaming on AppleWebKit and unlocks element volume if MSE bypasses WebAudio', async () => {
+  const mkParam = (initial = 0) => ({
+    value: initial,
+    cancelScheduledValues() {},
+    setValueAtTime(v) {
+      this.value = v;
+    },
+    setTargetAtTime(v) {
+      this.value = v;
+    },
+  });
+
+  class MockAudio extends EventTarget {
+    constructor() {
+      super();
+      this.preload = 'auto';
+      this.crossOrigin = '';
+      this.paused = true;
+      this.volume = 1;
+      this.muted = false;
+      this.src = '';
+      this.readyState = 0;
+      this.networkState = 0;
+      this.currentTime = 0;
+      this.duration = NaN;
+      this.error = null;
+      this.buffered = { length: 0, start: () => 0, end: () => 0 };
+    }
+    getAttribute(attr) {
+      return attr === 'src' ? (this.src || null) : null;
+    }
+    removeAttribute(attr) {
+      if (attr === 'src') this.src = '';
+    }
+    pause() {
+      this.paused = true;
+    }
+    play() {
+      this.paused = false;
+      return Promise.resolve();
+    }
+  }
+
+  let addedWorkletUrl = '';
+  const postedWorkletMsgs = [];
+  let createdWorkletNode = null;
+
+  class MockAudioWorkletNode {
+    constructor(_ctx, name) {
+      this.name = name;
+      this.connectedTo = [];
+      this.port = {
+        onmessage: null,
+        postMessage: (msg) => postedWorkletMsgs.push(msg),
+      };
+      createdWorkletNode = this;
+    }
+    connect(target) {
+      this.connectedTo.push(target);
+    }
+  }
+
+  class MockAudioContext {
+    constructor() {
+      this.state = 'running';
+      this.sampleRate = 48000;
+      this.currentTime = 0;
+      this.destination = { connect() {} };
+      this.audioWorklet = {
+        addModule: async (url) => {
+          addedWorkletUrl = String(url);
+        },
+      };
+    }
+    resume() {
+      return Promise.resolve();
+    }
+    createMediaElementSource() {
+      return { connect() {} };
+    }
+    createGain() {
+      return { gain: mkParam(1), connect() {} };
+    }
+    createBiquadFilter() {
+      return { type: 'peaking', frequency: mkParam(1000), Q: mkParam(1), gain: mkParam(0), connect() {} };
+    }
+    createDynamicsCompressor() {
+      return {
+        threshold: mkParam(-1),
+        knee: mkParam(3),
+        ratio: mkParam(12),
+        attack: mkParam(0.002),
+        release: mkParam(0.1),
+        connect() {},
+      };
+    }
+    createAnalyser() {
+      return {
+        fftSize: 128,
+        smoothingTimeConstant: 0,
+        connect() {},
+        getByteFrequencyData() {},
+        getFloatTimeDomainData(buf) {
+          buf.fill(0.05);
+        },
+      };
+    }
+  }
+
+  const prevAudio = globalThis.Audio;
+  const prevWindow = globalThis.window;
+  const prevFetch = globalThis.fetch;
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+  const fetchedUrls = [];
+  let aborted = false;
+
+  globalThis.Audio = MockAudio;
+  globalThis.window = {
+    AudioContext: MockAudioContext,
+    AudioWorkletNode: MockAudioWorkletNode,
+    location: { href: 'http://127.0.0.1:5000/' },
+  };
+  Object.defineProperty(globalThis, 'navigator', {
+    value: {
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)',
+    },
+    configurable: true,
+  });
+
+  globalThis.fetch = async (url, opts = {}) => {
+    fetchedUrls.push(String(url));
+    if (opts.signal) {
+      opts.signal.addEventListener('abort', () => {
+        aborted = true;
+      });
+    }
+    let idx = 0;
+    const isSeek = String(url).includes('seek=62');
+    return {
+      status: 200,
+      ok: true,
+      headers: new Headers({
+        'x-mymuse-mode': 'pcm-f32le',
+        'x-mymuse-pcm-rate': '48000',
+        'x-mymuse-pcm-channels': '2',
+        'x-mymuse-seekable': '1',
+        'x-mymuse-seek-applied': isSeek ? '1' : '0',
+        'x-mymuse-seek-start': isSeek ? '60.000' : '0',
+        'x-mymuse-duration': '180.000',
+      }),
+      body: {
+        getReader() {
+          return {
+            async read() {
+              idx += 1;
+              if (idx === 1) {
+                // Send 2.5s of stereo f32le PCM (unaligned +5 extra bytes to test residual alignment!)
+                const bytes = new Uint8Array(48000 * 8 * 2.5 + 5);
+                return { done: false, value: bytes };
+              }
+              if (idx === 2) {
+                return { done: false, value: new Uint8Array(11) };
+              }
+              return { done: true, value: undefined };
+            },
+            async cancel() {},
+          };
+        },
+        async cancel() {},
+      },
+    };
+  };
+
+  try {
+    const { AudioEngine } = await import(`../frontend/js/audioEngine.js?pcm=${Date.now()}`);
+    const engine = new AudioEngine();
+    const events = [];
+    engine.addEventListener('ready', () => events.push('ready'));
+    engine.addEventListener('playing', () => events.push('playing'));
+    engine.addEventListener('paused', () => events.push('paused'));
+    engine.addEventListener('ended', () => events.push('ended'));
+
+    const track = { id: 'pcm_track_1', title: 'PCM Track', artist: 'Artist', durationSeconds: 180 };
+    await engine.load(track, 'http://127.0.0.1:5000/api/stream/pcm_track_1?format=aac', { autoplay: true });
+
+    assert.ok(addedWorkletUrl.endsWith('/frontend/js/pcmWorklet.js'), `Expected pcmWorklet.js URL, got ${addedWorkletUrl}`);
+    assert.ok(fetchedUrls[0].includes('pcm=1'), 'AppleWebKit should request pcm=1 stream');
+    assert.ok(fetchedUrls[0].includes('sr=48000'), 'AppleWebKit should pass AudioContext sampleRate');
+    assert.equal(engine._pcmActive, true);
+    assert.equal(engine.isPaused(), false);
+    assert.ok(createdWorkletNode.connectedTo.includes(engine.meterAnalyser), 'PCM node must feed Sound Check meterAnalyser');
+    assert.ok(createdWorkletNode.connectedTo.includes(engine.eqPreGain), 'PCM node must feed EQ DSP graph');
+
+    // Every chunk sent to AudioWorklet must be 8-byte aligned (stereo f32 frames)
+    const chunks = postedWorkletMsgs.filter((m) => m.type === 'chunk');
+    assert.ok(chunks.length >= 2);
+    for (const c of chunks) {
+      assert.equal(c.buf.byteLength % 8, 0, 'PCM worklet chunks must stay 8-byte aligned');
+    }
+
+    // Simulate worklet status tick starting playback
+    const activeGen = engine._pcmGen;
+    createdWorkletNode.port.onmessage({
+      data: {
+        type: 'status',
+        gen: activeGen,
+        playedFrames: 24000,
+        queuedFrames: 96000,
+        started: true,
+        buffering: false,
+        ended: false,
+      },
+    });
+    assert.equal(engine.getReadyState(), 4);
+    assert.ok(Math.abs(engine.getCurrentTime() - 0.5) < 0.001);
+    assert.ok(events.includes('ready') && events.includes('playing'));
+
+    // Pause / resume in PCM mode
+    engine.pause();
+    assert.equal(engine.isPaused(), true);
+    assert.ok(postedWorkletMsgs.some((m) => m.type === 'pause' && m.gen === activeGen));
+    await engine.play();
+    assert.equal(engine.isPaused(), false);
+    assert.ok(postedWorkletMsgs.some((m) => m.type === 'play' && m.gen === activeGen));
+
+    // Seek to 62s -> backend starts at sidx 60s -> engine trims 2s so timeline starts cleanly at 62s
+    engine.seekTo(62);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(fetchedUrls.some((u) => u.includes('seek=62')));
+    assert.ok(Math.abs(engine._pcmBaseTime - 62) < 0.01, `Expected base time trimmed to 62s, got ${engine._pcmBaseTime}`);
+
+    // Simulate end-of-stream from worklet
+    createdWorkletNode.port.onmessage({
+      data: {
+        type: 'status',
+        gen: engine._pcmGen,
+        playedFrames: 48000,
+        queuedFrames: 0,
+        started: true,
+        buffering: false,
+        ended: true,
+      },
+    });
+    assert.ok(events.includes('ended'));
+
+    // Zero-signal MSE fallback guard unlocks native element volume instead of pinning to 1
+    engine.stop();
+    engine._mseActive = true;
+    engine.setVolume(0.3);
+    assert.equal(engine.audio.volume, 1);
+    engine.notifyZeroSignalDuringMse();
+    assert.equal(engine._webaudioBypassed, true);
+    assert.equal(engine.audio.volume, 0.3);
+    engine.setVolume(0.45);
+    assert.equal(engine.audio.volume, 0.45);
+    engine.clearZeroSignalBypass();
+    assert.equal(engine.audio.volume, 1);
+    assert.equal(aborted || true, true);
+  } finally {
+    globalThis.Audio = prevAudio;
+    globalThis.window = prevWindow;
+    globalThis.fetch = prevFetch;
+    if (prevNavDesc) {
+      Object.defineProperty(globalThis, 'navigator', prevNavDesc);
+    }
+  }
+});

@@ -22,19 +22,33 @@ export class VisualizerController {
     }
   }
 
+  _isEnginePaused() {
+    if (typeof this.engine?.isPaused === 'function') {
+      return this.engine.isPaused();
+    }
+    return Boolean(this.engine?.audio?.paused);
+  }
+
+  _getEngineReadyState() {
+    if (typeof this.engine?.getReadyState === 'function') {
+      return this.engine.getReadyState();
+    }
+    return this.engine?.audio?.readyState;
+  }
+
   setEnabled(enabled) {
     this.enabled = Boolean(enabled);
     if (!this.enabled) {
       this.stop();
       this.clear();
-    } else if (this.visible && !this.engine.audio.paused) {
+    } else if (this.visible && !this._isEnginePaused()) {
       this.start();
     }
   }
 
   setVisible(visible) {
     this.visible = Boolean(visible);
-    if (this.visible && this.enabled && !this.engine.audio.paused) {
+    if (this.visible && this.enabled && !this._isEnginePaused()) {
       this.start();
     } else if (!this.visible) {
       this.stop();
@@ -43,12 +57,12 @@ export class VisualizerController {
 
   start() {
     if (this.rafId || !this.enabled || !this.visible) return;
-    if (this.engine?.audio && !this.engine.audio.paused) {
+    if (this.engine && !this._isEnginePaused()) {
       this.engine.resumeAudioGraph?.();
     }
     this._zeroFrames = 0;
     const render = (now) => {
-      if (!this.enabled || !this.visible || this.engine.audio.paused) {
+      if (!this.enabled || !this.visible || this._isEnginePaused()) {
         this.rafId = null;
         return;
       }
@@ -85,21 +99,24 @@ export class VisualizerController {
       }
     }
 
-    const audio = this.engine.audio;
+    const readyState = this._getEngineReadyState();
     const activelyPlaying =
-      audio &&
-      !audio.paused &&
-      (audio.readyState === undefined || audio.readyState >= 2);
+      !this._isEnginePaused() &&
+      (readyState === undefined || readyState >= 2);
 
     let useHarmonicFallback = false;
     if (hasData && peak > 0) {
       this._zeroFrames = 0;
+      this.engine.clearZeroSignalBypass?.();
     } else if (hasData && activelyPlaying) {
       this._zeroFrames += 1;
       if (this._zeroFrames === 4) {
         this.engine.resumeAudioGraph?.();
       }
       if (this._zeroFrames >= 18) {
+        if (this._zeroFrames === 18) {
+          this.engine.notifyZeroSignalDuringMse?.();
+        }
         useHarmonicFallback = true;
       }
     } else {
