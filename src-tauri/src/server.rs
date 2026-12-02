@@ -114,6 +114,7 @@ pub async fn start_local_server(
             header::HeaderName::from_static("x-mymuse-seekable"),
             header::HeaderName::from_static("x-mymuse-seek-start"),
             header::HeaderName::from_static("x-mymuse-seek-applied"),
+            header::HeaderName::from_static("x-mymuse-source"),
         ]);
 
     let app = Router::new()
@@ -749,6 +750,7 @@ async fn track_info_handler(
             "id": resolved.original_id,
             "resolvedId": resolved.resolved_id,
             "usedFallback": resolved.used_fallback,
+            "source": resolved.client_used,
             "title": resolved.title,
             "artist": resolved.artist,
             "duration": resolved.duration,

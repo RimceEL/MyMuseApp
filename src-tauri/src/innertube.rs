@@ -3489,6 +3489,38 @@ impl InnertubeClient {
         })
     }
 
+    pub async fn search_fallback_candidates_raw(
+        &self,
+        original_id: &str,
+        query: &str,
+    ) -> Vec<Track> {
+        let q = query.trim();
+        if q.is_empty() {
+            return vec![];
+        }
+
+        let (song_res, ytm_res, yt_res) = tokio::join!(
+            self.ytmusic_search_shelf(q, PARAM_MUSIC_SONG, "song"),
+            self.ytmusic_search_shelf(q, PARAM_MUSIC_VIDEO, "video"),
+            self.ytweb_search_videos(q)
+        );
+
+        let mut candidates = Vec::new();
+        let mut seen = HashSet::new();
+        seen.insert(original_id.to_string());
+
+        for res in [song_res, ytm_res, yt_res] {
+            if let Ok((items, _)) = res {
+                for t in items {
+                    if seen.insert(t.id.clone()) {
+                        candidates.push(t);
+                    }
+                }
+            }
+        }
+        candidates
+    }
+
     pub async fn find_fallback_candidates(
         &self,
         original_id: &str,
@@ -3501,28 +3533,7 @@ impl InnertubeClient {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
-        if query.is_empty() {
-            return vec![];
-        }
-
-        let (ytm_res, yt_res) = tokio::join!(
-            self.ytmusic_search_shelf(&query, PARAM_MUSIC_VIDEO, "video"),
-            self.ytweb_search_videos(&query)
-        );
-
-        let mut candidates = Vec::new();
-        let mut seen = HashSet::new();
-        seen.insert(original_id.to_string());
-
-        for res in [ytm_res, yt_res] {
-            if let Ok((items, _)) = res {
-                for t in items {
-                    if seen.insert(t.id.clone()) {
-                        candidates.push(t);
-                    }
-                }
-            }
-        }
+        let mut candidates = self.search_fallback_candidates_raw(original_id, &query).await;
 
         if let Some(target) = hint.duration_seconds.filter(|&d| d > 0) {
             candidates.sort_by_key(|t| {
@@ -4014,6 +4025,8 @@ impl InnertubeClient {
             http_headers: headers,
             is_drc: false,
             hls_segments: seg_urls,
+            hls_init_url: None,
+            hls_is_fmp4: false,
         };
 
         let (title, artist, duration, thumbnail) = extract_player_video_details(json, video_id);
@@ -4173,6 +4186,8 @@ pub fn parse_player_adaptive_formats(
             http_headers: headers.clone(),
             is_drc,
             hls_segments: Vec::new(),
+            hls_init_url: None,
+            hls_is_fmp4: false,
         });
     }
 

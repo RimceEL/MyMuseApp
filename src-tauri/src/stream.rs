@@ -4,6 +4,9 @@ use crate::config::{
     MAX_M4A_REMUX_BYTES, PREFETCH_CONCURRENCY, PROGRESSIVE_CACHE_THRESHOLD_BYTES,
 };
 use crate::innertube::{InnertubeClient, TrackHint};
+use crate::sources::{
+    parse_hls_playlist_text, prepare_track_query, score_and_verify_match, ExternalSourceResolver,
+};
 use crate::updater::SidecarManager;
 use crate::ytdlp::{AudioFormatInfo, ExtractErrorKind, ExtractedMedia, YtdlpRunner};
 use axum::body::Body;
@@ -35,6 +38,10 @@ pub struct HlsInfo {
     pub cache_filename: String,
     #[serde(skip_serializing)]
     pub seg_urls: Vec<String>,
+    #[serde(skip_serializing)]
+    pub init_url: Option<String>,
+    #[serde(skip_serializing)]
+    pub is_fmp4: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -347,6 +354,7 @@ pub struct StreamPipeline {
     sidecars: Arc<SidecarManager>,
     ytdlp: Arc<YtdlpRunner>,
     innertube: Arc<InnertubeClient>,
+    external_sources: Arc<ExternalSourceResolver>,
     http: Client,
     pub audio_disk_cache: Arc<DiskLRUCache>,
     resolved_cache: TTLCache<ResolvedAudio>,
@@ -394,12 +402,14 @@ impl StreamPipeline {
         ));
         let (foreground_epoch_tx, _) = watch::channel(0u64);
         let (prefetch_epoch_tx, _) = watch::channel(0u64);
+        let external_sources = Arc::new(ExternalSourceResolver::new(http.clone()));
 
         Arc::new(Self {
             cfg,
             sidecars,
             ytdlp,
             innertube,
+            external_sources,
             http,
             audio_disk_cache,
             resolved_cache: TTLCache::new(120, DEFAULT_STREAM_TTL),
@@ -419,6 +429,10 @@ impl StreamPipeline {
             foreground_video: StdMutex::new(String::new()),
             telemetry: Arc::new(TelemetryState::default()),
         })
+    }
+
+    pub async fn warm_up_sources(&self) {
+        self.external_sources.warm_up().await;
     }
 
     fn record_foreground_video(&self, video_id: &str, bump_fg: bool) -> u64 {
@@ -711,14 +725,17 @@ impl StreamPipeline {
     ) -> Result<ResolvedAudio, StreamError> {
         if penalize_client {
             self.innertube.mark_client_download_403(&current.client_used);
+            self.external_sources.mark_source_error(&current.client_used);
         }
         if !current.client_used.is_empty() && !failed_clients.contains(&current.client_used) {
             failed_clients.push(current.client_used.clone());
         }
         // Mid-stream 403 (~900KB PO-Token gate) affects both ios and android adaptive URLs:
-        // skip the guaranteed-403 android retry and go straight to yt-dlp without poisoning client health.
+        // skip the guaranteed-403 android retry and go straight to fast external / yt-dlp without poisoning client health.
         let bypass_fast = !penalize_client
             || current.client_used == "ytdlp"
+            || is_external_source(&current.client_used)
+            || current.client_used == "innertube_alt"
             || current.client_used.is_empty();
         let excl: Vec<&str> = failed_clients.iter().map(String::as_str).collect();
         self.resolve_audio_internal(
@@ -805,6 +822,7 @@ impl StreamPipeline {
             .extract_with_fallback(
                 video_id,
                 preferred_codec,
+                format_pref,
                 hint,
                 bypass_fast_extract,
                 excluded_clients,
@@ -825,7 +843,13 @@ impl StreamPipeline {
             0
         };
 
-        let fallback_ext = if primary.acodec.contains("opus") {
+        let fallback_ext = if primary.acodec.contains("flac") {
+            "flac"
+        } else if primary.acodec.contains("pcm") || primary.ext == "wav" {
+            "wav"
+        } else if primary.acodec.contains("mp3") || primary.ext == "mp3" {
+            "mp3"
+        } else if primary.acodec.contains("opus") {
             "webm"
         } else {
             "m4a"
@@ -876,7 +900,13 @@ impl StreamPipeline {
             headers: primary.http_headers,
             available_at_ms,
             expires_at_ms,
-            cache_filename: get_stream_cache_filename(&resolved_id, &primary.format_id, &ext),
+            cache_filename: build_cache_filename(
+                video_id,
+                &resolved_id,
+                &client_used,
+                &primary.format_id,
+                &ext,
+            ),
             hls: hls.map(|h| HlsInfo {
                 format_id: h.format_id.clone(),
                 url: h.url,
@@ -887,8 +917,16 @@ impl StreamPipeline {
                 } else {
                     0
                 },
-                cache_filename: get_stream_cache_filename(&resolved_id, &h.format_id, "m4a"),
+                cache_filename: build_cache_filename(
+                    video_id,
+                    &resolved_id,
+                    &client_used,
+                    &h.format_id,
+                    "m4a",
+                ),
                 seg_urls: h.hls_segments,
+                init_url: h.hls_init_url,
+                is_fmp4: h.hls_is_fmp4,
             }),
             client_used,
         };
@@ -898,10 +936,12 @@ impl StreamPipeline {
         Ok(resolved)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn extract_with_fallback(
         &self,
         video_id: &str,
         preferred_codec: &str,
+        format_pref: &str,
         hint: &TrackHint,
         bypass_fast_extract: bool,
         excluded_clients: &[&str],
@@ -912,7 +952,7 @@ impl StreamPipeline {
             .get(video_id)
             .unwrap_or_else(|| video_id.to_string());
 
-        // Fast pure-Rust Innertube extraction (~180-300ms) for both AAC & Opus
+        // Tier 1: Pure-Rust Innertube extraction (~180-300ms) for both AAC & Opus
         if !bypass_fast_extract {
             if let Some(fast_data) = self
                 .innertube
@@ -932,6 +972,29 @@ impl StreamPipeline {
             return Err(StreamError::not_found("Fast extraction unavailable"));
         }
 
+        // Tier 2: Fast multi-source high-quality & lossless fallbacks (Audius, Archive FLAC,
+        // SoundCloud, Pure-Rust InnerTube Alt-Track, Bandcamp) prioritized before slow yt-dlp.
+        if let Some((ext_data, ext_resolved_id)) = self
+            .external_sources
+            .resolve_best_fast_fallback(
+                &self.innertube,
+                video_id,
+                preferred_codec,
+                format_pref,
+                hint,
+                excluded_clients,
+            )
+            .await
+        {
+            if ext_data.client_used == "innertube_alt" && ext_resolved_id != video_id {
+                self.fallback_id_map
+                    .set(video_id.to_string(), ext_resolved_id.clone());
+            }
+            self.telemetry.fallbacks_used.fetch_add(1, Ordering::Relaxed);
+            return Ok((ext_data, ext_resolved_id, true));
+        }
+
+        // Tier 3: Last-resort yt-dlp extraction + strict YouTube fallback candidates
         match self.ytdlp.extract(&mapped_id).await {
             Ok(data) => {
                 let resolved_id = if data.id.is_empty() {
@@ -955,10 +1018,31 @@ impl StreamPipeline {
                     }
                 }
 
-                let candidates = self
+                let raw_candidates = self
                     .innertube
                     .find_fallback_candidates(video_id, &search_hint)
                     .await;
+                let parsed_q = prepare_track_query(&search_hint);
+                let mut candidates = raw_candidates.clone();
+                if !parsed_q.title_tokens.is_empty() {
+                    let strict: Vec<_> = raw_candidates
+                        .into_iter()
+                        .filter(|t| {
+                            score_and_verify_match(
+                                &parsed_q,
+                                &t.title,
+                                &t.artist,
+                                "",
+                                t.duration_seconds,
+                                true,
+                            )
+                            .is_some()
+                        })
+                        .collect();
+                    if !strict.is_empty() {
+                        candidates = strict;
+                    }
+                }
                 for candidate in candidates {
                     if let Ok(data) = self.ytdlp.extract(&candidate.id).await {
                         self.fallback_id_map
@@ -1003,7 +1087,20 @@ impl StreamPipeline {
             (format!("{resolved_id}_233.m4a"), "audio/mp4", "aac", 48u64),
         ];
 
-        let ordered: Vec<&(String, &str, &str, u64)> = match format_pref {
+        let ext_high = [
+            (format!("{video_id}_ext_audius_lossless_flac.flac"), "audio/flac", "flac", 1000u64),
+            (format!("{video_id}_ext_audius_lossless_wav.wav"), "audio/wav", "pcm_s16le", 1411u64),
+            (format!("{video_id}_ext_archive_flac.flac"), "audio/flac", "flac", 950u64),
+            (format!("{video_id}_ext_audius_mp3_320.mp3"), "audio/mpeg", "mp3", 320u64),
+        ];
+        let ext_fast = [
+            (format!("{video_id}_ext_soundcloud_aac_160k.m4a"), "audio/mp4", "mp4a.40.2", 160u64),
+            (format!("{video_id}_ext_soundcloud_mp3.mp3"), "audio/mpeg", "mp3", 128u64),
+            (format!("{video_id}_ext_bandcamp_mp3_128.mp3"), "audio/mpeg", "mp3", 128u64),
+            (format!("{video_id}_ext_soundcloud_aac_96k.m4a"), "audio/mp4", "mp4a.40.2", 96u64),
+        ];
+
+        let yt_ordered: Vec<&(String, &str, &str, u64)> = match format_pref {
             "opus" => opus_candidates.iter().collect(),
             "aac" => aac_candidates.iter().collect(),
             _ if preferred_codec == "aac" => {
@@ -1012,9 +1109,29 @@ impl StreamPipeline {
             _ => opus_candidates.iter().chain(aac_candidates.iter()).collect(),
         };
 
+        let ordered: Vec<&(String, &str, &str, u64)> = if format_pref == "turbo" {
+            yt_ordered
+                .into_iter()
+                .chain(ext_fast.iter())
+                .chain(ext_high.iter())
+                .collect()
+        } else {
+            yt_ordered
+                .into_iter()
+                .chain(ext_high.iter())
+                .chain(ext_fast.iter())
+                .collect()
+        };
+
+        let fallback_resolved = format!("ext_{video_id}");
         for (filename, mime, acodec, abr) in ordered {
             let path = self.audio_disk_cache.file_path(filename);
-            if let Some(meta) = self.inspect_verified_disk_file(&path, mime, acodec, *abr, &resolved_id) {
+            let rid = if filename.contains("_ext_") {
+                fallback_resolved.as_str()
+            } else {
+                resolved_id.as_str()
+            };
+            if let Some(meta) = self.inspect_verified_disk_file(&path, mime, acodec, *abr, rid) {
                 return Some(meta);
             }
         }
@@ -1151,7 +1268,7 @@ impl StreamPipeline {
         if !force_reload {
             if let Some(hit) = self.find_disk_cached_by_video_id(video_id, preferred_codec, format_pref)
             {
-                if pcm_mode && *method == Method::GET && hit.mime_type.contains("webm") {
+                if pcm_mode && *method == Method::GET && cached_needs_pcm(&hit.mime_type) {
                     if let Some(ref ff) = self.sidecars.binaries.read().await.ffmpeg_path.clone() {
                         if let Ok(resp) = self
                             .stream_cached_file_pcm(
@@ -1183,14 +1300,14 @@ impl StreamPipeline {
             }
         }
 
-        // 2. Resolve audio metadata & stream URLs (fast Innertube or yt-dlp)
+        // 2. Resolve audio metadata & stream URLs (fast Innertube -> fast external -> yt-dlp)
         let resolved = self
             .resolve_audio(video_id, preferred_codec, format_pref, hint, force_reload)
             .await?;
 
         if !force_reload {
             if let Some(hit) = self.find_existing_cached_file(&resolved, format_pref) {
-                if pcm_mode && *method == Method::GET && hit.mime_type.contains("webm") {
+                if pcm_mode && *method == Method::GET && cached_needs_pcm(&hit.mime_type) {
                     if let Some(ref ff) = self.sidecars.binaries.read().await.ffmpeg_path.clone() {
                         if let Ok(resp) = self
                             .stream_cached_file_pcm(
@@ -1260,17 +1377,18 @@ impl StreamPipeline {
                     .await;
             }
 
-            if !use_fast_hls && resolved.ext == "webm" {
+            if !use_fast_hls && is_pipe_decodable_ext(&resolved.ext) {
                 if let LiveStreamMode::Pcm { sample_rate } = live_mode {
                     if let Some(ref ff) = ffmpeg_path {
                         if let Ok(resp) = self
-                            .stream_upstream_webm_pcm(
+                            .stream_upstream_audio_pcm(
                                 &resolved,
                                 ff,
                                 video_id,
                                 preferred_codec,
                                 format_pref,
                                 hint,
+                                seek_seconds,
                                 sample_rate,
                                 fg_epoch,
                             )
@@ -1564,6 +1682,9 @@ impl StreamPipeline {
             &format!("{} {}kbps", active.acodec, active.abr),
         );
         set_custom_header(&mut headers, "x-mymuse-resolved-id", &active.resolved_id);
+        if !active.client_used.is_empty() {
+            set_custom_header(&mut headers, "x-mymuse-source", &active.client_used);
+        }
 
         let cr_hdr = upstream.headers().get(header::CONTENT_RANGE).cloned();
         if let Some(ref cr) = cr_hdr {
@@ -2601,7 +2722,7 @@ impl StreamPipeline {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn stream_upstream_webm_pcm(
+    async fn stream_upstream_audio_pcm(
         self: &Arc<Self>,
         resolved: &ResolvedAudio,
         ffmpeg_path: &Path,
@@ -2609,6 +2730,7 @@ impl StreamPipeline {
         preferred_codec: &str,
         format_pref: &str,
         hint: &TrackHint,
+        seek_seconds: u64,
         sample_rate: u32,
         fg_epoch: u64,
     ) -> Result<Response, String> {
@@ -2633,17 +2755,65 @@ impl StreamPipeline {
                 .map_err(|e| e.message)?;
         }
         if !upstream.status().is_success() {
-            return Err(format!("Upstream WebM HTTP {}", upstream.status()));
+            return Err(format!(
+                "Upstream {} HTTP {}",
+                active.ext.to_ascii_uppercase(),
+                upstream.status()
+            ));
         }
 
+        let in_fmt = ffmpeg_input_format_for_ext(&active.ext);
+        let final_url = upstream.url().to_string();
+        let accepts_ranges = upstream
+            .headers()
+            .get(header::ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
         let sr_str = sample_rate.to_string();
-        let (child, stdin_opt, stdout) = spawn_ffmpeg_pipe(
-            ffmpeg_path,
-            &["-f", "webm", "-i", "pipe:0"],
-            &["-vn", "-f", "f32le", "-ac", "2", "-ar", &sr_str, "pipe:1"],
-            true,
-        )?;
-        let mut stdin = stdin_opt.ok_or_else(|| "ffmpeg stdin missing".to_string())?;
+        let seek_str = seek_seconds.to_string();
+
+        // For large files (>8MB e.g. Archive FLAC / Audius WAV), let FFmpeg HTTP Range-seek directly
+        let use_http_seek = seek_seconds > 0
+            && accepts_ranges
+            && active.ext != "webm"
+            && active.headers.is_empty()
+            && !final_url.is_empty()
+            && active.total_size > 8 * 1024 * 1024;
+
+        let mut upstream_opt = Some(upstream);
+        let (child, stdin_opt, stdout) = if use_http_seek {
+            upstream_opt.take();
+            spawn_ffmpeg_pipe(
+                ffmpeg_path,
+                &[
+                    "-ss",
+                    &seek_str,
+                    "-reconnect",
+                    "1",
+                    "-reconnect_streamed",
+                    "1",
+                    "-f",
+                    in_fmt,
+                    "-i",
+                    &final_url,
+                ],
+                &["-vn", "-f", "f32le", "-ac", "2", "-ar", &sr_str, "pipe:1"],
+                false,
+            )?
+        } else {
+            let mut out_args: Vec<&str> = Vec::with_capacity(9);
+            if seek_seconds > 0 {
+                out_args.push("-ss");
+                out_args.push(&seek_str);
+            }
+            out_args.extend_from_slice(&["-vn", "-f", "f32le", "-ac", "2", "-ar", &sr_str, "pipe:1"]);
+            spawn_ffmpeg_pipe(
+                ffmpeg_path,
+                &["-f", in_fmt, "-i", "pipe:0"],
+                &out_args,
+                true,
+            )?
+        };
 
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(12);
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -2661,46 +2831,48 @@ impl StreamPipeline {
         );
         spawn_ffmpeg_stdout_reader(child, stdout, tx.clone(), out_cancel, cancelled.clone());
 
-        let mut feed_cancel = CancelSignal::combined(
-            Some(cancelled),
-            Some(cancel_rx),
-            Some((self.foreground_epoch_tx.subscribe(), fg_epoch)),
-        );
-        tokio::spawn(async move {
-            use futures::StreamExt;
-            let mut bs = upstream.bytes_stream();
-            while !feed_cancel.is_cancelled() {
-                let next_item = tokio::select! {
-                    biased;
-                    _ = feed_cancel.cancelled() => break,
-                    item = bs.next() => item,
-                };
-                match next_item {
-                    Some(Ok(chunk)) if !chunk.is_empty() => {
-                        let write_ok = tokio::select! {
-                            biased;
-                            _ = feed_cancel.cancelled() => false,
-                            res = stdin.write_all(&chunk) => res.is_ok(),
-                        };
-                        if !write_ok {
+        if let (Some(mut stdin), Some(upstream)) = (stdin_opt, upstream_opt.take()) {
+            let mut feed_cancel = CancelSignal::combined(
+                Some(cancelled),
+                Some(cancel_rx),
+                Some((self.foreground_epoch_tx.subscribe(), fg_epoch)),
+            );
+            tokio::spawn(async move {
+                use futures::StreamExt;
+                let mut bs = upstream.bytes_stream();
+                while !feed_cancel.is_cancelled() {
+                    let next_item = tokio::select! {
+                        biased;
+                        _ = feed_cancel.cancelled() => break,
+                        item = bs.next() => item,
+                    };
+                    match next_item {
+                        Some(Ok(chunk)) if !chunk.is_empty() => {
+                            let write_ok = tokio::select! {
+                                biased;
+                                _ = feed_cancel.cancelled() => false,
+                                res = stdin.write_all(&chunk) => res.is_ok(),
+                            };
+                            if !write_ok {
+                                break;
+                            }
+                        }
+                        Some(Ok(_)) => continue,
+                        Some(Err(e)) => {
+                            if !feed_cancel.is_cancelled() {
+                                let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                            }
                             break;
                         }
+                        None => break,
                     }
-                    Some(Ok(_)) => continue,
-                    Some(Err(e)) => {
-                        if !feed_cancel.is_cancelled() {
-                            let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
-                        }
-                        break;
-                    }
-                    None => break,
                 }
-            }
-        });
+            });
+        }
 
         let mut init_cancel =
             CancelSignal::from_epoch_rx(self.foreground_epoch_tx.subscribe(), fg_epoch);
-        let first_chunk = match recv_first_live_chunk(&mut rx, &mut init_cancel, "WebM PCM").await {
+        let first_chunk = match recv_first_live_chunk(&mut rx, &mut init_cancel, "Audio PCM").await {
             Ok(c) => c,
             Err(e) => {
                 drop(cancel_guard);
@@ -2708,25 +2880,41 @@ impl StreamPipeline {
             }
         };
 
+        let pipeline_label = format!("pcm-stream-{}", sanitize_token(&active.ext, "audio"));
         let mut headers = HeaderMap::new();
         set_pcm_response_headers(
             &mut headers,
             sample_rate,
-            "pcm-stream-webm",
+            &pipeline_label,
             active.duration as f64,
         );
-        set_custom_header(&mut headers, "x-mymuse-seek-applied", "0");
+        set_custom_header(&mut headers, "x-mymuse-seekable", "1");
+        set_custom_header(
+            &mut headers,
+            "x-mymuse-seek-applied",
+            if seek_seconds > 0 { "1" } else { "0" },
+        );
+        if seek_seconds > 0 {
+            set_custom_header(
+                &mut headers,
+                "x-mymuse-seek-start",
+                &format!("{seek_seconds}.000"),
+            );
+        }
         set_custom_header(
             &mut headers,
             "x-mymuse-codec",
             &format!("{} {}kbps", active.acodec, active.abr),
         );
         set_custom_header(&mut headers, "x-mymuse-resolved-id", &active.resolved_id);
+        if !active.client_used.is_empty() {
+            set_custom_header(&mut headers, "x-mymuse-source", &active.client_used);
+        }
 
         self.telemetry.record_stream(
             video_id,
             &active.resolved_id,
-            "pcm-stream-webm",
+            &pipeline_label,
             &active.acodec,
             active.abr,
         );
@@ -2751,58 +2939,28 @@ impl StreamPipeline {
             CancelSignal::from_epoch_rx(self.foreground_epoch_tx.subscribe(), fg_epoch);
         wait_until_ms_cancellable(hls.available_at_ms, Some(&mut init_cancel)).await?;
 
-        let seg_urls: Vec<String> = if !hls.seg_urls.is_empty() {
-            hls.seg_urls.clone()
-        } else {
-            let mut req = self.http.get(&hls.url).timeout(Duration::from_secs(10));
-            for (k, v) in &hls.headers {
-                req = req.header(k, v);
-            }
-            let m3u8_res = tokio::select! {
-                biased;
-                _ = init_cancel.cancelled() => return Err("Download superseded".to_string()),
-                res = req.send() => res.map_err(|e| format!("HLS playlist: {e}"))?,
-            };
-            if !m3u8_res.status().is_success() {
-                return Err(format!("HLS playlist HTTP {}", m3u8_res.status()));
-            }
-            let m3u8_text = tokio::select! {
-                biased;
-                _ = init_cancel.cancelled() => return Err("Download superseded".to_string()),
-                res = m3u8_res.text() => res.map_err(|e| format!("HLS playlist body: {e}"))?,
-            };
-            let base_url = Url::parse(&hls.url).ok();
-            m3u8_text
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                .filter_map(|l| {
-                    if l.starts_with("http://") || l.starts_with("https://") {
-                        Some(l.to_string())
-                    } else {
-                        base_url.as_ref()?.join(l).ok().map(|u| u.to_string())
-                    }
-                })
-                .collect()
-        };
+        let (seg_urls, is_fmp4) =
+            fetch_hls_segments_list(&self.http, &hls, Some(&mut init_cancel), "Download superseded")
+                .await?;
         if seg_urls.is_empty() {
             return Err("HLS playlist empty".to_string());
         }
 
+        let in_fmt = if is_fmp4 { "mp4" } else { "aac" };
         let sr_str;
         let (child, stdin_opt, stdout) = match live_mode {
             LiveStreamMode::Pcm { sample_rate } => {
                 sr_str = sample_rate.to_string();
                 spawn_ffmpeg_pipe(
                     ffmpeg_path,
-                    &["-f", "aac", "-i", "pipe:0"],
+                    &["-f", in_fmt, "-i", "pipe:0"],
                     &["-vn", "-f", "f32le", "-ac", "2", "-ar", &sr_str, "pipe:1"],
                     true,
                 )?
             }
             _ => spawn_ffmpeg_pipe(
                 ffmpeg_path,
-                &["-f", "aac", "-i", "pipe:0"],
+                &["-f", in_fmt, "-i", "pipe:0"],
                 &[
                     "-c:a",
                     "copy",
@@ -3007,6 +3165,9 @@ impl StreamPipeline {
             &format!("aac {}kbps", hls.abr),
         );
         set_custom_header(&mut headers, "x-mymuse-resolved-id", &resolved.resolved_id);
+        if !resolved.client_used.is_empty() {
+            set_custom_header(&mut headers, "x-mymuse-source", &resolved.client_used);
+        }
 
         self.telemetry
             .record_stream(video_id, &resolved.resolved_id, pipeline_label, "aac", hls.abr);
@@ -3034,51 +3195,8 @@ impl StreamPipeline {
             return Err(cancel_err.to_string());
         }
 
-        let seg_urls: Vec<String> = if !hls.seg_urls.is_empty() {
-            hls.seg_urls.clone()
-        } else {
-            let mut req = self.http.get(&hls.url).timeout(Duration::from_secs(10));
-            for (k, v) in &hls.headers {
-                req = req.header(k, v);
-            }
-            let m3u8_res = if let Some(sig) = cancel.as_mut() {
-                tokio::select! {
-                    biased;
-                    _ = sig.cancelled() => return Err(cancel_err.to_string()),
-                    res = req.send() => res.map_err(|e| format!("HLS playlist: {e}"))?,
-                }
-            } else {
-                req.send().await.map_err(|e| format!("HLS playlist: {e}"))?
-            };
-            if !m3u8_res.status().is_success() {
-                return Err(format!("HLS playlist HTTP {}", m3u8_res.status()));
-            }
-            let m3u8_text = if let Some(sig) = cancel.as_mut() {
-                tokio::select! {
-                    biased;
-                    _ = sig.cancelled() => return Err(cancel_err.to_string()),
-                    res = m3u8_res.text() => res.map_err(|e| format!("HLS playlist body: {e}"))?,
-                }
-            } else {
-                m3u8_res
-                    .text()
-                    .await
-                    .map_err(|e| format!("HLS playlist body: {e}"))?
-            };
-            let base_url = Url::parse(&hls.url).ok();
-            m3u8_text
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                .filter_map(|l| {
-                    if l.starts_with("http://") || l.starts_with("https://") {
-                        Some(l.to_string())
-                    } else {
-                        base_url.as_ref()?.join(l).ok().map(|u| u.to_string())
-                    }
-                })
-                .collect()
-        };
+        let (seg_urls, is_fmp4) =
+            fetch_hls_segments_list(&self.http, hls, cancel.as_mut(), cancel_err).await?;
         if seg_urls.is_empty() {
             return Err("HLS playlist empty".to_string());
         }
@@ -3138,7 +3256,8 @@ impl StreamPipeline {
         }
 
         let stamp = now_ms();
-        let raw_tmp = PathBuf::from(format!("{}.{stamp}.raw.aac", final_path.display()));
+        let raw_ext = if is_fmp4 { "raw.m4a" } else { "raw.aac" };
+        let raw_tmp = PathBuf::from(format!("{}.{stamp}.{raw_ext}", final_path.display()));
         let part_m4a = PathBuf::from(format!("{}.{stamp}.part.m4a", final_path.display()));
 
         let write_res: Result<(), String> = async {
@@ -5202,7 +5321,18 @@ fn pick_audio_formats_for_mode(
     aac.sort_by(by_best_quality);
     direct_list.sort_by(by_best_quality);
 
-    let direct = if preferred_codec == "aac" {
+    // Unless user requested Turbo/data-saver mode, genuine lossless or >=300kbps streams
+    // (e.g. Archive FLAC, Audius WAV/320kbps) beat standard compressed streams regardless of codec tag.
+    let top_is_hi_res = !prefer_fast_bitrate
+        && direct_list.first().is_some_and(|f| {
+            matches!(f.ext.as_str(), "flac" | "wav" | "aiff" | "alac")
+                || f.acodec.contains("flac")
+                || f.abr >= 300.0
+        });
+
+    let direct = if top_is_hi_res {
+        direct_list.first().copied().cloned()
+    } else if preferred_codec == "aac" {
         aac.first()
             .or_else(|| opus.first())
             .or_else(|| direct_list.first())
@@ -5232,9 +5362,108 @@ fn get_mime_type(ext: &str, acodec: &str) -> String {
         "audio/webm".to_string()
     } else if ext == "m4a" || acodec.contains("mp4a") || acodec.contains("aac") {
         "audio/mp4".to_string()
+    } else if ext == "flac" || acodec.contains("flac") {
+        "audio/flac".to_string()
+    } else if ext == "wav" || acodec.contains("pcm") {
+        "audio/wav".to_string()
+    } else if ext == "mp3" || acodec.contains("mp3") {
+        "audio/mpeg".to_string()
+    } else if ext == "ogg" || acodec.contains("vorbis") {
+        "audio/ogg".to_string()
     } else {
         "application/octet-stream".to_string()
     }
+}
+
+fn is_external_source(client_used: &str) -> bool {
+    matches!(client_used, "audius" | "archive" | "soundcloud" | "bandcamp")
+}
+
+fn build_cache_filename(
+    video_id: &str,
+    resolved_id: &str,
+    client_used: &str,
+    format_id: &str,
+    ext: &str,
+) -> String {
+    if is_external_source(client_used) {
+        format!(
+            "{}_ext_{}_{}.{}",
+            sanitize_token(video_id, "track"),
+            sanitize_token(client_used, "ext"),
+            sanitize_token(format_id, "audio"),
+            sanitize_token(ext, "mp3")
+        )
+    } else {
+        get_stream_cache_filename(resolved_id, format_id, ext)
+    }
+}
+
+fn cached_needs_pcm(mime_type: &str) -> bool {
+    mime_type.contains("webm")
+        || mime_type.contains("flac")
+        || mime_type.contains("wav")
+        || mime_type.contains("ogg")
+}
+
+fn is_pipe_decodable_ext(ext: &str) -> bool {
+    matches!(ext, "webm" | "mp3" | "flac" | "wav" | "ogg")
+}
+
+fn ffmpeg_input_format_for_ext(ext: &str) -> &'static str {
+    match ext {
+        "webm" => "webm",
+        "mp3" => "mp3",
+        "flac" => "flac",
+        "wav" => "wav",
+        "ogg" => "ogg",
+        _ => "webm",
+    }
+}
+
+async fn fetch_hls_segments_list(
+    http: &Client,
+    hls: &HlsInfo,
+    cancel: Option<&mut CancelSignal>,
+    cancel_err: &str,
+) -> Result<(Vec<String>, bool), String> {
+    if !hls.seg_urls.is_empty() {
+        let mut urls = Vec::with_capacity(hls.seg_urls.len() + usize::from(hls.init_url.is_some()));
+        if let Some(ref init_u) = hls.init_url {
+            urls.push(init_u.clone());
+        }
+        urls.extend(hls.seg_urls.iter().cloned());
+        return Ok((urls, hls.is_fmp4));
+    }
+
+    let mut req = http.get(&hls.url).timeout(Duration::from_secs(10));
+    for (k, v) in &hls.headers {
+        req = req.header(k, v);
+    }
+    let m3u8_res = if let Some(sig) = cancel {
+        tokio::select! {
+            biased;
+            _ = sig.cancelled() => return Err(cancel_err.to_string()),
+            res = req.send() => res.map_err(|e| format!("HLS playlist: {e}"))?,
+        }
+    } else {
+        req.send().await.map_err(|e| format!("HLS playlist: {e}"))?
+    };
+    if !m3u8_res.status().is_success() {
+        return Err(format!("HLS playlist HTTP {}", m3u8_res.status()));
+    }
+    let m3u8_text = m3u8_res
+        .text()
+        .await
+        .map_err(|e| format!("HLS playlist body: {e}"))?;
+    let parsed = parse_hls_playlist_text(&hls.url, &m3u8_text);
+    let mut urls =
+        Vec::with_capacity(parsed.segment_urls.len() + usize::from(parsed.init_url.is_some()));
+    if let Some(init_u) = parsed.init_url {
+        urls.push(init_u);
+    }
+    urls.extend(parsed.segment_urls);
+    Ok((urls, parsed.is_fmp4))
 }
 
 pub fn sanitize_token(val: &str, fallback: &str) -> String {
@@ -5457,6 +5686,8 @@ mod tests {
             http_headers: HashMap::new(),
             is_drc,
             hls_segments: Vec::new(),
+            hls_init_url: None,
+            hls_is_fmp4: false,
         };
         let formats = vec![
             mk("140-drc", "m4a", "mp4a.40.2", 131.0, true),
@@ -5603,6 +5834,8 @@ mod tests {
             available_at_ms: 0,
             cache_filename: "test_234.m4a".to_string(),
             seg_urls: vec![],
+            init_url: None,
+            is_fmp4: false,
         };
         let resolved_hls_only = ResolvedAudio {
             original_id: "abc123def".to_string(),
@@ -5630,5 +5863,49 @@ mod tests {
         };
         assert!(should_use_fast_hls(&resolved_hls_only, "aac", "aac", true));
         assert!(!should_use_fast_hls(&resolved_hls_only, "aac", "aac", false));
+    }
+
+    #[test]
+    fn prioritizes_lossless_and_high_res_when_not_turbo_and_builds_external_cache_names() {
+        let mk = |id: &str, ext: &str, acodec: &str, abr: f64| AudioFormatInfo {
+            format_id: id.to_string(),
+            ext: ext.to_string(),
+            acodec: acodec.to_string(),
+            abr,
+            asr: 48000,
+            filesize: 1000,
+            filesize_approx: 0,
+            protocol: "https".to_string(),
+            url: "https://example.com".to_string(),
+            available_at: 0,
+            http_headers: HashMap::new(),
+            is_drc: false,
+            hls_segments: Vec::new(),
+            hls_init_url: None,
+            hls_is_fmp4: false,
+        };
+        let formats = vec![
+            mk("140", "m4a", "mp4a.40.2", 130.0),
+            mk("mp3_320", "mp3", "mp3", 320.0),
+            mk("flac", "flac", "flac", 950.0),
+        ];
+        let (std_pick, _) = pick_audio_formats_for_mode(&formats, "aac", "aac");
+        assert_eq!(std_pick.unwrap().format_id, "flac");
+
+        let (turbo_pick, _) = pick_audio_formats_for_mode(&formats, "aac", "turbo");
+        assert_eq!(turbo_pick.unwrap().format_id, "140");
+
+        assert_eq!(get_mime_type("flac", "flac"), "audio/flac");
+        assert_eq!(get_mime_type("mp3", "mp3"), "audio/mpeg");
+        assert_eq!(get_mime_type("wav", "pcm_s16le"), "audio/wav");
+
+        assert_eq!(
+            build_cache_filename("vid123", "aud_99", "audius", "mp3_320", "mp3"),
+            "vid123_ext_audius_mp3_320.mp3"
+        );
+        assert_eq!(
+            build_cache_filename("vid123", "altVid456", "innertube_alt", "141", "m4a"),
+            "altVid456_141.m4a"
+        );
     }
 }

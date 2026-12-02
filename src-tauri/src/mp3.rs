@@ -181,7 +181,12 @@ impl Mp3Pipeline {
                         None
                     }
                 })
-                .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{safe_id}/hqdefault.jpg"));
+                .unwrap_or_else(|| {
+                    format!(
+                        "https://i.ytimg.com/vi/{}/hqdefault.jpg",
+                        crate::stream::sanitize_token(&params.video_id, &safe_id)
+                    )
+                });
 
             let cover_path = self
                 .fetch_cover_image(&candidate_thumb, self.mp3_disk_cache.dir_path(), &cache_key)

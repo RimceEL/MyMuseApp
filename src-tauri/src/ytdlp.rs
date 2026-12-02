@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::sync::{broadcast, Semaphore};
 use tokio::time::timeout;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioFormatInfo {
     pub format_id: String,
@@ -26,6 +26,10 @@ pub struct AudioFormatInfo {
     pub is_drc: bool,
     #[serde(default)]
     pub hls_segments: Vec<String>,
+    #[serde(default)]
+    pub hls_init_url: Option<String>,
+    #[serde(default)]
+    pub hls_is_fmp4: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -368,6 +372,8 @@ fn parse_ytdlp_info(video_id: &str, info: &serde_json::Value) -> Option<Extracte
                 http_headers,
                 is_drc,
                 hls_segments: Vec::new(),
+                hls_init_url: None,
+                hls_is_fmp4: false,
             });
         }
     }

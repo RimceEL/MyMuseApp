@@ -3,6 +3,7 @@ pub mod config;
 pub mod innertube;
 pub mod mp3;
 pub mod server;
+pub mod sources;
 pub mod stream;
 pub mod updater;
 pub mod ytdlp;
@@ -251,8 +252,9 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 // Start warming metadata connection pool immediately in parallel
                 let it_warm = innertube.clone();
+                let st_warm = stream.clone();
                 tokio::spawn(async move {
-                    it_warm.warm_up().await;
+                    tokio::join!(it_warm.warm_up(), st_warm.warm_up_sources());
                 });
 
                 // 1. Discover staged sidecars on disk (<5ms when bundled)
