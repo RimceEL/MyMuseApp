@@ -2,6 +2,16 @@ name: Release Windows
 
 on:
   workflow_dispatch:
+    inputs:
+      bundles:
+        description: "Windows installer bundles to build (all = nsis + msi)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - nsis
+          - msi
   push:
     tags:
       - "v*"
@@ -9,10 +19,18 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   build-windows:
     name: Build Windows (x64)
     runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
 
     steps:
       - name: Checkout repository
@@ -33,50 +51,104 @@ jobs:
         with:
           workspaces: src-tauri
 
+      - name: Cache Tauri Windows bundler tools
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/tauri
+          key: tauri-bundler-${{ runner.os }}
+
       - name: Install npm dependencies
-        shell: pwsh
         run: |
           if (Test-Path package-lock.json) {
             npm ci
           } else {
-            npm install
+            npm install --no-audit --no-fund
           }
 
       - name: Run frontend tests
         run: npm run test:frontend
 
       - name: Fetch Windows sidecars (yt-dlp.exe, ffmpeg.exe, deno.exe)
-        shell: powershell
-        run: |
-          $ProgressPreference = 'SilentlyContinue'
-          Get-ChildItem "src-tauri/resources/bin" | Where-Object { $_.Name -ne ".gitkeep" } | Remove-Item -Force -Recurse
-          ./scripts/fetch-sidecars.ps1
+        run: ./scripts/fetch-sidecars.ps1
 
       - name: Run Rust unit tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
-      - name: Build Tauri Windows Release (.msi & NSIS -setup.exe)
-        run: npm run build
+      - name: Ensure Windows MSI prerequisite (VBScript on Windows Server 2025)
+        if: ${{ (inputs.bundles || 'all') != 'nsis' }}
+        run: |
+          try {
+            $cap = Get-WindowsCapability -Online -Name "VBScript*" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($cap -and $cap.State -ne "Installed") {
+              Write-Host "Installing Windows capability $($cap.Name) required by WiX light.exe..."
+              Add-WindowsCapability -Online -Name $cap.Name -ErrorAction SilentlyContinue | Out-Null
+            } else {
+              Write-Host "VBScript capability already ready."
+            }
+          } catch {
+            Write-Warning "VBScript capability check skipped: $_"
+          }
+
+      - name: Build Tauri Windows Release
+        env:
+          BUNDLES: ${{ inputs.bundles || 'all' }}
+        run: |
+          if ($env:BUNDLES -eq "all") {
+            npx --no-install tauri build
+          } else {
+            npx --no-install tauri build --bundles $env:BUNDLES
+          }
+
+      - name: Verify Windows bundles
+        env:
+          BUNDLES: ${{ inputs.bundles || 'all' }}
+        run: |
+          $nsis = @()
+          $msi = @()
+          if (Test-Path "src-tauri/target/release/bundle/nsis") {
+            $nsis = @(Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" -File -ErrorAction SilentlyContinue)
+          }
+          if (Test-Path "src-tauri/target/release/bundle/msi") {
+            $msi = @(Get-ChildItem "src-tauri/target/release/bundle/msi/*.msi" -File -ErrorAction SilentlyContinue)
+          }
+          if (($env:BUNDLES -eq "all" -or $env:BUNDLES -eq "nsis") -and $nsis.Count -eq 0) {
+            throw "Expected NSIS *-setup.exe bundle was not generated"
+          }
+          if (($env:BUNDLES -eq "all" -or $env:BUNDLES -eq "msi") -and $msi.Count -eq 0) {
+            throw "Expected MSI *.msi bundle was not generated"
+          }
+          ($nsis + $msi) | Select-Object Name, Length, FullName | Format-Table -AutoSize
 
       - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: MyMuse-Windows-x64
+          if-no-files-found: error
           path: |
             src-tauri/target/release/bundle/nsis/*-setup.exe
             src-tauri/target/release/bundle/msi/*.msi
             src-tauri/target/release/mymuse-app.exe
 
-      - name: Create GitHub Release (on v* tag)
+      - name: Create or update GitHub Release (on v* tag)
         if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $files = @()
-          $files += Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | ForEach-Object { $_.FullName }
-          $files += Get-ChildItem "src-tauri/target/release/bundle/msi/*.msi" | ForEach-Object { $_.FullName }
-          if ($files.Count -eq 0) {
-            throw "No Windows installer bundles found"
+          if (Test-Path "src-tauri/target/release/bundle/nsis") {
+            $files += Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
           }
-          gh release create "$env:GITHUB_REF_NAME" @files --title "MyMuse $env:GITHUB_REF_NAME (Windows x64)" --generate-notes
+          if (Test-Path "src-tauri/target/release/bundle/msi") {
+            $files += Get-ChildItem "src-tauri/target/release/bundle/msi/*.msi" -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
+          }
+          if ($files.Count -eq 0) {
+            throw "No Windows installer bundles found to attach to release"
+          }
+
+          $tag = $env:GITHUB_REF_NAME
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @files --clobber
+          } else {
+            gh release create $tag @files --title "MyMuse $tag (Windows x64)" --generate-notes
+          }
