@@ -703,6 +703,7 @@ struct TrackQuery {
     reload: Option<u8>,
     mse: Option<u8>,
     pcm: Option<u8>,
+    pcm_ok: Option<u8>,
     sr: Option<u32>,
     seek: Option<u64>,
 }
@@ -886,6 +887,7 @@ async fn stream_handler(
             force_reload,
             params.mse == Some(1),
             params.pcm == Some(1),
+            params.pcm_ok == Some(1),
             params.sr,
             params.seek.unwrap_or(0),
         )

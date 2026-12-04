@@ -108,6 +108,9 @@ export class VisualizerController {
     if (hasData && peak > 0) {
       this._zeroFrames = 0;
       this.engine.clearZeroSignalBypass?.();
+    } else if (!hasData && activelyPlaying) {
+      this._zeroFrames = 0;
+      useHarmonicFallback = true;
     } else if (hasData && activelyPlaying) {
       this._zeroFrames += 1;
       if (this._zeroFrames === 4) {

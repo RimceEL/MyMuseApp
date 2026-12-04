@@ -2683,11 +2683,19 @@ function prefetchUpcoming() {
   const upcoming = store.queue.slice(store.currentIndex + 1, store.currentIndex + 2);
   const lookaheadResolve = store.queue.slice(store.currentIndex + 2, store.currentIndex + 3);
   const fullTargets = [];
-  if (current && (!current.durationSeconds || current.durationSeconds <= 1500)) {
+  if (
+    current &&
+    !engine._mseActive &&
+    !engine._pcmActive &&
+    store.prefs.streamFormat === 'opus' &&
+    (!current.durationSeconds || current.durationSeconds <= 1500)
+  ) {
     fullTargets.push(current);
   }
   for (const t of upcoming) {
-    if (t && t.id !== current?.id) fullTargets.push(t);
+    if (t && t.id !== current?.id && (!t.durationSeconds || t.durationSeconds <= 1500)) {
+      fullTargets.push(t);
+    }
   }
   if (fullTargets.length > 0 || lookaheadResolve.length > 0) {
     api.prefetchTracks(fullTargets, store.prefs.streamFormat, lookaheadResolve);
@@ -3487,79 +3495,25 @@ function initTooltips() {
 }
 
 function initAutoHideScrollbars() {
-  const states = new WeakMap();
-  const MAX_ALPHA = 0.36;
+  const timers = new WeakMap();
   const IDLE_HOLD_MS = 950;
-  const FADE_IN_MS = 130;
-  const FADE_OUT_MS = 280;
-
-  const stopAnim = (st) => {
-    if (st.rafId) {
-      cancelAnimationFrame(st.rafId);
-      st.rafId = 0;
-    }
-  };
-
-  const animateAlpha = (el, st, target, duration) => {
-    stopAnim(st);
-    const startAlpha = st.alpha;
-    if (Math.abs(startAlpha - target) < 0.008) {
-      st.alpha = target;
-      if (target <= 0.005) {
-        el.classList.remove('is-scrolling');
-        el.style.removeProperty('--sb-alpha');
-      } else {
-        el.classList.add('is-scrolling');
-        el.style.setProperty('--sb-alpha', target.toFixed(3));
-      }
-      return;
-    }
-    const startAt = performance.now();
-    if (target > 0) el.classList.add('is-scrolling');
-
-    const step = (now) => {
-      if (!el.isConnected) {
-        st.rafId = 0;
-        return;
-      }
-      const progress = Math.min(1, (now - startAt) / duration);
-      const eased = 1 - (1 - progress) * (1 - progress);
-      st.alpha = startAlpha + (target - startAlpha) * eased;
-      if (progress >= 1) {
-        st.alpha = target;
-        st.rafId = 0;
-        if (target <= 0.005) {
-          el.classList.remove('is-scrolling');
-          el.style.removeProperty('--sb-alpha');
-        } else {
-          el.style.setProperty('--sb-alpha', target.toFixed(3));
-        }
-        return;
-      }
-      el.style.setProperty('--sb-alpha', st.alpha.toFixed(3));
-      st.rafId = requestAnimationFrame(step);
-    };
-    st.rafId = requestAnimationFrame(step);
-  };
 
   const markScrolling = (el) => {
     if (!(el instanceof Element)) return;
     if (el.scrollHeight <= el.clientHeight + 1 && el.scrollWidth <= el.clientWidth + 1) return;
-    let st = states.get(el);
-    if (!st) {
-      st = { alpha: 0, target: 0, rafId: 0, timer: 0 };
-      states.set(el, st);
+    const prevTimer = timers.get(el);
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+    } else {
+      el.classList.add('is-scrolling');
     }
-    if (st.timer) clearTimeout(st.timer);
-    if (st.target !== MAX_ALPHA) {
-      st.target = MAX_ALPHA;
-      animateAlpha(el, st, MAX_ALPHA, FADE_IN_MS);
-    }
-    st.timer = setTimeout(() => {
-      st.timer = 0;
-      st.target = 0;
-      animateAlpha(el, st, 0, FADE_OUT_MS);
+    const nextTimer = setTimeout(() => {
+      timers.delete(el);
+      if (el.isConnected) {
+        el.classList.remove('is-scrolling');
+      }
     }, IDLE_HOLD_MS);
+    timers.set(el, nextTimer);
   };
 
   document.addEventListener(
@@ -3673,7 +3627,9 @@ function bindEvents() {
     if (ratioStr !== lastSeekRatioStr) {
       lastSeekRatioStr = ratioStr;
       els.seekFill.style.transform = `scaleX(${ratioStr})`;
-      els.seekThumb.style.left = `${(Number(ratioStr) * 100).toFixed(2)}%`;
+      if (isSeekingDrag || els.seekBar.matches?.(':hover')) {
+        els.seekThumb.style.left = `${(Number(ratioStr) * 100).toFixed(2)}%`;
+      }
     }
     const bufRatioStr = Math.max(0, Math.min(1, bufferedRatio)).toFixed(4);
     if (bufRatioStr !== lastBufferRatioStr) {
@@ -3979,6 +3935,12 @@ function bindEvents() {
     if (rect.width <= 0) return 0;
     return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
   };
+
+  els.seekBar.addEventListener('pointerenter', () => {
+    if (lastSeekRatioStr) {
+      els.seekThumb.style.left = `${(Number(lastSeekRatioStr) * 100).toFixed(2)}%`;
+    }
+  });
 
   els.seekBar.addEventListener('pointerdown', (e) => {
     isSeekingDrag = true;

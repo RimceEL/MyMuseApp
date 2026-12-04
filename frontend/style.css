@@ -271,6 +271,11 @@ select {
 ::-webkit-scrollbar-thumb {
   background: rgba(var(--sb-rgb, 24, 24, 27), var(--sb-alpha, 0));
   border-radius: 999px;
+  transition: --sb-alpha 240ms ease;
+}
+
+.is-scrolling::-webkit-scrollbar-thumb {
+  --sb-alpha: 0.36;
 }
 
 .is-scrolling::-webkit-scrollbar-thumb:hover {
@@ -1617,6 +1622,7 @@ body.zen-open .workspace {
   filter: blur(24px);
   transform: translate3d(0, 0, 0) scale(1.06);
   opacity: 0.85;
+  contain: strict;
   pointer-events: none;
 }
 
@@ -1834,8 +1840,6 @@ body.zen-open .workspace {
   border-radius: 20px;
   background: var(--zen-glass-panel);
   border: 1px solid var(--zen-glass-border);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.08);
   overflow: hidden;
 }
@@ -2402,6 +2406,7 @@ body.zen-open .workspace {
   height: 16px;
   display: flex;
   align-items: center;
+  contain: layout style;
   cursor: pointer;
   touch-action: none;
 }

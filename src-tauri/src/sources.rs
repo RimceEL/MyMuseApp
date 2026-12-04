@@ -95,6 +95,7 @@ pub struct ParsedHlsPlaylist {
     pub init_url: Option<String>,
     pub is_fmp4: bool,
     pub segment_urls: Vec<String>,
+    pub segment_durations: Vec<f64>,
 }
 
 /// Resolves fast, high-quality & lossless audio fallbacks (Audius, Internet Archive FLAC,
@@ -465,6 +466,7 @@ impl ExternalSourceResolver {
                         http_headers: HashMap::new(),
                         is_drc: false,
                         hls_segments: Vec::new(),
+                        hls_seg_durations: Vec::new(),
                         hls_init_url: None,
                         hls_is_fmp4: false,
                     });
@@ -491,6 +493,7 @@ impl ExternalSourceResolver {
                     http_headers: HashMap::new(),
                     is_drc: false,
                     hls_segments: Vec::new(),
+                    hls_seg_durations: Vec::new(),
                     hls_init_url: None,
                     hls_is_fmp4: false,
                 });
@@ -691,6 +694,7 @@ impl ExternalSourceResolver {
                     http_headers: HashMap::new(),
                     is_drc: false,
                     hls_segments: Vec::new(),
+                    hls_seg_durations: Vec::new(),
                     hls_init_url: None,
                     hls_is_fmp4: false,
                 };
@@ -990,6 +994,7 @@ impl ExternalSourceResolver {
                     http_headers: HashMap::new(),
                     is_drc: false,
                     hls_segments: parsed.segment_urls,
+                    hls_seg_durations: parsed.segment_durations,
                     hls_init_url: parsed.init_url,
                     hls_is_fmp4: parsed.is_fmp4,
                 }
@@ -1008,6 +1013,7 @@ impl ExternalSourceResolver {
                     http_headers: HashMap::new(),
                     is_drc: false,
                     hls_segments: Vec::new(),
+                    hls_seg_durations: Vec::new(),
                     hls_init_url: None,
                     hls_is_fmp4: false,
                 }
@@ -1224,6 +1230,7 @@ impl ExternalSourceResolver {
                     http_headers: HashMap::new(),
                     is_drc: false,
                     hls_segments: Vec::new(),
+                    hls_seg_durations: Vec::new(),
                     hls_init_url: None,
                     hls_is_fmp4: false,
                 };
@@ -1283,7 +1290,7 @@ fn pick_best_sc_transcoding(transcodings: &[Value]) -> Option<(&Value, String, b
         .map(|(_, tr, preset, is_hls, abr)| (tr, preset, is_hls, abr))
 }
 
-/// Parses an HLS M3U8 playlist supporting both ADTS segments and `#EXT-X-MAP:URI="..."` fMP4 segments.
+/// Parses an HLS M3U8 playlist supporting ADTS, `#EXT-X-MAP:URI="..."` fMP4 segments, and `#EXTINF` durations.
 pub fn parse_hls_playlist_text(playlist_url: &str, m3u8_text: &str) -> ParsedHlsPlaylist {
     static MAP_URI_RE: Lazy<Regex> =
         Lazy::new(|| Regex::new(r#"#EXT-X-MAP:[^\r\n]*URI="([^"]+)""#).unwrap());
@@ -1304,17 +1311,39 @@ pub fn parse_hls_playlist_text(playlist_url: &str, m3u8_text: &str) -> ParsedHls
         .and_then(|m| resolve_line(m.as_str()));
     let is_fmp4 = init_url.is_some();
 
-    let segment_urls = m3u8_text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .filter_map(resolve_line)
-        .collect();
+    let mut segment_urls = Vec::new();
+    let mut segment_durations = Vec::new();
+    let mut pending_dur = 0.0f64;
+
+    for raw in m3u8_text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            let secs_str = rest.split(',').next().unwrap_or("").trim();
+            pending_dur = secs_str
+                .parse::<f64>()
+                .ok()
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .unwrap_or(0.0);
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some(seg_url) = resolve_line(line) {
+            segment_urls.push(seg_url);
+            segment_durations.push(pending_dur);
+            pending_dur = 0.0;
+        }
+    }
 
     ParsedHlsPlaylist {
         init_url,
         is_fmp4,
         segment_urls,
+        segment_durations,
     }
 }
 
@@ -1974,6 +2003,7 @@ data001.m4s?tok=1
                 "https://cdn.example.com/data001.m4s?tok=1".to_string(),
             ]
         );
+        assert_eq!(parsed.segment_durations, vec![10.0, 9.5]);
     }
 
     #[test]

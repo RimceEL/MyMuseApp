@@ -39,6 +39,8 @@ pub struct HlsInfo {
     #[serde(skip_serializing)]
     pub seg_urls: Vec<String>,
     #[serde(skip_serializing)]
+    pub seg_durations: Vec<f64>,
+    #[serde(skip_serializing)]
     pub init_url: Option<String>,
     #[serde(skip_serializing)]
     pub is_fmp4: bool,
@@ -177,6 +179,7 @@ enum LiveStreamMode {
 #[derive(Debug, Clone)]
 struct SidxSegment {
     byte_offset: u64,
+    byte_size: u64,
     start_secs: f64,
 }
 
@@ -192,10 +195,41 @@ struct Mp4InitIndex {
     segments: Vec<SidxSegment>,
 }
 
+#[derive(Debug, Clone)]
+struct WebmCuePoint {
+    byte_offset: u64,
+    start_secs: f64,
+}
+
+#[derive(Debug, Clone)]
+struct WebmInitIndex {
+    init_bytes: Bytes,
+    duration_secs: f64,
+    is_webm: bool,
+    has_cues: bool,
+    cues_file_offset: Option<u64>,
+    cues_end_offset: u64,
+    seg_payload_offset: u64,
+    timecode_scale_ns: u64,
+    cues: Vec<WebmCuePoint>,
+}
+
 struct LiveCancelGuard {
     cancelled: Arc<AtomicBool>,
     cancel_tx: watch::Sender<bool>,
     notifies: Vec<Arc<tokio::sync::Notify>>,
+}
+
+struct ForegroundFetchGuard<'a> {
+    pipeline: &'a StreamPipeline,
+}
+
+impl Drop for ForegroundFetchGuard<'_> {
+    fn drop(&mut self) {
+        self.pipeline
+            .active_foreground_fetches
+            .fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Drop for LiveCancelGuard {
@@ -206,6 +240,171 @@ impl Drop for LiveCancelGuard {
             n.notify_waiters();
         }
     }
+}
+
+enum CompressedStreamEvent {
+    Chunk(Bytes),
+    SwitchSource(ResolvedAudio),
+    Error(std::io::Error),
+}
+
+#[derive(Clone)]
+enum LiveChunkSink {
+    Pcm(tokio::sync::mpsc::Sender<CompressedStreamEvent>),
+    Mse(tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>),
+}
+
+impl LiveChunkSink {
+    async fn send_chunk(&self, bytes: Bytes) -> bool {
+        match self {
+            Self::Pcm(tx) => tx.send(CompressedStreamEvent::Chunk(bytes)).await.is_ok(),
+            Self::Mse(tx) => tx.send(Ok(bytes)).await.is_ok(),
+        }
+    }
+
+    async fn send_switch(&self, refreshed: ResolvedAudio) {
+        match self {
+            Self::Pcm(tx) => {
+                let _ = tx.send(CompressedStreamEvent::SwitchSource(refreshed)).await;
+            }
+            Self::Mse(tx) => {
+                let _ = tx
+                    .send(Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "Mid-stream source switched",
+                    )))
+                    .await;
+            }
+        }
+    }
+
+    async fn send_error(&self, err: std::io::Error) {
+        match self {
+            Self::Pcm(tx) => {
+                let _ = tx.send(CompressedStreamEvent::Error(err)).await;
+            }
+            Self::Mse(tx) => {
+                let _ = tx.send(Err(err)).await;
+            }
+        }
+    }
+}
+
+struct LiveTeeGuard {
+    set: Arc<StdMutex<HashSet<PathBuf>>>,
+    key: PathBuf,
+}
+
+impl Drop for LiveTeeGuard {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StreamPacer {
+    start: tokio::time::Instant,
+    emitted: u64,
+    burst_bytes: u64,
+    bytes_per_sec: f64,
+}
+
+impl StreamPacer {
+    fn pcm(sample_rate: u32) -> Self {
+        let realtime_bps = (sample_rate as f64) * 8.0;
+        Self {
+            start: tokio::time::Instant::now(),
+            emitted: 0,
+            // ~16s of decoded f32le PCM gives instant startup/seek headroom while bounding
+            // macOS NSURLSession / WebKit.Networking ahead-buffering on long tracks.
+            burst_bytes: (sample_rate as u64) * 8 * 16,
+            bytes_per_sec: realtime_bps * 1.35,
+        }
+    }
+
+    fn long_mse() -> Self {
+        Self {
+            start: tokio::time::Instant::now(),
+            emitted: 0,
+            // ~1.5 MB burst fills MSE's 60s window fast, then ~96 KB/s paces multi-hour tracks.
+            burst_bytes: 1536 * 1024,
+            bytes_per_sec: 96.0 * 1024.0,
+        }
+    }
+
+    fn delay_for_len(&mut self, bytes_len: usize) -> Option<tokio::time::Instant> {
+        self.emitted = self.emitted.saturating_add(bytes_len as u64);
+        if self.emitted <= self.burst_bytes || self.bytes_per_sec <= 0.0 {
+            return None;
+        }
+        let extra = (self.emitted - self.burst_bytes) as f64;
+        let target = self.start + Duration::from_secs_f64(extra / self.bytes_per_sec);
+        let now = tokio::time::Instant::now();
+        (target > now).then_some(target)
+    }
+
+    async fn pace(&mut self, bytes_len: usize) {
+        if let Some(target) = self.delay_for_len(bytes_len) {
+            tokio::time::sleep_until(target).await;
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ChunkFail {
+    Eof,
+    Forbidden,
+    Err(String),
+}
+
+struct TempPartCleanupGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempPartCleanupGuard {
+    fn disarm(&mut self) -> Option<PathBuf> {
+        self.path.take()
+    }
+}
+
+impl Drop for TempPartCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = tokio::fs::remove_file(p).await;
+                });
+            } else {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
+fn record_earliest_chunk_fail(
+    slot: &StdMutex<Option<(usize, ChunkFail)>>,
+    idx: usize,
+    fail: ChunkFail,
+) {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let replace = match *guard {
+        Some((existing_idx, _)) => idx < existing_idx,
+        None => true,
+    };
+    if replace {
+        *guard = Some((idx, fail));
+    }
+}
+
+fn is_same_byte_stream(old: &ResolvedAudio, new: &ResolvedAudio) -> bool {
+    new.resolved_id == old.resolved_id
+        && new.format_id == old.format_id
+        && new.ext == old.ext
+        && !new.url.contains(".m3u8")
+        && (old.total_size == 0 || new.total_size == 0 || new.total_size == old.total_size)
 }
 
 struct InflightResolveEntry {
@@ -258,6 +457,7 @@ impl Drop for ActiveStreamGuard {
     }
 }
 
+#[derive(Debug)]
 pub struct StreamError {
     pub status: StatusCode,
     pub message: String,
@@ -361,12 +561,17 @@ pub struct StreamPipeline {
     fallback_id_map: TTLCache<String>,
     verified_cache_meta: TTLCache<CachedFileMeta>,
     mp4_init_cache: TTLCache<Mp4InitIndex>,
+    webm_init_cache: TTLCache<WebmInitIndex>,
     last_touch_at: StdMutex<HashMap<PathBuf, u64>>,
     inflight_resolves: StdMutex<HashMap<String, InflightResolveEntry>>,
     active_downloads: StdMutex<HashMap<PathBuf, ActiveDownloadEntry>>,
+    active_live_tees: Arc<StdMutex<HashSet<PathBuf>>>,
     prefetch_queue: StdMutex<VecDeque<PrefetchItem>>,
     prefetch_seen: StdMutex<HashSet<String>>,
     active_prefetches: AtomicUsize,
+    active_foreground_fetches: AtomicUsize,
+    foreground_cooldown_until_ms: AtomicU64,
+    temp_seq: AtomicU64,
     foreground_epoch: AtomicU64,
     foreground_epoch_tx: watch::Sender<u64>,
     prefetch_epoch: Arc<AtomicU64>,
@@ -391,7 +596,7 @@ impl StreamPipeline {
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(20))
             .tcp_nodelay(true)
-            .pool_max_idle_per_host(16)
+            .pool_max_idle_per_host(8)
             .pool_idle_timeout(Duration::from_secs(45))
             .build()
             .unwrap_or_else(|_| Client::new());
@@ -416,12 +621,17 @@ impl StreamPipeline {
             fallback_id_map: TTLCache::new(200, Duration::from_secs(12 * 60 * 60)),
             verified_cache_meta: TTLCache::new(150, Duration::from_secs(6 * 60 * 60)),
             mp4_init_cache: TTLCache::new(12, Duration::from_secs(30 * 60)),
+            webm_init_cache: TTLCache::new(12, Duration::from_secs(30 * 60)),
             last_touch_at: StdMutex::new(HashMap::new()),
             inflight_resolves: StdMutex::new(HashMap::new()),
             active_downloads: StdMutex::new(HashMap::new()),
+            active_live_tees: Arc::new(StdMutex::new(HashSet::new())),
             prefetch_queue: StdMutex::new(VecDeque::new()),
             prefetch_seen: StdMutex::new(HashSet::new()),
             active_prefetches: AtomicUsize::new(0),
+            active_foreground_fetches: AtomicUsize::new(0),
+            foreground_cooldown_until_ms: AtomicU64::new(0),
+            temp_seq: AtomicU64::new(1),
             foreground_epoch: AtomicU64::new(0),
             foreground_epoch_tx,
             prefetch_epoch: Arc::new(AtomicU64::new(0)),
@@ -433,6 +643,10 @@ impl StreamPipeline {
 
     pub async fn warm_up_sources(&self) {
         self.external_sources.warm_up().await;
+    }
+
+    pub fn fallback_id_for(&self, video_id: &str) -> Option<String> {
+        self.fallback_id_map.get(video_id)
     }
 
     fn record_foreground_video(&self, video_id: &str, bump_fg: bool) -> u64 {
@@ -464,6 +678,8 @@ impl StreamPipeline {
             }
 
             // Cancel any queued background prefetch items for prior tracks so new track starts uncontested.
+            self.foreground_cooldown_until_ms
+                .store(now_ms() + 1800, Ordering::Release);
             let mut q = self
                 .prefetch_queue
                 .lock()
@@ -478,6 +694,52 @@ impl StreamPipeline {
             fg
         } else {
             self.foreground_epoch.load(Ordering::Acquire)
+        }
+    }
+
+    fn begin_foreground_fetch(&self) -> ForegroundFetchGuard<'_> {
+        self.active_foreground_fetches
+            .fetch_add(1, Ordering::AcqRel);
+        ForegroundFetchGuard { pipeline: self }
+    }
+
+    fn evict_track_resolution_caches(
+        &self,
+        video_id: &str,
+        preferred_codec: &str,
+        format_pref: &str,
+        resolved_opt: Option<&ResolvedAudio>,
+    ) {
+        let mode_bucket = if format_pref == "turbo" { "turbo" } else { "std" };
+        let res_key = format!("{video_id}:{preferred_codec}:{mode_bucket}");
+        self.resolved_cache.delete(&res_key);
+        if let Some(r) = resolved_opt {
+            let init_key = format!("{}:{}", r.resolved_id, r.format_id);
+            self.mp4_init_cache.delete(&init_key);
+            self.webm_init_cache.delete(&init_key);
+            if r.used_fallback {
+                self.fallback_id_map.delete(video_id);
+            }
+        }
+    }
+
+    fn purge_cached_file(&self, path: &Path) {
+        let _ = std::fs::remove_file(path);
+        self.verified_cache_meta.delete(&path.to_string_lossy());
+    }
+
+    fn purge_disk_cache_for_video(&self, video_id: &str, preferred_codec: &str, format_pref: &str) {
+        let mut removed_paths = HashSet::new();
+        for _ in 0..6 {
+            let Some(hit) =
+                self.find_disk_cached_by_video_id(video_id, preferred_codec, format_pref)
+            else {
+                break;
+            };
+            if !removed_paths.insert(hit.file_path.clone()) {
+                break;
+            }
+            self.purge_cached_file(&hit.file_path);
         }
     }
 
@@ -730,9 +992,74 @@ impl StreamPipeline {
         if !current.client_used.is_empty() && !failed_clients.contains(&current.client_used) {
             failed_clients.push(current.client_used.clone());
         }
+
+        // Fast Pure-Rust YouTube recovery (~200-350ms) on mid-stream/seek 403 (~900KB PO-Token gate)
+        // before spending seconds searching external sources or invoking yt-dlp.
+        if !penalize_client
+            && current.original_id == current.resolved_id
+            && !failed_clients
+                .iter()
+                .any(|c| c == "visionos" || c == "visionos_hls")
+        {
+            if let Some(vis_data) = self
+                .innertube
+                .try_visionos_recovery(&current.original_id, preferred_codec)
+                .await
+            {
+                if let Ok(resolved_vis) = self.build_resolved_audio_from_media(
+                    &current.original_id,
+                    vis_data,
+                    current.original_id.clone(),
+                    current.used_fallback,
+                    preferred_codec,
+                    format_pref,
+                ) {
+                    let mode_bucket = if format_pref == "turbo" { "turbo" } else { "std" };
+                    let cache_key = format!("{}:{preferred_codec}:{mode_bucket}", current.original_id);
+                    let ttl = Duration::from_millis(resolved_vis.expires_at_ms.saturating_sub(now_ms()));
+                    if !ttl.is_zero() {
+                        self.resolved_cache
+                            .set_with_ttl(cache_key, resolved_vis.clone(), ttl);
+                    }
+                    return Ok(resolved_vis);
+                }
+            }
+            failed_clients.push("visionos".to_string());
+        }
+
+        if !penalize_client
+            && preferred_codec == "aac"
+            && current.original_id == current.resolved_id
+            && !failed_clients.iter().any(|c| c == "ios_hls")
+        {
+            if let Some(hls_data) = self.innertube.try_ios_hls_only(&current.original_id).await {
+                if let Ok(resolved_hls) = self.build_resolved_audio_from_media(
+                    &current.original_id,
+                    hls_data,
+                    current.original_id.clone(),
+                    current.used_fallback,
+                    preferred_codec,
+                    format_pref,
+                ) {
+                    let mode_bucket = if format_pref == "turbo" { "turbo" } else { "std" };
+                    let cache_key = format!("{}:{preferred_codec}:{mode_bucket}", current.original_id);
+                    let ttl = Duration::from_millis(resolved_hls.expires_at_ms.saturating_sub(now_ms()));
+                    if !ttl.is_zero() {
+                        self.resolved_cache
+                            .set_with_ttl(cache_key, resolved_hls.clone(), ttl);
+                    }
+                    return Ok(resolved_hls);
+                }
+            }
+            failed_clients.push("ios_hls".to_string());
+        }
+
         // Mid-stream 403 (~900KB PO-Token gate) affects both ios and android adaptive URLs:
-        // skip the guaranteed-403 android retry and go straight to fast external / yt-dlp without poisoning client health.
-        let bypass_fast = !penalize_client
+        // allow fast Innertube only if `visionos` has not already failed; otherwise go straight to external / yt-dlp.
+        let visionos_failed = failed_clients
+            .iter()
+            .any(|c| c == "visionos" || c == "visionos_hls");
+        let bypass_fast = visionos_failed
             || current.client_used == "ytdlp"
             || is_external_source(&current.client_used)
             || current.client_used == "innertube_alt"
@@ -806,29 +1133,15 @@ impl StreamPipeline {
             .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn resolve_audio_uncached(
+    fn build_resolved_audio_from_media(
         &self,
         video_id: &str,
+        data: ExtractedMedia,
+        resolved_id: String,
+        used_fallback: bool,
         preferred_codec: &str,
         format_pref: &str,
-        hint: &TrackHint,
-        cache_key: &str,
-        bypass_fast_extract: bool,
-        excluded_clients: &[&str],
-        allow_ytdlp: bool,
     ) -> Result<ResolvedAudio, StreamError> {
-        let (data, resolved_id, used_fallback) = self
-            .extract_with_fallback(
-                video_id,
-                preferred_codec,
-                format_pref,
-                hint,
-                bypass_fast_extract,
-                excluded_clients,
-                allow_ytdlp,
-            )
-            .await?;
         let client_used = data.client_used.clone();
         let (direct, hls) =
             pick_audio_formats_for_mode(&data.audio_formats, preferred_codec, format_pref);
@@ -880,7 +1193,7 @@ impl StreamPipeline {
             128
         };
 
-        let resolved = ResolvedAudio {
+        Ok(ResolvedAudio {
             original_id: video_id.to_string(),
             resolved_id: resolved_id.clone(),
             used_fallback,
@@ -925,14 +1238,50 @@ impl StreamPipeline {
                     "m4a",
                 ),
                 seg_urls: h.hls_segments,
+                seg_durations: h.hls_seg_durations,
                 init_url: h.hls_init_url,
                 is_fmp4: h.hls_is_fmp4,
             }),
             client_used,
-        };
+        })
+    }
 
-        self.resolved_cache
-            .set_with_ttl(cache_key.to_string(), resolved.clone(), ttl);
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_audio_uncached(
+        &self,
+        video_id: &str,
+        preferred_codec: &str,
+        format_pref: &str,
+        hint: &TrackHint,
+        cache_key: &str,
+        bypass_fast_extract: bool,
+        excluded_clients: &[&str],
+        allow_ytdlp: bool,
+    ) -> Result<ResolvedAudio, StreamError> {
+        let (data, resolved_id, used_fallback) = self
+            .extract_with_fallback(
+                video_id,
+                preferred_codec,
+                format_pref,
+                hint,
+                bypass_fast_extract,
+                excluded_clients,
+                allow_ytdlp,
+            )
+            .await?;
+        let resolved = self.build_resolved_audio_from_media(
+            video_id,
+            data,
+            resolved_id,
+            used_fallback,
+            preferred_codec,
+            format_pref,
+        )?;
+        let ttl = Duration::from_millis(resolved.expires_at_ms.saturating_sub(now_ms()));
+        if !ttl.is_zero() {
+            self.resolved_cache
+                .set_with_ttl(cache_key.to_string(), resolved.clone(), ttl);
+        }
         Ok(resolved)
     }
 
@@ -986,7 +1335,12 @@ impl StreamPipeline {
             )
             .await
         {
-            if ext_data.client_used == "innertube_alt" && ext_resolved_id != video_id {
+            // Only persist fallback mappings on initial resolution; mid-stream/seek 403 recovery
+            // must never hijack the original track's cache identity for 12 hours.
+            if !bypass_fast_extract
+                && ext_data.client_used == "innertube_alt"
+                && ext_resolved_id != video_id
+            {
                 self.fallback_id_map
                     .set(video_id.to_string(), ext_resolved_id.clone());
             }
@@ -1045,8 +1399,10 @@ impl StreamPipeline {
                 }
                 for candidate in candidates {
                     if let Ok(data) = self.ytdlp.extract(&candidate.id).await {
-                        self.fallback_id_map
-                            .set(video_id.to_string(), candidate.id.clone());
+                        if !bypass_fast_extract {
+                            self.fallback_id_map
+                                .set(video_id.to_string(), candidate.id.clone());
+                        }
                         self.telemetry.fallbacks_used.fetch_add(1, Ordering::Relaxed);
                         let resolved_id = if data.id.is_empty() {
                             candidate.id
@@ -1244,6 +1600,7 @@ impl StreamPipeline {
         force_reload: bool,
         mse_mode: bool,
         pcm_mode: bool,
+        pcm_ok: bool,
         pcm_sample_rate: Option<u32>,
         seek_seconds: u64,
     ) -> Result<Response, StreamError> {
@@ -1263,14 +1620,22 @@ impl StreamPipeline {
         } else {
             self.foreground_epoch.load(Ordering::Acquire)
         };
+        let _fg_fetch_guard = (*method == Method::GET).then(|| self.begin_foreground_fetch());
 
-        // 1. Instant disk cache hit before invoking extractor
-        if !force_reload {
+        // 1. Instant disk cache hit before invoking extractor (or purge stale cache on reload)
+        if force_reload {
+            self.purge_disk_cache_for_video(video_id, preferred_codec, format_pref);
+            self.evict_track_resolution_caches(video_id, preferred_codec, format_pref, None);
+            self.fallback_id_map.delete(video_id);
+        } else {
             if let Some(hit) = self.find_disk_cached_by_video_id(video_id, preferred_codec, format_pref)
             {
-                if pcm_mode && *method == Method::GET && cached_needs_pcm(&hit.mime_type) {
+                if (pcm_mode || pcm_ok)
+                    && *method == Method::GET
+                    && cached_needs_pcm(&hit.mime_type)
+                {
                     if let Some(ref ff) = self.sidecars.binaries.read().await.ffmpeg_path.clone() {
-                        if let Ok(resp) = self
+                        match self
                             .stream_cached_file_pcm(
                                 ff,
                                 &hit,
@@ -1281,22 +1646,30 @@ impl StreamPipeline {
                             )
                             .await
                         {
-                            return Ok(resp);
+                            Ok(resp) => return Ok(resp),
+                            Err(e) if e == "Download superseded" => {
+                                return Err(StreamError::internal(e));
+                            }
+                            Err(_) => {
+                                self.purge_cached_file(&hit.file_path);
+                            }
                         }
                     }
                 }
-                if live_requested {
-                    return Ok(mode_hint_response("native-cache"));
+                if hit.file_path.exists() {
+                    if live_requested {
+                        return Ok(mode_hint_response("native-cache"));
+                    }
+                    self.telemetry.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    self.telemetry.record_stream(
+                        video_id,
+                        &hit.resolved_id,
+                        "cache-hit",
+                        &hit.acodec,
+                        hit.abr,
+                    );
+                    return Ok(self.serve_cached_file(method, range_hdr, &hit, "cache-hit").await);
                 }
-                self.telemetry.cache_hits.fetch_add(1, Ordering::Relaxed);
-                self.telemetry.record_stream(
-                    video_id,
-                    &hit.resolved_id,
-                    "cache-hit",
-                    &hit.acodec,
-                    hit.abr,
-                );
-                return Ok(self.serve_cached_file(method, range_hdr, &hit, "cache-hit").await);
             }
         }
 
@@ -1307,9 +1680,12 @@ impl StreamPipeline {
 
         if !force_reload {
             if let Some(hit) = self.find_existing_cached_file(&resolved, format_pref) {
-                if pcm_mode && *method == Method::GET && cached_needs_pcm(&hit.mime_type) {
+                if (pcm_mode || pcm_ok)
+                    && *method == Method::GET
+                    && cached_needs_pcm(&hit.mime_type)
+                {
                     if let Some(ref ff) = self.sidecars.binaries.read().await.ffmpeg_path.clone() {
-                        if let Ok(resp) = self
+                        match self
                             .stream_cached_file_pcm(
                                 ff,
                                 &hit,
@@ -1320,22 +1696,30 @@ impl StreamPipeline {
                             )
                             .await
                         {
-                            return Ok(resp);
+                            Ok(resp) => return Ok(resp),
+                            Err(e) if e == "Download superseded" => {
+                                return Err(StreamError::internal(e));
+                            }
+                            Err(_) => {
+                                self.purge_cached_file(&hit.file_path);
+                            }
                         }
                     }
                 }
-                if live_requested {
-                    return Ok(mode_hint_response("native-cache"));
+                if hit.file_path.exists() {
+                    if live_requested {
+                        return Ok(mode_hint_response("native-cache"));
+                    }
+                    self.telemetry.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    self.telemetry.record_stream(
+                        video_id,
+                        &resolved.resolved_id,
+                        "cache-hit",
+                        &hit.acodec,
+                        hit.abr,
+                    );
+                    return Ok(self.serve_cached_file(method, range_hdr, &hit, "cache-hit").await);
                 }
-                self.telemetry.cache_hits.fetch_add(1, Ordering::Relaxed);
-                self.telemetry.record_stream(
-                    video_id,
-                    &resolved.resolved_id,
-                    "cache-hit",
-                    &hit.acodec,
-                    hit.abr,
-                );
-                return Ok(self.serve_cached_file(method, range_hdr, &hit, "cache-hit").await);
             }
         }
 
@@ -1362,7 +1746,7 @@ impl StreamPipeline {
         // 2b. Stateless live streaming (PCM AudioWorklet on AppleWebKit, MSE on Chromium/other)
         if live_requested && *method == Method::GET {
             if !use_fast_hls && resolved.ext == "m4a" && live_mode != LiveStreamMode::None {
-                return self
+                return match self
                     .stream_chunked_fmp4_live(
                         &resolved,
                         video_id,
@@ -1374,13 +1758,35 @@ impl StreamPipeline {
                         live_mode,
                         ffmpeg_path.as_deref(),
                     )
-                    .await;
+                    .await
+                {
+                    Ok(resp) => Ok(resp),
+                    Err(e) => {
+                        if e.message != "Download superseded" {
+                            self.evict_track_resolution_caches(
+                                video_id,
+                                preferred_codec,
+                                format_pref,
+                                Some(&resolved),
+                            );
+                        }
+                        Err(e)
+                    }
+                };
             }
 
             if !use_fast_hls && is_pipe_decodable_ext(&resolved.ext) {
-                if let LiveStreamMode::Pcm { sample_rate } = live_mode {
+                let upgrade_sample_rate = match live_mode {
+                    LiveStreamMode::Pcm { sample_rate } => Some(sample_rate),
+                    // Upgrade unplayable WebM/Ogg fallback tracks on AppleWebKit when pcm_ok=1
+                    _ if pcm_ok && matches!(resolved.ext.as_str(), "webm" | "ogg") => {
+                        Some(target_pcm_sr)
+                    }
+                    _ => None,
+                };
+                if let Some(sample_rate) = upgrade_sample_rate {
                     if let Some(ref ff) = ffmpeg_path {
-                        if let Ok(resp) = self
+                        match self
                             .stream_upstream_audio_pcm(
                                 &resolved,
                                 ff,
@@ -1394,21 +1800,47 @@ impl StreamPipeline {
                             )
                             .await
                         {
-                            return Ok(resp);
+                            Ok(resp) => return Ok(resp),
+                            Err(e) if e == "Download superseded" => {
+                                return Err(StreamError::internal(e));
+                            }
+                            Err(_) => {
+                                self.evict_track_resolution_caches(
+                                    video_id,
+                                    preferred_codec,
+                                    format_pref,
+                                    Some(&resolved),
+                                );
+                            }
                         }
                     }
                 }
             }
 
-            // For normal-length tracks (<= 25 min), skip live HLS transcoding and go straight
-            // to fast-hls-remux (~500ms full parallel download + disk cache -> 0ms instant replay).
-            if use_fast_hls && resolved.duration > 1500 && live_mode != LiveStreamMode::None {
+            // Use live segment streaming when seeking, for long tracks (>25min), or in live MSE/PCM
+            // mode when HLS is primary so seeking stays instant without waiting for full-track remux.
+            let prefer_live_hls = seek_seconds > 0
+                || resolved.duration > 1500
+                || (live_mode != LiveStreamMode::None
+                    && (resolved.url.contains(".m3u8") || resolved.total_size == 0));
+            if use_fast_hls && prefer_live_hls && live_mode != LiveStreamMode::None {
                 if let Some(ref ff) = ffmpeg_path {
-                    if let Ok(resp) = self
-                        .stream_hls_live(&resolved, ff, video_id, fg_epoch, live_mode)
+                    match self
+                        .stream_hls_live(&resolved, ff, video_id, seek_seconds, fg_epoch, live_mode)
                         .await
                     {
-                        return Ok(resp);
+                        Ok(resp) => return Ok(resp),
+                        Err(e) if e == "Download superseded" => {
+                            return Err(StreamError::internal(e));
+                        }
+                        Err(_) => {
+                            self.evict_track_resolution_caches(
+                                video_id,
+                                preferred_codec,
+                                format_pref,
+                                Some(&resolved),
+                            );
+                        }
                     }
                 }
             }
@@ -1502,20 +1934,35 @@ impl StreamPipeline {
             (0, None)
         };
 
-        self.serve_direct_upstream_range(
-            method,
-            range_hdr,
-            &resolved,
-            start,
-            end_opt,
-            video_id,
-            preferred_codec,
-            format_pref,
-            hint,
-            "direct-range-proxy",
-            fg_epoch,
-        )
-        .await
+        match self
+            .serve_direct_upstream_range(
+                method,
+                range_hdr,
+                &resolved,
+                start,
+                end_opt,
+                video_id,
+                preferred_codec,
+                format_pref,
+                hint,
+                "direct-range-proxy",
+                fg_epoch,
+            )
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(e) => {
+                if e.message != "Download superseded" {
+                    self.evict_track_resolution_caches(
+                        video_id,
+                        preferred_codec,
+                        format_pref,
+                        Some(&resolved),
+                    );
+                }
+                Err(e)
+            }
+        }
     }
 
     async fn serve_cached_file(
@@ -1947,26 +2394,31 @@ impl StreamPipeline {
         };
         let head_cache_hit = fetched_head.is_some();
 
-        // If this initial head probe is cancelled/aborted before completing, evict the half-used
-        // googlevideo.com URL from resolved_cache so re-clicking gets a fresh URL/cpn instead of
-        // hitting a stalled/throttled edge session on the next click.
+        // If this initial head probe fails (not when superseded by a newer track click), evict
+        // the half-used URL from resolved_cache so re-clicking gets a fresh URL instead of
+        // remaining poisoned. Never evict on normal track-switch cancellation.
         struct AbortedHeadGuard<'a> {
-            resolved_cache: &'a TTLCache<ResolvedAudio>,
+            pipeline: &'a StreamPipeline,
             cache_key: String,
+            init_key: String,
+            cancel: CancelSignal,
             completed: bool,
         }
         impl Drop for AbortedHeadGuard<'_> {
             fn drop(&mut self) {
-                if !self.completed {
-                    self.resolved_cache.delete(&self.cache_key);
+                if !self.completed && !self.cancel.is_cancelled() {
+                    self.pipeline.resolved_cache.delete(&self.cache_key);
+                    self.pipeline.mp4_init_cache.delete(&self.init_key);
                 }
             }
         }
         let mode_bucket = if format_pref == "turbo" { "turbo" } else { "std" };
         let res_cache_key = format!("{video_id}:{preferred_codec}:{mode_bucket}");
         let mut head_guard = AbortedHeadGuard {
-            resolved_cache: &self.resolved_cache,
+            pipeline: self,
             cache_key: res_cache_key,
+            init_key: init_cache_key.clone(),
+            cancel: init_cancel.clone(),
             completed: head_cache_hit,
         };
 
@@ -1989,6 +2441,43 @@ impl StreamPipeline {
                     Some(&mut init_cancel),
                 )
                 .await?;
+            if active.ext != "m4a" || active.url.contains(".m3u8") {
+                head_guard.completed = true;
+                if active.hls.is_some() && active.url.contains(".m3u8") {
+                    if let Some(ff) = ffmpeg_path {
+                        if live_mode != LiveStreamMode::None {
+                            if let Ok(resp) = self
+                                .stream_hls_live(&active, ff, video_id, seek_seconds, fg_epoch, live_mode)
+                                .await
+                            {
+                                return Ok(resp);
+                            }
+                        }
+                    }
+                }
+                if is_pipe_decodable_ext(&active.ext) {
+                    if let (LiveStreamMode::Pcm { sample_rate }, Some(ff)) = (live_mode, ffmpeg_path)
+                    {
+                        if let Ok(resp) = self
+                            .stream_upstream_audio_pcm(
+                                &active,
+                                ff,
+                                video_id,
+                                preferred_codec,
+                                format_pref,
+                                hint,
+                                seek_seconds,
+                                sample_rate,
+                                fg_epoch,
+                            )
+                            .await
+                        {
+                            return Ok(resp);
+                        }
+                    }
+                }
+                return Ok(mode_hint_response("native-stream"));
+            }
             if total_size == 0 {
                 if let Some(t) = head_total {
                     total_size = t;
@@ -2003,7 +2492,8 @@ impl StreamPipeline {
                 parsed.head_bytes = head_bytes.clone();
             }
             if total_size > 0 || !parsed.init_bytes.is_empty() {
-                self.mp4_init_cache.set(init_cache_key.clone(), parsed.clone());
+                let post_head_key = format!("{}:{}", active.resolved_id, active.format_id);
+                self.mp4_init_cache.set(post_head_key, parsed.clone());
             }
             head_guard.completed = true;
             cached_index = Some(parsed);
@@ -2032,7 +2522,7 @@ impl StreamPipeline {
             && mp4_index.has_sidx
             && mp4_index.segments.is_empty()
             && mp4_index.sidx_end_offset > HEAD_PROBE_BYTES
-            && mp4_index.sidx_end_offset <= 1024 * 1024
+            && mp4_index.sidx_end_offset <= 4 * 1024 * 1024
         {
             let full_end = if total_size > 0 {
                 (mp4_index.sidx_end_offset - 1).min(total_size - 1)
@@ -2064,7 +2554,8 @@ impl StreamPipeline {
                 } else if parsed.is_fmp4 && full_head.len() <= MAX_CACHED_HEAD_BYTES {
                     parsed.head_bytes = full_head;
                 }
-                self.mp4_init_cache.set(init_cache_key.clone(), parsed.clone());
+                let post_sidx_key = format!("{}:{}", active.resolved_id, active.format_id);
+                self.mp4_init_cache.set(post_sidx_key, parsed.clone());
                 mp4_index = parsed;
             }
         }
@@ -2073,16 +2564,19 @@ impl StreamPipeline {
         let mut seek_start_secs = 0.0f64;
         let mut first_payload: Option<Bytes> = None;
         let mut next_offset: u64 = 0;
+        let mut switched_on_seek: Option<ResolvedAudio> = None;
 
         if seek_seconds > 0 {
-            if let Some((seg_offset, seg_secs)) = lookup_sidx_seek(&mp4_index.segments, seek_seconds)
+            if let Some((seg_offset, seg_secs, window_bytes)) =
+                lookup_sidx_seek_window(&mp4_index.segments, seek_seconds, SEEK_PROBE_BYTES)
             {
                 let first_seg_end = if total_size > 0 {
-                    (seg_offset + SEEK_PROBE_BYTES - 1).min(total_size - 1)
+                    (seg_offset + window_bytes - 1).min(total_size - 1)
                 } else {
-                    seg_offset + SEEK_PROBE_BYTES - 1
+                    seg_offset + window_bytes - 1
                 };
                 if seg_offset <= first_seg_end && !mp4_index.init_bytes.is_empty() {
+                    let pre_seek_active = active.clone();
                     let (media_chunk, media_total) = self
                         .fetch_chunk_with_403_refresh(
                             &mut active,
@@ -2094,21 +2588,32 @@ impl StreamPipeline {
                             Some(&mut init_cancel),
                         )
                         .await?;
-                    if total_size == 0 {
-                        if let Some(t) = media_total {
-                            total_size = t;
+                    if !is_same_byte_stream(&pre_seek_active, &active) {
+                        if matches!(live_mode, LiveStreamMode::Pcm { .. }) {
+                            switched_on_seek = Some(active.clone());
+                            seek_applied = true;
+                            seek_start_secs = seek_seconds as f64;
+                            first_payload = Some(Bytes::new());
+                        } else {
+                            return Err(StreamError::internal("Stream source changed during seek"));
                         }
-                    }
-                    if !media_chunk.is_empty() {
-                        let mut combined = Vec::with_capacity(
-                            mp4_index.init_bytes.len() + media_chunk.len(),
-                        );
-                        combined.extend_from_slice(&mp4_index.init_bytes);
-                        combined.extend_from_slice(&media_chunk);
-                        seek_applied = true;
-                        seek_start_secs = seg_secs;
-                        next_offset = seg_offset + media_chunk.len() as u64;
-                        first_payload = Some(Bytes::from(combined));
+                    } else {
+                        if total_size == 0 {
+                            if let Some(t) = media_total {
+                                total_size = t;
+                            }
+                        }
+                        if !media_chunk.is_empty() {
+                            let mut combined = Vec::with_capacity(
+                                mp4_index.init_bytes.len() + media_chunk.len(),
+                            );
+                            combined.extend_from_slice(&mp4_index.init_bytes);
+                            combined.extend_from_slice(&media_chunk);
+                            seek_applied = true;
+                            seek_start_secs = seg_secs;
+                            next_offset = seg_offset + media_chunk.len() as u64;
+                            first_payload = Some(Bytes::from(combined));
+                        }
                     }
                 }
             }
@@ -2158,6 +2663,7 @@ impl StreamPipeline {
                         mp4_index.sidx_end_offset + 128 * 1024 - 1
                     };
                     if target_end >= head_len {
+                        let pre_extra = active.clone();
                         if let Ok((extra, extra_total)) = self
                             .fetch_chunk_with_403_refresh(
                                 &mut active,
@@ -2170,12 +2676,12 @@ impl StreamPipeline {
                             )
                             .await
                         {
-                            if total_size == 0 {
-                                if let Some(t) = extra_total {
-                                    total_size = t;
+                            if is_same_byte_stream(&pre_extra, &active) && !extra.is_empty() {
+                                if total_size == 0 {
+                                    if let Some(t) = extra_total {
+                                        total_size = t;
+                                    }
                                 }
-                            }
-                            if !extra.is_empty() {
                                 let mut combined = Vec::with_capacity(head.len() + extra.len());
                                 combined.extend_from_slice(&head);
                                 combined.extend_from_slice(&extra);
@@ -2187,7 +2693,8 @@ impl StreamPipeline {
                 if head.len() <= MAX_CACHED_HEAD_BYTES && head.len() > mp4_index.head_bytes.len() {
                     mp4_index.head_bytes = head.clone();
                     mp4_index.total_size = total_size;
-                    self.mp4_init_cache.set(init_cache_key, mp4_index.clone());
+                    let post_grow_key = format!("{}:{}", active.resolved_id, active.format_id);
+                    self.mp4_init_cache.set(post_grow_key, mp4_index.clone());
                 }
                 next_offset = head.len() as u64;
                 head
@@ -2196,89 +2703,22 @@ impl StreamPipeline {
 
         let cancelled = Arc::new(AtomicBool::new(false));
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let worker_wake = Arc::new(tokio::sync::Notify::new());
+        let commit_wake = Arc::new(tokio::sync::Notify::new());
         let cancel_guard = LiveCancelGuard {
             cancelled: cancelled.clone(),
             cancel_tx,
-            notifies: Vec::new(),
+            notifies: vec![worker_wake.clone(), commit_wake.clone()],
         };
-
-        enum FeedSink {
-            Direct(tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>),
-            Pipe {
-                stdin: tokio::process::ChildStdin,
-                err_tx: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
-            },
-        }
-        impl FeedSink {
-            async fn write_chunk(
-                &mut self,
-                bytes: Bytes,
-                cancel: &mut CancelSignal,
-            ) -> bool {
-                match self {
-                    Self::Direct(tx) => tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => false,
-                        res = tx.send(Ok(bytes)) => res.is_ok(),
-                    },
-                    Self::Pipe { stdin, .. } => tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => false,
-                        res = stdin.write_all(&bytes) => res.is_ok(),
-                    },
-                }
-            }
-            async fn send_err(&self, err: std::io::Error) {
-                match self {
-                    Self::Direct(tx) => {
-                        let _ = tx.send(Err(err)).await;
-                    }
-                    Self::Pipe { err_tx, .. } => {
-                        let _ = err_tx.send(Err(err)).await;
-                    }
-                }
-            }
-        }
 
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(
             if matches!(live_mode, LiveStreamMode::Pcm { .. }) {
-                12
+                6
             } else {
-                4
+                3
             },
         );
-
-        let mut sink = match live_mode {
-            LiveStreamMode::Pcm { sample_rate } => {
-                let ff = ffmpeg_path.ok_or_else(|| StreamError::internal("ffmpeg unavailable"))?;
-                let sr_str = sample_rate.to_string();
-                let (child, stdin_opt, stdout) = spawn_ffmpeg_pipe(
-                    ff,
-                    &["-f", "mp4", "-i", "pipe:0"],
-                    &["-vn", "-f", "f32le", "-ac", "2", "-ar", &sr_str, "pipe:1"],
-                    true,
-                )
-                .map_err(StreamError::internal)?;
-                let stdin = stdin_opt.ok_or_else(|| StreamError::internal("ffmpeg stdin missing"))?;
-                let out_cancel = CancelSignal::combined(
-                    Some(cancelled.clone()),
-                    Some(cancel_rx.clone()),
-                    Some((self.foreground_epoch_tx.subscribe(), fg_epoch)),
-                );
-                spawn_ffmpeg_stdout_reader(
-                    child,
-                    stdout,
-                    tx.clone(),
-                    out_cancel,
-                    cancelled.clone(),
-                );
-                FeedSink::Pipe {
-                    stdin,
-                    err_tx: tx,
-                }
-            }
-            _ => FeedSink::Direct(tx),
-        };
+        let bytes_emitted = Arc::new(AtomicU64::new(0));
 
         let active_acodec = active.acodec.clone();
         let active_abr = active.abr;
@@ -2291,79 +2731,682 @@ impl StreamPipeline {
         let hint_clone = hint.clone();
         let cancelled_bg = cancelled.clone();
         let fg_epoch_rx = self.foreground_epoch_tx.subscribe();
+        let ff_owned = ffmpeg_path.map(Path::to_path_buf);
 
-        tokio::spawn(async move {
-            let mut bg_cancel = CancelSignal::combined(
-                Some(cancelled_bg.clone()),
-                Some(cancel_rx),
-                Some((fg_epoch_rx, fg_epoch)),
-            );
-            if bg_cancel.is_cancelled() || !sink.write_chunk(first_payload, &mut bg_cancel).await {
-                return;
-            }
-            let mut chunks_sent: u32 = 0;
-            loop {
-                if bg_cancel.is_cancelled() {
-                    break;
-                }
-                if total_size > 0 && next_offset >= total_size {
-                    break;
-                }
-                let step = if chunks_sent < 2 {
-                    EARLY_CHUNK_SIZE
-                } else {
-                    CHUNK_SIZE
-                };
-                let end = if total_size > 0 {
-                    (next_offset + step - 1).min(total_size - 1)
-                } else {
-                    next_offset + step - 1
-                };
-                let range = format!("bytes={next_offset}-{end}");
-                match pipeline
-                    .fetch_chunk_with_403_refresh_outcome(
-                        &mut active,
-                        &mut failed_clients,
-                        &pref_codec,
-                        &fmt_pref,
-                        &hint_clone,
-                        &range,
-                        Some(&mut bg_cancel),
+        if let Some(switched_src) = switched_on_seek {
+            let sample_rate = match live_mode {
+                LiveStreamMode::Pcm { sample_rate } => sample_rate,
+                _ => 48_000,
+            };
+            let ff = ff_owned.ok_or_else(|| StreamError::internal("ffmpeg unavailable"))?;
+            let tx_cont = tx.clone();
+            let cancel_rx_cont = cancel_rx.clone();
+            let cancelled_cont = cancelled_bg.clone();
+            let p_cont = pipeline.clone();
+            let pref_c = pref_codec.clone();
+            let fmt_p = fmt_pref.clone();
+            let hint_c = hint_clone.clone();
+            tokio::spawn(async move {
+                p_cont
+                    .stream_pcm_continuation(
+                        switched_src,
+                        &ff,
+                        &pref_c,
+                        &fmt_p,
+                        &hint_c,
+                        sample_rate,
+                        seek_start_secs,
+                        tx_cont,
+                        fg_epoch,
+                        cancelled_cont,
+                        cancel_rx_cont,
                     )
-                    .await
-                {
-                    Ok(ChunkFetchOutcome::Bytes { data: bytes, .. }) => {
-                        if bg_cancel.is_cancelled() || bytes.is_empty() {
-                            break;
-                        }
-                        let len = bytes.len() as u64;
-                        next_offset += len;
-                        chunks_sent = chunks_sent.saturating_add(1);
-                        if !sink.write_chunk(bytes, &mut bg_cancel).await {
-                            break;
-                        }
-                        if total_size == 0 && len < step {
-                            break;
-                        }
+                    .await;
+            });
+        } else {
+            let pcm_trim_secs = if seek_applied && matches!(live_mode, LiveStreamMode::Pcm { .. }) {
+                let delta = (seek_seconds as f64 - seek_start_secs).max(0.0);
+                if delta > 0.05 {
+                    seek_start_secs += delta;
+                    delta
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            let initial_pipe = match live_mode {
+                LiveStreamMode::Pcm { sample_rate } => {
+                    let ff = ffmpeg_path.ok_or_else(|| StreamError::internal("ffmpeg unavailable"))?;
+                    let sr_str = sample_rate.to_string();
+                    let trim_str = format!("{pcm_trim_secs:.3}");
+                    let mut out_args: Vec<&str> = Vec::with_capacity(9);
+                    if pcm_trim_secs > 0.0 {
+                        out_args.push("-ss");
+                        out_args.push(&trim_str);
                     }
-                    Ok(ChunkFetchOutcome::Eof) => break,
-                    Ok(ChunkFetchOutcome::Forbidden) => {
-                        sink.send_err(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            "Upstream HTTP 403",
-                        ))
-                        .await;
-                        break;
-                    }
-                    Err(e) => {
-                        if !bg_cancel.is_cancelled() {
-                            sink.send_err(std::io::Error::other(e)).await;
+                    out_args.extend_from_slice(&["-vn", "-f", "f32le", "-ac", "2", "-ar", &sr_str, "pipe:1"]);
+                    let (child, stdin_opt, stdout) = spawn_ffmpeg_pipe(
+                        ff,
+                        &["-f", "mp4", "-i", "pipe:0"],
+                        &out_args,
+                        true,
+                    )
+                    .map_err(StreamError::internal)?;
+                    let stdin = stdin_opt.ok_or_else(|| StreamError::internal("ffmpeg stdin missing"))?;
+                    let out_cancel = CancelSignal::combined(
+                        Some(cancelled.clone()),
+                        Some(cancel_rx.clone()),
+                        Some((self.foreground_epoch_tx.subscribe(), fg_epoch)),
+                    );
+                    let reader_handle = spawn_ffmpeg_stdout_reader(
+                        child,
+                        stdout,
+                        tx.clone(),
+                        out_cancel,
+                        cancelled.clone(),
+                        Some(bytes_emitted.clone()),
+                    );
+                    Some((stdin, reader_handle, sample_rate))
+                }
+                _ => None,
+            };
+
+            let (sink, comp_rx_opt) = if initial_pipe.is_some() {
+                // Bounded ~2 MB compressed buffer for PCM mode; MSE mode writes directly to `tx`.
+                let (comp_tx, comp_rx) = tokio::sync::mpsc::channel::<CompressedStreamEvent>(4);
+                (LiveChunkSink::Pcm(comp_tx), Some(comp_rx))
+            } else {
+                (LiveChunkSink::Mse(tx.clone()), None)
+            };
+            let can_cache_tee = seek_seconds == 0
+                && total_size > 0
+                && total_size <= PROGRESSIVE_CACHE_THRESHOLD_BYTES
+                && ff_owned.is_some();
+
+            let p_prod = pipeline.clone();
+            let prod_video_id = video_id.to_string();
+            let mut prod_active = active.clone();
+            let mut prod_failed = failed_clients;
+            let prod_pref_codec = pref_codec.clone();
+            let prod_fmt_pref = fmt_pref.clone();
+            let prod_hint = hint_clone.clone();
+            let prod_cancel = CancelSignal::combined(
+                Some(cancelled_bg.clone()),
+                Some(cancel_rx.clone()),
+                Some((fg_epoch_rx.clone(), fg_epoch)),
+            );
+            let prod_ff = ff_owned.clone();
+            let first_payload_prod = first_payload.clone();
+
+            tokio::spawn(async move {
+                let mut cancel = prod_cancel;
+                let final_path = p_prod
+                    .audio_disk_cache
+                    .file_path(&prod_active.cache_filename);
+                let mut part_guard = TempPartCleanupGuard { path: None };
+                let mut part_file: Option<tokio::fs::File> = None;
+                let mut tee_guard: Option<LiveTeeGuard> = None;
+
+                if can_cache_tee && !final_path.exists() {
+                    let already_active = {
+                        let dl_guard = p_prod
+                            .active_downloads
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let dl_busy = dl_guard.contains_key(&final_path);
+                        drop(dl_guard);
+                        if dl_busy {
+                            true
+                        } else {
+                            let mut tee_set = p_prod
+                                .active_live_tees
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            !tee_set.insert(final_path.clone())
                         }
-                        break;
+                    };
+                    if !already_active {
+                        tee_guard = Some(LiveTeeGuard {
+                            set: p_prod.active_live_tees.clone(),
+                            key: final_path.clone(),
+                        });
+                        let tmp_seq = p_prod.temp_seq.fetch_add(1, Ordering::Relaxed);
+                        let tmp_part = PathBuf::from(format!(
+                            "{}.{}.{}.live.part",
+                            final_path.display(),
+                            now_ms(),
+                            tmp_seq
+                        ));
+                        if let Ok(mut fh) = tokio::fs::File::create(&tmp_part).await {
+                            if fh.write_all(&first_payload_prod).await.is_ok() {
+                                part_guard.path = Some(tmp_part);
+                                part_file = Some(fh);
+                            } else {
+                                let _ = tokio::fs::remove_file(&tmp_part).await;
+                                tee_guard = None;
+                            }
+                        } else {
+                            tee_guard = None;
+                        }
                     }
                 }
+
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let sent_first = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => false,
+                    res = sink.send_chunk(first_payload_prod) => res,
+                };
+                if !sent_first {
+                    return;
+                }
+
+                let mut completed_cleanly = false;
+                let mut chunks_sent: u32 = 0;
+
+                if total_size > 0 {
+                    let max_lookahead_chunks: usize =
+                        if total_size > PROGRESSIVE_CACHE_THRESHOLD_BYTES {
+                            3
+                        } else {
+                            4
+                        };
+                    const WORKERS_COUNT: usize = 2;
+
+                    'outer: while next_offset < total_size && !cancel.is_cancelled() {
+                        let mut ranges = Vec::new();
+                        let mut s = next_offset;
+                        let mut c_idx = chunks_sent;
+                        while s < total_size {
+                            let step = if c_idx < 2 {
+                                EARLY_CHUNK_SIZE
+                            } else {
+                                CHUNK_SIZE
+                            };
+                            let e = (s + step - 1).min(total_size - 1);
+                            ranges.push((s, e));
+                            s = e + 1;
+                            c_idx = c_idx.saturating_add(1);
+                        }
+                        let total_ranges = ranges.len();
+                        let shared_ranges = Arc::new(ranges);
+                        let ready_map: Arc<Mutex<HashMap<usize, Bytes>>> =
+                            Arc::new(Mutex::new(HashMap::new()));
+                        let next_fetch = Arc::new(AtomicUsize::new(0));
+                        let next_commit_atomic = Arc::new(AtomicUsize::new(0));
+                        let first_fail: Arc<StdMutex<Option<(usize, ChunkFail)>>> =
+                            Arc::new(StdMutex::new(None));
+                        let (batch_cancel_tx, _) = watch::channel(false);
+
+                        let workers_n = total_ranges.min(WORKERS_COUNT);
+                        let mut workers = Vec::with_capacity(workers_n);
+                        for _ in 0..workers_n {
+                            let http = p_prod.http.clone();
+                            let url = prod_active.url.clone();
+                            let hdrs = prod_active.headers.clone();
+                            let avail_ms = prod_active.available_at_ms;
+                            let sr = shared_ranges.clone();
+                            let rm = ready_map.clone();
+                            let nf = next_fetch.clone();
+                            let nca = next_commit_atomic.clone();
+                            let ff_fail = first_fail.clone();
+                            let ww = worker_wake.clone();
+                            let cw = commit_wake.clone();
+                            let mut w_cancel = CancelSignal::combined(
+                                cancel.flag.clone(),
+                                Some(batch_cancel_tx.subscribe()),
+                                cancel.epoch_rx.clone(),
+                            );
+                            workers.push(tokio::spawn(async move {
+                                loop {
+                                    if w_cancel.is_cancelled() {
+                                        break;
+                                    }
+                                    let idx = nf.fetch_add(1, Ordering::Relaxed);
+                                    if idx >= sr.len() {
+                                        break;
+                                    }
+                                    {
+                                        let fail_guard = ff_fail.lock().unwrap_or_else(|e| e.into_inner());
+                                        if fail_guard.as_ref().is_some_and(|(fi, _)| *fi <= idx) {
+                                            break;
+                                        }
+                                    }
+                                    loop {
+                                        let notified = cw.notified();
+                                        if idx < nca.load(Ordering::Acquire).saturating_add(max_lookahead_chunks)
+                                        {
+                                            break;
+                                        }
+                                        if w_cancel.is_cancelled() {
+                                            return;
+                                        }
+                                        {
+                                            let fail_guard = ff_fail.lock().unwrap_or_else(|e| e.into_inner());
+                                            if fail_guard.as_ref().is_some_and(|(fi, _)| *fi <= idx) {
+                                                return;
+                                            }
+                                        }
+                                        tokio::select! {
+                                            biased;
+                                            _ = w_cancel.cancelled() => return,
+                                            _ = notified => {}
+                                        }
+                                    }
+
+                                    if wait_until_ms_cancellable(avail_ms, Some(&mut w_cancel))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                    let (rs, re) = sr[idx];
+                                    let range = format!("bytes={rs}-{re}");
+                                    match fetch_range_chunk_with_retry(
+                                        &http,
+                                        &url,
+                                        &hdrs,
+                                        Some(&range),
+                                        Some(&mut w_cancel),
+                                    )
+                                    .await
+                                    {
+                                        Ok(ChunkFetchOutcome::Bytes { data, .. }) => {
+                                            rm.lock().await.insert(idx, data);
+                                            ww.notify_one();
+                                        }
+                                        Ok(ChunkFetchOutcome::Eof) => {
+                                            record_earliest_chunk_fail(&ff_fail, idx, ChunkFail::Eof);
+                                            ww.notify_one();
+                                            break;
+                                        }
+                                        Ok(ChunkFetchOutcome::Forbidden) => {
+                                            record_earliest_chunk_fail(
+                                                &ff_fail,
+                                                idx,
+                                                ChunkFail::Forbidden,
+                                            );
+                                            ww.notify_one();
+                                            break;
+                                        }
+                                        Err(e) => {
+                                            if !w_cancel.is_cancelled() {
+                                                record_earliest_chunk_fail(
+                                                    &ff_fail,
+                                                    idx,
+                                                    ChunkFail::Err(e),
+                                                );
+                                                ww.notify_one();
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }));
+                        }
+
+                        let mut next_commit = 0usize;
+                        let mut batch_switch: Option<ChunkFail> = None;
+
+                        while next_commit < total_ranges {
+                            if cancel.is_cancelled() {
+                                let _ = batch_cancel_tx.send_replace(true);
+                                commit_wake.notify_waiters();
+                                for w in workers {
+                                    let _ = w.await;
+                                }
+                                return;
+                            }
+                            let notified = worker_wake.notified();
+                            if let Some(chunk) = ready_map.lock().await.remove(&next_commit) {
+                                if chunk.is_empty() {
+                                    batch_switch = Some(ChunkFail::Eof);
+                                    break;
+                                }
+                                let (exp_s, exp_e) = shared_ranges[next_commit];
+                                let expected_len = exp_e - exp_s + 1;
+                                let len = chunk.len() as u64;
+                                if let Some(ref mut fh) = part_file {
+                                    if len != expected_len || fh.write_all(&chunk).await.is_err() {
+                                        part_file = None;
+                                        tee_guard = None;
+                                        if let Some(p) = part_guard.disarm() {
+                                            let _ = tokio::fs::remove_file(p).await;
+                                        }
+                                    }
+                                }
+                                next_offset += len;
+                                chunks_sent = chunks_sent.saturating_add(1);
+                                next_commit += 1;
+                                next_commit_atomic.store(next_commit, Ordering::Release);
+                                commit_wake.notify_waiters();
+
+                                let send_ok = tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => false,
+                                    res = sink.send_chunk(chunk) => res,
+                                };
+                                if !send_ok {
+                                    let _ = batch_cancel_tx.send_replace(true);
+                                    commit_wake.notify_waiters();
+                                    for w in workers {
+                                        let _ = w.await;
+                                    }
+                                    return;
+                                }
+                                continue;
+                            }
+
+                            let fail_here = {
+                                let guard = first_fail.lock().unwrap_or_else(|e| e.into_inner());
+                                match *guard {
+                                    Some((fi, ref f)) if fi == next_commit => Some(f.clone()),
+                                    _ => None,
+                                }
+                            };
+                            if let Some(f) = fail_here {
+                                batch_switch = Some(f);
+                                break;
+                            }
+
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => {
+                                    let _ = batch_cancel_tx.send_replace(true);
+                                    commit_wake.notify_waiters();
+                                    for w in workers {
+                                        let _ = w.await;
+                                    }
+                                    return;
+                                }
+                                _ = notified => {}
+                            }
+                        }
+
+                        let _ = batch_cancel_tx.send_replace(true);
+                        commit_wake.notify_waiters();
+                        for w in workers {
+                            let _ = w.await;
+                        }
+
+                        match batch_switch {
+                            None => {
+                                if next_offset >= total_size {
+                                    completed_cleanly = true;
+                                }
+                                break 'outer;
+                            }
+                            Some(ChunkFail::Eof) => break 'outer,
+                            Some(ChunkFail::Forbidden) | Some(ChunkFail::Err(_)) => {
+                                let orig_err = match batch_switch {
+                                    Some(ChunkFail::Err(s)) => Some(s),
+                                    _ => None,
+                                };
+                                let refresh_fut = p_prod.refresh_after_403_opts(
+                                    &prod_active,
+                                    &mut prod_failed,
+                                    &prod_pref_codec,
+                                    &prod_fmt_pref,
+                                    &prod_hint,
+                                    false,
+                                );
+                                let refreshed_res = tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => return,
+                                    res = refresh_fut => res,
+                                };
+                                match refreshed_res {
+                                    Ok(refreshed) if is_same_byte_stream(&prod_active, &refreshed) => {
+                                        prod_active = refreshed;
+                                        continue 'outer;
+                                    }
+                                    Ok(refreshed) => {
+                                        drop(part_file.take());
+                                        drop(tee_guard.take());
+                                        if let Some(p) = part_guard.disarm() {
+                                            let _ = tokio::fs::remove_file(p).await;
+                                        }
+                                        sink.send_switch(refreshed).await;
+                                        return;
+                                    }
+                                    Err(e) => {
+                                        p_prod.evict_track_resolution_caches(
+                                            &prod_video_id,
+                                            &prod_pref_codec,
+                                            &prod_fmt_pref,
+                                            Some(&prod_active),
+                                        );
+                                        sink.send_error(std::io::Error::other(
+                                            orig_err.unwrap_or(e.message),
+                                        ))
+                                        .await;
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    loop {
+                        if cancel.is_cancelled() {
+                            return;
+                        }
+                        let step = if chunks_sent < 2 {
+                            EARLY_CHUNK_SIZE
+                        } else {
+                            CHUNK_SIZE
+                        };
+                        let end = next_offset + step - 1;
+                        let range = format!("bytes={next_offset}-{end}");
+                        match fetch_range_chunk_with_retry(
+                            &p_prod.http,
+                            &prod_active.url,
+                            &prod_active.headers,
+                            Some(&range),
+                            Some(&mut cancel),
+                        )
+                        .await
+                        {
+                            Ok(ChunkFetchOutcome::Bytes { data: bytes, .. }) => {
+                                if cancel.is_cancelled() || bytes.is_empty() {
+                                    break;
+                                }
+                                let len = bytes.len() as u64;
+                                next_offset += len;
+                                chunks_sent = chunks_sent.saturating_add(1);
+                                let send_ok = tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => false,
+                                    res = sink.send_chunk(bytes) => res,
+                                };
+                                if !send_ok {
+                                    return;
+                                }
+                                if len < step {
+                                    break;
+                                }
+                            }
+                            Ok(ChunkFetchOutcome::Eof) => break,
+                            Ok(ChunkFetchOutcome::Forbidden) | Err(_) => {
+                                let refresh_fut = p_prod.refresh_after_403_opts(
+                                    &prod_active,
+                                    &mut prod_failed,
+                                    &prod_pref_codec,
+                                    &prod_fmt_pref,
+                                    &prod_hint,
+                                    false,
+                                );
+                                let refreshed_res = tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => return,
+                                    res = refresh_fut => res,
+                                };
+                                match refreshed_res {
+                                    Ok(refreshed) if is_same_byte_stream(&prod_active, &refreshed) => {
+                                        prod_active = refreshed;
+                                    }
+                                    Ok(refreshed) => {
+                                        sink.send_switch(refreshed).await;
+                                        return;
+                                    }
+                                    Err(e) => {
+                                        p_prod.evict_track_resolution_caches(
+                                            &prod_video_id,
+                                            &prod_pref_codec,
+                                            &prod_fmt_pref,
+                                            Some(&prod_active),
+                                        );
+                                        sink.send_error(std::io::Error::other(e.message)).await;
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // If the full M4A downloaded cleanly from byte 0, remux to faststart cache in background
+                if completed_cleanly {
+                    if let Some(mut fh) = part_file.take() {
+                        if fh.flush().await.is_ok() {
+                            drop(fh);
+                            if let (Some(part_p), Some(ff_p)) = (part_guard.disarm(), prod_ff) {
+                                let remux_tee_guard = tee_guard.take();
+                                tokio::spawn(async move {
+                                    let _tee_guard = remux_tee_guard;
+                                    let fast_seq = p_prod.temp_seq.fetch_add(1, Ordering::Relaxed);
+                                    let fast_p = PathBuf::from(format!(
+                                        "{}.{}.{}.fast.m4a",
+                                        final_path.display(),
+                                        now_ms(),
+                                        fast_seq
+                                    ));
+                                    let remux_ok = !final_path.exists()
+                                        && remux_to_faststart_m4a(&ff_p, &part_p, &fast_p)
+                                            .await
+                                            .is_ok()
+                                        && std::fs::metadata(&fast_p)
+                                            .map(|m| m.len() > 0)
+                                            .unwrap_or(false)
+                                        && !is_fragmented_mp4(&fast_p)
+                                        && rename_part_to_final(&fast_p, &final_path).await.is_ok();
+                                    let _ = tokio::fs::remove_file(&part_p).await;
+                                    if !remux_ok {
+                                        let _ = tokio::fs::remove_file(&fast_p).await;
+                                    } else {
+                                        p_prod
+                                            .verified_cache_meta
+                                            .delete(&final_path.to_string_lossy());
+                                        p_prod.audio_disk_cache.prune_if_needed().await;
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+            });
+
+            // Consumer / Feeder Task (only used in PCM mode; MSE mode writes directly to tx)
+            if let Some(mut comp_rx) = comp_rx_opt {
+                let p_feed = pipeline.clone();
+                let feed_pref_codec = pref_codec;
+                let feed_fmt_pref = fmt_pref;
+                let feed_hint = hint_clone;
+                let feed_cancelled_bg = cancelled_bg;
+                let feed_cancel_rx = cancel_rx;
+                let tx_ref = tx.clone();
+
+                tokio::spawn(async move {
+                    let mut bg_cancel = CancelSignal::combined(
+                        Some(feed_cancelled_bg.clone()),
+                        Some(feed_cancel_rx.clone()),
+                        Some((fg_epoch_rx, fg_epoch)),
+                    );
+                    let mut pipe_state = initial_pipe;
+
+                    loop {
+                        let ev = tokio::select! {
+                            biased;
+                            _ = bg_cancel.cancelled() => break,
+                            item = comp_rx.recv() => item,
+                        };
+                        let Some(ev) = ev else {
+                            break;
+                        };
+                        match ev {
+                            CompressedStreamEvent::Chunk(bytes) => {
+                                let ok = match pipe_state {
+                                    Some((ref mut stdin, _, _)) => tokio::select! {
+                                        biased;
+                                        _ = bg_cancel.cancelled() => false,
+                                        res = stdin.write_all(&bytes) => res.is_ok(),
+                                    },
+                                    None => tokio::select! {
+                                        biased;
+                                        _ = bg_cancel.cancelled() => false,
+                                        res = tx_ref.send(Ok(bytes)) => res.is_ok(),
+                                    },
+                                };
+                                if !ok {
+                                    break;
+                                }
+                            }
+                            CompressedStreamEvent::SwitchSource(refreshed) => {
+                                if let Some((stdin, reader_handle, sample_rate)) = pipe_state.take()
+                                {
+                                    drop(stdin);
+                                    let _ = reader_handle.await;
+                                    if bg_cancel.is_cancelled()
+                                        || feed_cancelled_bg.load(Ordering::Acquire)
+                                    {
+                                        return;
+                                    }
+                                    let Some(ref ff) = ff_owned else {
+                                        return;
+                                    };
+                                    let resume_secs = seek_start_secs
+                                        + (bytes_emitted.load(Ordering::Acquire) as f64
+                                            / (8.0 * sample_rate as f64));
+                                    p_feed
+                                        .stream_pcm_continuation(
+                                            refreshed,
+                                            ff,
+                                            &feed_pref_codec,
+                                            &feed_fmt_pref,
+                                            &feed_hint,
+                                            sample_rate,
+                                            resume_secs,
+                                            tx_ref,
+                                            fg_epoch,
+                                            feed_cancelled_bg,
+                                            feed_cancel_rx,
+                                        )
+                                        .await;
+                                    return;
+                                } else {
+                                    let _ = tx_ref
+                                        .send(Err(std::io::Error::new(
+                                            std::io::ErrorKind::PermissionDenied,
+                                            "Mid-stream source switched",
+                                        )))
+                                        .await;
+                                    return;
+                                }
+                            }
+                            CompressedStreamEvent::Error(e) => {
+                                if !bg_cancel.is_cancelled() {
+                                    let _ = tx_ref.send(Err(e)).await;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                });
             }
-        });
+        }
 
         let first_chunk = if matches!(live_mode, LiveStreamMode::Pcm { .. }) {
             match recv_first_live_chunk(&mut rx, &mut init_cancel, "PCM stream").await {
@@ -2424,7 +3467,516 @@ impl StreamPipeline {
             active_abr,
         );
 
-        Ok(self.build_live_stream_response(headers, first_chunk, rx, cancel_guard))
+        let pacer = match live_mode {
+            LiveStreamMode::Pcm { sample_rate } => Some(StreamPacer::pcm(sample_rate)),
+            LiveStreamMode::Mse if total_size > PROGRESSIVE_CACHE_THRESHOLD_BYTES => {
+                Some(StreamPacer::long_mse())
+            }
+            _ => None,
+        };
+
+        Ok(self.build_live_stream_response(headers, first_chunk, rx, cancel_guard, pacer))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_pcm_continuation(
+        self: &Arc<Self>,
+        initial_source: ResolvedAudio,
+        ffmpeg_path: &Path,
+        preferred_codec: &str,
+        format_pref: &str,
+        hint: &TrackHint,
+        sample_rate: u32,
+        resume_secs: f64,
+        tx: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+        fg_epoch: u64,
+        cancelled: Arc<AtomicBool>,
+        cancel_rx: watch::Receiver<bool>,
+    ) {
+        if initial_source.duration > 0
+            && resume_secs >= (initial_source.duration as f64 - 0.5).max(0.0)
+        {
+            return;
+        }
+        let mut active = initial_source;
+        let mut failed_clients: Vec<String> = Vec::new();
+        let mut cancel = CancelSignal::combined(
+            Some(cancelled.clone()),
+            Some(cancel_rx.clone()),
+            Some((self.foreground_epoch_tx.subscribe(), fg_epoch)),
+        );
+        if cancel.is_cancelled() {
+            return;
+        }
+
+        let sr_str = sample_rate.to_string();
+        let seek_str = format!("{:.3}", resume_secs.max(0.0));
+        let send_cont_err = |cur: &ResolvedAudio, msg: String| {
+            self.evict_track_resolution_caches(
+                &cur.original_id,
+                preferred_codec,
+                format_pref,
+                Some(cur),
+            );
+            let tx_err = tx.clone();
+            async move {
+                let _ = tx_err.send(Err(std::io::Error::other(msg))).await;
+            }
+        };
+
+        // 1. HLS fallback continuation (jumps directly to the segment covering `resume_secs`)
+        if let Some(ref hls) = active.hls {
+            if active.url.contains(".m3u8") || active.total_size == 0 {
+                if wait_until_ms_cancellable(hls.available_at_ms, Some(&mut cancel))
+                    .await
+                    .is_err()
+                {
+                    if !cancel.is_cancelled() {
+                        send_cont_err(&active, "HLS source wait cancelled".to_string()).await;
+                    }
+                    return;
+                }
+                let hls_list = match fetch_hls_segments_list(
+                    &self.http,
+                    hls,
+                    Some(&mut cancel),
+                    "Download superseded",
+                )
+                .await
+                {
+                    Ok(list) => list,
+                    Err(e) => {
+                        if !cancel.is_cancelled() && e != "Download superseded" {
+                            send_cont_err(&active, e).await;
+                        }
+                        return;
+                    }
+                };
+                if hls_list.seg_urls.is_empty() || cancel.is_cancelled() {
+                    if !cancel.is_cancelled() {
+                        send_cont_err(&active, "HLS playlist empty".to_string()).await;
+                    }
+                    return;
+                }
+
+                let (start_idx, seg_start_secs) = compute_hls_seek_start(
+                    hls_list.seg_urls.len(),
+                    &hls_list.seg_durations,
+                    active.duration,
+                    resume_secs.max(0.0),
+                );
+                let trim_secs = (resume_secs - seg_start_secs).max(0.0);
+                let trim_str = format!("{trim_secs:.3}");
+                let mut feed_urls = Vec::with_capacity(
+                    hls_list.seg_urls.len().saturating_sub(start_idx)
+                        + usize::from(hls_list.is_fmp4 && hls_list.init_url.is_some()),
+                );
+                if hls_list.is_fmp4 {
+                    if let Some(init_u) = hls_list.init_url {
+                        feed_urls.push(init_u);
+                    }
+                }
+                feed_urls.extend(hls_list.seg_urls.into_iter().skip(start_idx));
+
+                let in_fmt = if hls_list.is_fmp4 { "mp4" } else { "aac" };
+                let mut out_args: Vec<&str> = Vec::with_capacity(9);
+                if trim_secs > 0.05 {
+                    out_args.push("-ss");
+                    out_args.push(&trim_str);
+                }
+                out_args.extend_from_slice(&["-vn", "-f", "f32le", "-ac", "2", "-ar", &sr_str, "pipe:1"]);
+                let (child, stdin_opt, stdout) =
+                    match spawn_ffmpeg_pipe(ffmpeg_path, &["-f", in_fmt, "-i", "pipe:0"], &out_args, true)
+                    {
+                        Ok(res) => res,
+                        Err(e) => {
+                            send_cont_err(&active, e).await;
+                            return;
+                        }
+                    };
+                let Some(stdin) = stdin_opt else {
+                    send_cont_err(&active, "ffmpeg stdin missing".to_string()).await;
+                    return;
+                };
+                let out_cancel = CancelSignal::combined(
+                    Some(cancelled.clone()),
+                    Some(cancel_rx.clone()),
+                    Some((self.foreground_epoch_tx.subscribe(), fg_epoch)),
+                );
+                let cont_emitted = Arc::new(AtomicU64::new(0));
+                let reader_handle = spawn_ffmpeg_stdout_reader(
+                    child,
+                    stdout,
+                    tx.clone(),
+                    out_cancel,
+                    cancelled.clone(),
+                    Some(cont_emitted.clone()),
+                );
+                let notify = Arc::new(tokio::sync::Notify::new());
+                let feed_prog = Arc::new(tokio::sync::Notify::new());
+                drive_hls_segment_feed(
+                    self.http.clone(),
+                    hls.headers.clone(),
+                    feed_urls,
+                    stdin,
+                    tx.clone(),
+                    cancelled.clone(),
+                    cancel_rx.clone(),
+                    self.foreground_epoch_tx.clone(),
+                    fg_epoch,
+                    notify,
+                    feed_prog,
+                )
+                .await;
+                let _ = reader_handle.await;
+                if cont_emitted.load(Ordering::Acquire) == 0 && !cancel.is_cancelled() {
+                    send_cont_err(&active, "HLS PCM continuation produced no audio".to_string()).await;
+                }
+                return;
+            }
+        }
+
+        // 2. Direct M4A continuation (uses sidx fast-seek + sub-segment trim when available)
+        if active.ext == "m4a" {
+            let mut total_size = if active.total_size > 0 {
+                active.total_size
+            } else {
+                extract_clen_from_url(&active.url)
+            };
+            let head_end = if total_size > 0 {
+                (128 * 1024 - 1).min(total_size - 1)
+            } else {
+                128 * 1024 - 1
+            };
+            let (head_bytes, head_total) = match self
+                .fetch_chunk_with_403_refresh(
+                    &mut active,
+                    &mut failed_clients,
+                    preferred_codec,
+                    format_pref,
+                    hint,
+                    &format!("bytes=0-{head_end}"),
+                    Some(&mut cancel),
+                )
+                .await
+            {
+                Ok(res) => res,
+                Err(e) => {
+                    if !cancel.is_cancelled() && e.message != "Download superseded" {
+                        send_cont_err(&active, e.message).await;
+                    }
+                    return;
+                }
+            };
+            if total_size == 0 {
+                if let Some(t) = head_total {
+                    total_size = t;
+                }
+            }
+            if active.ext == "m4a" && !head_bytes.is_empty() {
+                let mp4_idx = parse_mp4_init_and_sidx(&head_bytes);
+                let mut start_offset = head_bytes.len() as u64;
+                let mut initial_bytes = head_bytes;
+                let mut trim_secs = resume_secs.max(0.0);
+
+                if mp4_idx.is_fmp4 && !mp4_idx.init_bytes.is_empty() {
+                    if let Some((seg_offset, seg_secs)) =
+                        lookup_sidx_seek(&mp4_idx.segments, resume_secs.floor().max(0.0) as u64)
+                    {
+                        if total_size == 0 || seg_offset < total_size {
+                            let seg_end = if total_size > 0 {
+                                (seg_offset + 256 * 1024 - 1).min(total_size - 1)
+                            } else {
+                                seg_offset + 256 * 1024 - 1
+                            };
+                            if let Ok((seg_chunk, _)) = self
+                                .fetch_chunk_with_403_refresh(
+                                    &mut active,
+                                    &mut failed_clients,
+                                    preferred_codec,
+                                    format_pref,
+                                    hint,
+                                    &format!("bytes={seg_offset}-{seg_end}"),
+                                    Some(&mut cancel),
+                                )
+                                .await
+                            {
+                                if !seg_chunk.is_empty() {
+                                    let mut combined = Vec::with_capacity(
+                                        mp4_idx.init_bytes.len() + seg_chunk.len(),
+                                    );
+                                    combined.extend_from_slice(&mp4_idx.init_bytes);
+                                    combined.extend_from_slice(&seg_chunk);
+                                    initial_bytes = Bytes::from(combined);
+                                    start_offset = seg_offset + seg_chunk.len() as u64;
+                                    trim_secs = (resume_secs - seg_secs).max(0.0);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let trim_str = format!("{trim_secs:.3}");
+                let mut out_args: Vec<&str> = Vec::with_capacity(9);
+                if trim_secs > 0.05 {
+                    out_args.push("-ss");
+                    out_args.push(&trim_str);
+                }
+                out_args.extend_from_slice(&["-vn", "-f", "f32le", "-ac", "2", "-ar", &sr_str, "pipe:1"]);
+                let (child, stdin_opt, stdout) =
+                    match spawn_ffmpeg_pipe(ffmpeg_path, &["-f", "mp4", "-i", "pipe:0"], &out_args, true)
+                    {
+                        Ok(res) => res,
+                        Err(e) => {
+                            send_cont_err(&active, e).await;
+                            return;
+                        }
+                    };
+                let Some(mut stdin) = stdin_opt else {
+                    send_cont_err(&active, "ffmpeg stdin missing".to_string()).await;
+                    return;
+                };
+                let out_cancel = CancelSignal::combined(
+                    Some(cancelled.clone()),
+                    Some(cancel_rx.clone()),
+                    Some((self.foreground_epoch_tx.subscribe(), fg_epoch)),
+                );
+                let cont_emitted = Arc::new(AtomicU64::new(0));
+                let reader_handle = spawn_ffmpeg_stdout_reader(
+                    child,
+                    stdout,
+                    tx.clone(),
+                    out_cancel,
+                    cancelled.clone(),
+                    Some(cont_emitted.clone()),
+                );
+                let ok_init = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => false,
+                    res = stdin.write_all(&initial_bytes) => res.is_ok(),
+                };
+                if ok_init {
+                    let mut cur_off = start_offset;
+                    while !cancel.is_cancelled() && (total_size == 0 || cur_off < total_size) {
+                        let end = if total_size > 0 {
+                            (cur_off + 512 * 1024 - 1).min(total_size - 1)
+                        } else {
+                            cur_off + 512 * 1024 - 1
+                        };
+                        match fetch_range_chunk_with_retry(
+                            &self.http,
+                            &active.url,
+                            &active.headers,
+                            Some(&format!("bytes={cur_off}-{end}")),
+                            Some(&mut cancel),
+                        )
+                        .await
+                        {
+                            Ok(ChunkFetchOutcome::Bytes { data, .. }) if !data.is_empty() => {
+                                let len = data.len() as u64;
+                                cur_off += len;
+                                let write_ok = tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => false,
+                                    res = stdin.write_all(&data) => res.is_ok(),
+                                };
+                                if !write_ok || (total_size == 0 && len < 512 * 1024) {
+                                    break;
+                                }
+                            }
+                            Ok(ChunkFetchOutcome::Eof) | Ok(ChunkFetchOutcome::Bytes { .. }) => break,
+                            Ok(ChunkFetchOutcome::Forbidden) => {
+                                send_cont_err(&active, "Upstream HTTP 403".to_string()).await;
+                                break;
+                            }
+                            Err(e) => {
+                                if !cancel.is_cancelled() {
+                                    send_cont_err(&active, e).await;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                drop(stdin);
+                let _ = reader_handle.await;
+                if cont_emitted.load(Ordering::Acquire) == 0 && !cancel.is_cancelled() {
+                    send_cont_err(&active, "M4A PCM continuation produced no audio".to_string()).await;
+                }
+                return;
+            }
+        }
+
+        // 3. Generic pipe-decodable stream continuation (WebM / MP3 / FLAC / WAV / OGG)
+        // Prefer direct FFmpeg HTTP Range-seek for non-WebM sources when seeking >2s.
+        if is_pipe_decodable_ext(&active.ext) {
+            let in_fmt = ffmpeg_input_format_for_ext(&active.ext);
+            if resume_secs > 2.0 && active.ext != "webm" && !active.url.is_empty() {
+                let in_args =
+                    build_ffmpeg_http_input_args(Some(&seek_str), in_fmt, &active.url, &active.headers);
+                let in_refs: Vec<&str> = in_args.iter().map(String::as_str).collect();
+                if let Ok((child, _, stdout)) = spawn_ffmpeg_pipe(
+                    ffmpeg_path,
+                    &in_refs,
+                    &["-vn", "-f", "f32le", "-ac", "2", "-ar", &sr_str, "pipe:1"],
+                    false,
+                ) {
+                    let out_cancel = CancelSignal::combined(
+                        Some(cancelled.clone()),
+                        Some(cancel_rx.clone()),
+                        Some((self.foreground_epoch_tx.subscribe(), fg_epoch)),
+                    );
+                    let cont_emitted = Arc::new(AtomicU64::new(0));
+                    let reader_handle = spawn_ffmpeg_stdout_reader(
+                        child,
+                        stdout,
+                        tx.clone(),
+                        out_cancel,
+                        cancelled.clone(),
+                        Some(cont_emitted.clone()),
+                    );
+                    let _ = reader_handle.await;
+                    if cont_emitted.load(Ordering::Acquire) > 0 || cancel.is_cancelled() {
+                        return;
+                    }
+                }
+            }
+
+            let (child, stdin_opt, stdout) = match spawn_ffmpeg_pipe(
+                ffmpeg_path,
+                &["-f", in_fmt, "-i", "pipe:0"],
+                &["-ss", &seek_str, "-vn", "-f", "f32le", "-ac", "2", "-ar", &sr_str, "pipe:1"],
+                true,
+            ) {
+                Ok(res) => res,
+                Err(e) => {
+                    send_cont_err(&active, e).await;
+                    return;
+                }
+            };
+            let Some(mut stdin) = stdin_opt else {
+                send_cont_err(&active, "ffmpeg stdin missing".to_string()).await;
+                return;
+            };
+            let out_cancel = CancelSignal::combined(
+                Some(cancelled.clone()),
+                Some(cancel_rx),
+                Some((self.foreground_epoch_tx.subscribe(), fg_epoch)),
+            );
+            let cont_emitted = Arc::new(AtomicU64::new(0));
+            let reader_handle = spawn_ffmpeg_stdout_reader(
+                child,
+                stdout,
+                tx.clone(),
+                out_cancel,
+                cancelled,
+                Some(cont_emitted.clone()),
+            );
+            let mut cursor: u64 = 0;
+            let mut expected_total: Option<u64> = if active.total_size > 0 {
+                Some(active.total_size)
+            } else {
+                None
+            };
+            let mut resumes_left = 4u8;
+            while !cancel.is_cancelled() {
+                let range_str = format!("bytes={cursor}-");
+                let upstream_res = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    r = self.fetch_upstream_with_retry(&active, Some(&range_str)) => r,
+                };
+                let upstream = match upstream_res {
+                    Ok(u) => u,
+                    Err(e) => {
+                        if !cancel.is_cancelled() {
+                            send_cont_err(&active, e.message).await;
+                        }
+                        break;
+                    }
+                };
+                if !upstream.status().is_success() {
+                    if !cancel.is_cancelled() {
+                        send_cont_err(&active, format!("Upstream HTTP {}", upstream.status())).await;
+                    }
+                    break;
+                }
+                if expected_total.is_none() {
+                    expected_total = upstream
+                        .headers()
+                        .get(header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_content_range_total)
+                        .or_else(|| {
+                            if upstream.status().as_u16() == 200 {
+                                upstream
+                                    .headers()
+                                    .get(header::CONTENT_LENGTH)
+                                    .and_then(|v| v.to_str().ok())
+                                    .and_then(|s| s.trim().parse::<u64>().ok())
+                            } else {
+                                None
+                            }
+                        });
+                }
+                use futures::StreamExt;
+                let mut bs = upstream.bytes_stream();
+                let mut need_resume = false;
+                while !cancel.is_cancelled() {
+                    let next_item = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        item = bs.next() => item,
+                    };
+                    match next_item {
+                        Some(Ok(chunk)) if !chunk.is_empty() => {
+                            cursor += chunk.len() as u64;
+                            let write_ok = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => false,
+                                res = stdin.write_all(&chunk) => res.is_ok(),
+                            };
+                            if !write_ok {
+                                drop(stdin);
+                                let _ = reader_handle.await;
+                                return;
+                            }
+                        }
+                        Some(Ok(_)) => continue,
+                        Some(Err(e)) => {
+                            if expected_total.is_none_or(|t| cursor < t) && resumes_left > 0 {
+                                need_resume = true;
+                            } else if !cancel.is_cancelled() {
+                                send_cont_err(&active, e.to_string()).await;
+                            }
+                            break;
+                        }
+                        None => {
+                            if expected_total.is_some_and(|t| cursor < t) && resumes_left > 0 {
+                                need_resume = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if !need_resume {
+                    break;
+                }
+                resumes_left -= 1;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            drop(stdin);
+            let _ = reader_handle.await;
+            if cont_emitted.load(Ordering::Acquire) == 0 && !cancel.is_cancelled() {
+                send_cont_err(&active, "PCM continuation produced no audio".to_string()).await;
+            }
+            return;
+        }
+
+        if !cancel.is_cancelled() {
+            send_cont_err(&active, format!("Unsupported continuation format: {}", active.ext)).await;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2587,6 +4139,7 @@ impl StreamPipeline {
         first_chunk: Option<Bytes>,
         rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
         cancel_guard: LiveCancelGuard,
+        mut pacer: Option<StreamPacer>,
     ) -> Response {
         self.telemetry.active_streams.fetch_add(1, Ordering::Relaxed);
         let guard = ActiveStreamGuard {
@@ -2596,11 +4149,15 @@ impl StreamPipeline {
             self.telemetry
                 .bytes_streamed
                 .fetch_add(c.len() as u64, Ordering::Relaxed);
+            if let Some(ref mut p) = pacer {
+                let _ = p.delay_for_len(c.len());
+            }
         }
 
         struct LiveStreamState {
             rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
             telemetry: Arc<TelemetryState>,
+            pacer: Option<StreamPacer>,
             _cancel_guard: LiveCancelGuard,
             _guard: ActiveStreamGuard,
         }
@@ -2608,12 +4165,16 @@ impl StreamPipeline {
         let state = LiveStreamState {
             rx,
             telemetry: self.telemetry.clone(),
+            pacer,
             _cancel_guard: cancel_guard,
             _guard: guard,
         };
         let rest_stream = stream::unfold(state, |mut st| async move {
             match st.rx.recv().await {
                 Some(Ok(bytes)) => {
+                    if let Some(ref mut p) = st.pacer {
+                        p.pace(bytes.len()).await;
+                    }
                     st.telemetry
                         .bytes_streamed
                         .fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -2663,7 +4224,7 @@ impl StreamPipeline {
             false,
         )?;
 
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(12);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(6);
         let cancelled = Arc::new(AtomicBool::new(false));
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let cancel_guard = LiveCancelGuard {
@@ -2677,7 +4238,7 @@ impl StreamPipeline {
             Some(cancel_rx),
             Some((self.foreground_epoch_tx.subscribe(), fg_epoch)),
         );
-        spawn_ffmpeg_stdout_reader(child, stdout, tx, out_cancel, cancelled);
+        spawn_ffmpeg_stdout_reader(child, stdout, tx, out_cancel, cancelled, None);
 
         let mut init_cancel =
             CancelSignal::from_epoch_rx(self.foreground_epoch_tx.subscribe(), fg_epoch);
@@ -2718,7 +4279,177 @@ impl StreamPipeline {
             hit.abr,
         );
 
-        Ok(self.build_live_stream_response(headers, Some(first_chunk), rx, cancel_guard))
+        Ok(self.build_live_stream_response(
+            headers,
+            Some(first_chunk),
+            rx,
+            cancel_guard,
+            Some(StreamPacer::pcm(sample_rate)),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_webm_seek_index(
+        self: &Arc<Self>,
+        active: &mut ResolvedAudio,
+        failed_clients: &mut Vec<String>,
+        preferred_codec: &str,
+        format_pref: &str,
+        hint: &TrackHint,
+        cancel: &mut CancelSignal,
+    ) -> Result<Option<WebmInitIndex>, String> {
+        const WEBM_HEAD_PROBE_BYTES: u64 = 128 * 1024;
+        const WEBM_MAX_CUES_PROBE_BYTES: u64 = 4 * 1024 * 1024;
+
+        let key = format!("{}:{}", active.resolved_id, active.format_id);
+        if let Some(cached) = self.webm_init_cache.get(&key) {
+            if !cached.cues.is_empty() || !cached.has_cues {
+                return Ok(Some(cached));
+            }
+        }
+
+        let mut total_size = if active.total_size > 0 {
+            active.total_size
+        } else {
+            extract_clen_from_url(&active.url)
+        };
+        let head_end = if total_size > 0 {
+            (WEBM_HEAD_PROBE_BYTES - 1).min(total_size - 1)
+        } else {
+            WEBM_HEAD_PROBE_BYTES - 1
+        };
+        let pre = active.clone();
+        let (head_bytes, head_total) = self
+            .fetch_chunk_with_403_refresh(
+                active,
+                failed_clients,
+                preferred_codec,
+                format_pref,
+                hint,
+                &format!("bytes=0-{head_end}"),
+                Some(cancel),
+            )
+            .await
+            .map_err(|e| e.message)?;
+        if !is_same_byte_stream(&pre, active) || active.ext != "webm" {
+            return Ok(None);
+        }
+        if total_size == 0 {
+            if let Some(t) = head_total {
+                total_size = t;
+            }
+        }
+        if head_bytes.is_empty() {
+            return Ok(None);
+        }
+
+        let mut idx = parse_webm_init_and_cues(&head_bytes);
+        if idx.cues.is_empty() {
+            if let Some(cues_off) = idx.cues_file_offset {
+                if cues_off < WEBM_HEAD_PROBE_BYTES
+                    && idx.cues_end_offset > WEBM_HEAD_PROBE_BYTES
+                    && idx.cues_end_offset <= WEBM_MAX_CUES_PROBE_BYTES
+                {
+                    let end = if total_size > 0 {
+                        (idx.cues_end_offset - 1).min(total_size - 1)
+                    } else {
+                        idx.cues_end_offset - 1
+                    };
+                    if let Ok((full_head, _)) = self
+                        .fetch_chunk_with_403_refresh(
+                            active,
+                            failed_clients,
+                            preferred_codec,
+                            format_pref,
+                            hint,
+                            &format!("bytes=0-{end}"),
+                            Some(cancel),
+                        )
+                        .await
+                    {
+                        if is_same_byte_stream(&pre, active) && !full_head.is_empty() {
+                            idx = parse_webm_init_and_cues(&full_head);
+                        }
+                    }
+                } else if cues_off >= WEBM_HEAD_PROBE_BYTES {
+                    let probe_end = if total_size > 0 {
+                        (cues_off + WEBM_HEAD_PROBE_BYTES - 1).min(total_size - 1)
+                    } else {
+                        cues_off + WEBM_HEAD_PROBE_BYTES - 1
+                    };
+                    if probe_end >= cues_off {
+                        if let Ok((mut cues_bytes, cues_total_opt)) = self
+                            .fetch_chunk_with_403_refresh(
+                                active,
+                                failed_clients,
+                                preferred_codec,
+                                format_pref,
+                                hint,
+                                &format!("bytes={cues_off}-{probe_end}"),
+                                Some(cancel),
+                            )
+                            .await
+                        {
+                            if total_size == 0 {
+                                if let Some(t) = cues_total_opt {
+                                    total_size = t;
+                                }
+                            }
+                            if let (Some((cid, cil)), Some((csz_opt, csl))) = (
+                                read_ebml_id(&cues_bytes, 0),
+                                read_ebml_id(&cues_bytes, 0)
+                                    .and_then(|(_, il)| read_ebml_size(&cues_bytes, il)),
+                            ) {
+                                if cid == 0x1C53BB6B {
+                                    if let Some(csz) = csz_opt {
+                                        let elem_end = (cues_off + cil as u64 + csl as u64 + csz)
+                                            .min(cues_off + WEBM_MAX_CUES_PROBE_BYTES);
+                                        let full_end = if total_size > 0 {
+                                            elem_end.saturating_sub(1).min(total_size - 1)
+                                        } else {
+                                            elem_end.saturating_sub(1)
+                                        };
+                                        if full_end > probe_end {
+                                            if let Ok((more_cues, _)) = self
+                                                .fetch_chunk_with_403_refresh(
+                                                    active,
+                                                    failed_clients,
+                                                    preferred_codec,
+                                                    format_pref,
+                                                    hint,
+                                                    &format!("bytes={cues_off}-{full_end}"),
+                                                    Some(cancel),
+                                                )
+                                                .await
+                                            {
+                                                cues_bytes = more_cues;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if is_same_byte_stream(&pre, active) && !cues_bytes.is_empty() {
+                                let parsed_cues = parse_webm_cues_block(
+                                    &cues_bytes,
+                                    idx.seg_payload_offset,
+                                    idx.timecode_scale_ns,
+                                );
+                                if !parsed_cues.is_empty() {
+                                    idx.has_cues = true;
+                                    idx.cues = parsed_cues;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if idx.is_webm && !idx.init_bytes.is_empty() {
+            let store_key = format!("{}:{}", active.resolved_id, active.format_id);
+            self.webm_init_cache.set(store_key, idx.clone());
+        }
+        Ok(Some(idx))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2736,86 +4467,165 @@ impl StreamPipeline {
     ) -> Result<Response, String> {
         let mut active = resolved.clone();
         let mut failed_clients: Vec<String> = Vec::new();
-        let mut upstream = self
-            .fetch_upstream_with_retry(&active, Some("bytes=0-"))
-            .await
-            .map_err(|e| e.message)?;
+        let mut init_cancel =
+            CancelSignal::from_epoch_rx(self.foreground_epoch_tx.subscribe(), fg_epoch);
 
-        for _ in 0..2 {
-            if upstream.status().as_u16() != 403 {
-                break;
+        let mut initial_cursor: u64 = 0;
+        let mut webm_prepend_init: Option<Bytes> = None;
+        let mut webm_duration_secs: Option<f64> = None;
+        let mut seek_start_secs: f64 = seek_seconds as f64;
+        let mut webm_trim_secs: f64 = 0.0;
+        let mut switched_on_seek: Option<ResolvedAudio> = None;
+
+        if seek_seconds > 0 && active.ext == "webm" {
+            let pre_probe = active.clone();
+            match self
+                .resolve_webm_seek_index(
+                    &mut active,
+                    &mut failed_clients,
+                    preferred_codec,
+                    format_pref,
+                    hint,
+                    &mut init_cancel,
+                )
+                .await
+            {
+                Ok(Some(webm_idx))
+                    if is_same_byte_stream(&pre_probe, &active)
+                        && !webm_idx.init_bytes.is_empty() =>
+                {
+                    if webm_idx.duration_secs > 0.0 {
+                        webm_duration_secs = Some(webm_idx.duration_secs);
+                    }
+                    if let Some((cluster_off, cue_secs)) =
+                        lookup_webm_cue_seek(&webm_idx.cues, seek_seconds)
+                    {
+                        initial_cursor = cluster_off;
+                        webm_prepend_init = Some(webm_idx.init_bytes);
+                        let delta = (seek_seconds as f64 - cue_secs).max(0.0);
+                        if delta > 0.05 {
+                            webm_trim_secs = delta;
+                            seek_start_secs = seek_seconds as f64;
+                        } else {
+                            webm_trim_secs = 0.0;
+                            seek_start_secs = cue_secs;
+                        }
+                    }
+                }
+                Ok(_) if !is_same_byte_stream(&pre_probe, &active) => {
+                    switched_on_seek = Some(active.clone());
+                }
+                Ok(_) => {}
+                Err(e) => return Err(e),
             }
-            active = self
-                .refresh_after_403(&active, &mut failed_clients, preferred_codec, format_pref, hint)
-                .await
-                .map_err(|e| e.message)?;
-            upstream = self
-                .fetch_upstream_with_retry(&active, Some("bytes=0-"))
-                .await
-                .map_err(|e| e.message)?;
         }
-        if !upstream.status().is_success() {
-            return Err(format!(
-                "Upstream {} HTTP {}",
-                active.ext.to_ascii_uppercase(),
-                upstream.status()
-            ));
+
+        let probe_only_head = switched_on_seek.is_none()
+            && seek_seconds > 2
+            && active.ext != "webm"
+            && initial_cursor == 0;
+        let known_total = if active.total_size > 0 {
+            active.total_size
+        } else {
+            extract_clen_from_url(&active.url)
+        };
+        let use_chunked_ranges = !probe_only_head
+            && (initial_cursor > 0
+                || (known_total > 256 * 1024 && active.url.contains("googlevideo.com")));
+        let init_window: u64 = if initial_cursor > 0 && active.ext == "webm" {
+            384 * 1024
+        } else {
+            256 * 1024
+        };
+        let mut initial_chunk_end: Option<u64> = None;
+        let init_range = if use_chunked_ranges {
+            let end = if known_total > initial_cursor {
+                (initial_cursor + init_window - 1).min(known_total - 1)
+            } else {
+                initial_cursor + init_window - 1
+            };
+            initial_chunk_end = Some(end);
+            format!("bytes={initial_cursor}-{end}")
+        } else if initial_cursor > 0 {
+            format!("bytes={initial_cursor}-")
+        } else if probe_only_head {
+            "bytes=0-0".to_string()
+        } else {
+            "bytes=0-".to_string()
+        };
+
+        let mut upstream_opt: Option<reqwest::Response> = None;
+        if switched_on_seek.is_none() {
+            let pre_fetch = active.clone();
+            let mut upstream = self
+                .fetch_upstream_with_retry(&active, Some(&init_range))
+                .await
+                .map_err(|e| e.message)?;
+
+            if upstream.status().as_u16() == 416 && probe_only_head {
+                upstream = self
+                    .fetch_upstream_with_retry(&active, Some("bytes=0-"))
+                    .await
+                    .map_err(|e| e.message)?;
+            }
+
+            for _ in 0..2 {
+                if upstream.status().as_u16() != 403 {
+                    break;
+                }
+                active = self
+                    .refresh_after_403(&active, &mut failed_clients, preferred_codec, format_pref, hint)
+                    .await
+                    .map_err(|e| e.message)?;
+                if !is_same_byte_stream(&pre_fetch, &active) && seek_seconds > 0 {
+                    switched_on_seek = Some(active.clone());
+                    break;
+                }
+                upstream = self
+                    .fetch_upstream_with_retry(&active, Some(&init_range))
+                    .await
+                    .map_err(|e| e.message)?;
+            }
+
+            if switched_on_seek.is_none() {
+                if !upstream.status().is_success() {
+                    return Err(format!(
+                        "Upstream {} HTTP {}",
+                        active.ext.to_ascii_uppercase(),
+                        upstream.status()
+                    ));
+                }
+                upstream_opt = Some(upstream);
+            }
         }
 
         let in_fmt = ffmpeg_input_format_for_ext(&active.ext);
-        let final_url = upstream.url().to_string();
-        let accepts_ranges = upstream
-            .headers()
-            .get(header::ACCEPT_RANGES)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
+        let final_url = upstream_opt
+            .as_ref()
+            .map(|u| u.url().to_string())
+            .unwrap_or_default();
+        let accepts_ranges = upstream_opt.as_ref().is_some_and(|u| {
+            u.status().as_u16() == 206
+                || u.headers()
+                    .get(header::ACCEPT_RANGES)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.eq_ignore_ascii_case("bytes"))
+        });
         let sr_str = sample_rate.to_string();
         let seek_str = seek_seconds.to_string();
+        let webm_trim_str = format!("{webm_trim_secs:.3}");
 
-        // For large files (>8MB e.g. Archive FLAC / Audius WAV), let FFmpeg HTTP Range-seek directly
-        let use_http_seek = seek_seconds > 0
+        // Let FFmpeg HTTP Range-seek directly whenever seeking >2s (or large files >8MB) on
+        // range-supporting non-WebM sources so seeking does not download/decode from 0:00.
+        let use_http_seek = switched_on_seek.is_none()
+            && webm_prepend_init.is_none()
+            && seek_seconds > 0
             && accepts_ranges
             && active.ext != "webm"
-            && active.headers.is_empty()
             && !final_url.is_empty()
-            && active.total_size > 8 * 1024 * 1024;
+            && (seek_seconds > 2 || active.total_size > 8 * 1024 * 1024);
 
-        let mut upstream_opt = Some(upstream);
-        let (child, stdin_opt, stdout) = if use_http_seek {
-            upstream_opt.take();
-            spawn_ffmpeg_pipe(
-                ffmpeg_path,
-                &[
-                    "-ss",
-                    &seek_str,
-                    "-reconnect",
-                    "1",
-                    "-reconnect_streamed",
-                    "1",
-                    "-f",
-                    in_fmt,
-                    "-i",
-                    &final_url,
-                ],
-                &["-vn", "-f", "f32le", "-ac", "2", "-ar", &sr_str, "pipe:1"],
-                false,
-            )?
-        } else {
-            let mut out_args: Vec<&str> = Vec::with_capacity(9);
-            if seek_seconds > 0 {
-                out_args.push("-ss");
-                out_args.push(&seek_str);
-            }
-            out_args.extend_from_slice(&["-vn", "-f", "f32le", "-ac", "2", "-ar", &sr_str, "pipe:1"]);
-            spawn_ffmpeg_pipe(
-                ffmpeg_path,
-                &["-f", in_fmt, "-i", "pipe:0"],
-                &out_args,
-                true,
-            )?
-        };
-
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(12);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(6);
         let cancelled = Arc::new(AtomicBool::new(false));
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let cancel_guard = LiveCancelGuard {
@@ -2824,54 +4634,489 @@ impl StreamPipeline {
             notifies: Vec::new(),
         };
 
-        let out_cancel = CancelSignal::combined(
-            Some(cancelled.clone()),
-            Some(cancel_rx.clone()),
-            Some((self.foreground_epoch_tx.subscribe(), fg_epoch)),
-        );
-        spawn_ffmpeg_stdout_reader(child, stdout, tx.clone(), out_cancel, cancelled.clone());
+        if let Some(switched_src) = switched_on_seek {
+            let p_cont = self.clone();
+            let ff_owned = ffmpeg_path.to_path_buf();
+            let pref_c = preferred_codec.to_string();
+            let fmt_p = format_pref.to_string();
+            let hint_c = hint.clone();
+            let tx_cont = tx.clone();
+            let cancelled_cont = cancelled.clone();
+            let cancel_rx_cont = cancel_rx.clone();
+            tokio::spawn(async move {
+                p_cont
+                    .stream_pcm_continuation(
+                        switched_src,
+                        &ff_owned,
+                        &pref_c,
+                        &fmt_p,
+                        &hint_c,
+                        sample_rate,
+                        seek_seconds as f64,
+                        tx_cont,
+                        fg_epoch,
+                        cancelled_cont,
+                        cancel_rx_cont,
+                    )
+                    .await;
+            });
+        } else {
+            let (child, stdin_opt, stdout) = if use_http_seek {
+                upstream_opt.take();
+                let in_args = build_ffmpeg_http_input_args(
+                    Some(&seek_str),
+                    in_fmt,
+                    &final_url,
+                    &active.headers,
+                );
+                let in_refs: Vec<&str> = in_args.iter().map(String::as_str).collect();
+                spawn_ffmpeg_pipe(
+                    ffmpeg_path,
+                    &in_refs,
+                    &["-vn", "-f", "f32le", "-ac", "2", "-ar", &sr_str, "pipe:1"],
+                    false,
+                )?
+            } else {
+                let mut out_args: Vec<&str> = Vec::with_capacity(9);
+                if webm_prepend_init.is_some() {
+                    if webm_trim_secs > 0.0 {
+                        out_args.push("-ss");
+                        out_args.push(&webm_trim_str);
+                    }
+                } else if seek_seconds > 0 {
+                    out_args.push("-ss");
+                    out_args.push(&seek_str);
+                }
+                out_args.extend_from_slice(&["-vn", "-f", "f32le", "-ac", "2", "-ar", &sr_str, "pipe:1"]);
+                spawn_ffmpeg_pipe(
+                    ffmpeg_path,
+                    &["-f", in_fmt, "-i", "pipe:0"],
+                    &out_args,
+                    true,
+                )?
+            };
 
-        if let (Some(mut stdin), Some(upstream)) = (stdin_opt, upstream_opt.take()) {
-            let mut feed_cancel = CancelSignal::combined(
-                Some(cancelled),
-                Some(cancel_rx),
+            let out_cancel = CancelSignal::combined(
+                Some(cancelled.clone()),
+                Some(cancel_rx.clone()),
                 Some((self.foreground_epoch_tx.subscribe(), fg_epoch)),
             );
-            tokio::spawn(async move {
-                use futures::StreamExt;
-                let mut bs = upstream.bytes_stream();
-                while !feed_cancel.is_cancelled() {
-                    let next_item = tokio::select! {
-                        biased;
-                        _ = feed_cancel.cancelled() => break,
-                        item = bs.next() => item,
+            let bytes_emitted = Arc::new(AtomicU64::new(0));
+            let initial_reader_handle = spawn_ffmpeg_stdout_reader(
+                child,
+                stdout,
+                tx.clone(),
+                out_cancel,
+                cancelled.clone(),
+                Some(bytes_emitted.clone()),
+            );
+
+            if let (Some(mut stdin), Some(upstream)) = (stdin_opt, upstream_opt.take()) {
+                let (comp_tx, mut comp_rx) = tokio::sync::mpsc::channel::<CompressedStreamEvent>(6);
+                let initial_total = upstream
+                    .headers()
+                    .get(header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range_total)
+                    .or_else(|| {
+                        if upstream.status().as_u16() == 200 {
+                            upstream
+                                .headers()
+                                .get(header::CONTENT_LENGTH)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|s| s.trim().parse::<u64>().ok())
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        if active.total_size > 0 {
+                            Some(active.total_size)
+                        } else {
+                            None
+                        }
+                    });
+
+                let p_prod = self.clone();
+                let mut prod_active = active.clone();
+                let mut prod_failed = failed_clients;
+                let prod_pref_codec = preferred_codec.to_string();
+                let prod_fmt_pref = format_pref.to_string();
+                let prod_hint = hint.clone();
+                let mut prod_cancel = CancelSignal::combined(
+                    Some(cancelled.clone()),
+                    Some(cancel_rx.clone()),
+                    Some((self.foreground_epoch_tx.subscribe(), fg_epoch)),
+                );
+                let capture_webm_key = if initial_cursor == 0 && prod_active.ext == "webm" {
+                    let k = format!("{}:{}", prod_active.resolved_id, prod_active.format_id);
+                    if self.webm_init_cache.get(&k).is_none() {
+                        Some(k)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                // Reader task drains upstream at full speed into a bounded ~12MB compressed channel
+                // and transparently resumes with HTTP Range on mid-stream drops or 403 gates.
+                tokio::spawn(async move {
+                    use futures::StreamExt;
+                    let mut cur_upstream = upstream;
+                    let mut cur_accepts_ranges =
+                        accepts_ranges || cur_upstream.status().as_u16() == 206;
+                    let mut chunk_target_end: Option<u64> = if cur_upstream.status().as_u16() == 206 {
+                        initial_chunk_end
+                    } else {
+                        None
                     };
-                    match next_item {
-                        Some(Ok(chunk)) if !chunk.is_empty() => {
-                            let write_ok = tokio::select! {
+                    let prod_chunked_ranges = use_chunked_ranges;
+                    let mut expected_total = initial_total;
+                    let mut cursor: u64 = initial_cursor;
+                    let mut resumes_left = 5u8;
+                    let mut sent_any = false;
+                    let mut webm_head_cap: Option<(String, Vec<u8>)> =
+                        capture_webm_key.map(|k| (k, Vec::with_capacity(64 * 1024)));
+
+                    loop {
+                        let mut bs = cur_upstream.bytes_stream();
+                        let mut pending = Vec::<u8>::new();
+                        let mut need_resume = false;
+                        let mut stream_err: Option<String> = None;
+
+                        while !prod_cancel.is_cancelled() {
+                            let next_item = tokio::select! {
                                 biased;
-                                _ = feed_cancel.cancelled() => false,
-                                res = stdin.write_all(&chunk) => res.is_ok(),
+                                _ = prod_cancel.cancelled() => break,
+                                item = bs.next() => item,
                             };
-                            if !write_ok {
+                            match next_item {
+                                Some(Ok(chunk)) => {
+                                    if chunk.is_empty() {
+                                        continue;
+                                    }
+                                    if let Some((ref k, ref mut cap)) = webm_head_cap {
+                                        let need = (128 * 1024usize).saturating_sub(cap.len());
+                                        if need > 0 {
+                                            let take = need.min(chunk.len());
+                                            cap.extend_from_slice(&chunk[..take]);
+                                        }
+                                        if cap.len() >= 128 * 1024 {
+                                            let parsed = parse_webm_init_and_cues(cap);
+                                            if parsed.is_webm && !parsed.init_bytes.is_empty() {
+                                                p_prod.webm_init_cache.set(k.clone(), parsed);
+                                            }
+                                            webm_head_cap = None;
+                                        }
+                                    }
+                                    cursor += chunk.len() as u64;
+                                    pending.extend_from_slice(&chunk);
+                                    let flush_thresh = if sent_any { 32 * 1024 } else { 16 * 1024 };
+                                    if pending.len() >= flush_thresh {
+                                        let out = Bytes::from(std::mem::take(&mut pending));
+                                        let send_ok = tokio::select! {
+                                            biased;
+                                            _ = prod_cancel.cancelled() => false,
+                                            res = comp_tx.send(CompressedStreamEvent::Chunk(out)) => res.is_ok(),
+                                        };
+                                        if !send_ok {
+                                            return;
+                                        }
+                                        sent_any = true;
+                                    }
+                                }
+                                Some(Err(e)) => {
+                                    if cur_accepts_ranges
+                                        && expected_total.is_none_or(|t| cursor < t)
+                                        && resumes_left > 0
+                                    {
+                                        need_resume = true;
+                                    } else {
+                                        stream_err = Some(e.to_string());
+                                    }
+                                    break;
+                                }
+                                None => {
+                                    let reached_planned_end =
+                                        chunk_target_end.is_some_and(|end| cursor > end);
+                                    let can_continue = expected_total
+                                        .map_or(reached_planned_end, |t| cursor < t);
+                                    if cur_accepts_ranges
+                                        && can_continue
+                                        && (reached_planned_end || resumes_left > 0)
+                                    {
+                                        need_resume = true;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+
+                        if !pending.is_empty() && !prod_cancel.is_cancelled() {
+                            let out = Bytes::from(pending);
+                            let send_ok = tokio::select! {
+                                biased;
+                                _ = prod_cancel.cancelled() => false,
+                                res = comp_tx.send(CompressedStreamEvent::Chunk(out)) => res.is_ok(),
+                            };
+                            if !send_ok {
+                                return;
+                            }
+                            sent_any = true;
+                        }
+
+                        if prod_cancel.is_cancelled() {
+                            return;
+                        }
+                        if let Some(err_msg) = stream_err {
+                            let _ = comp_tx
+                                .send(CompressedStreamEvent::Error(std::io::Error::other(err_msg)))
+                                .await;
+                            return;
+                        }
+                        if !need_resume {
+                            if let Some((k, cap)) = webm_head_cap.take() {
+                                if !cap.is_empty() {
+                                    let parsed = parse_webm_init_and_cues(&cap);
+                                    if parsed.is_webm && !parsed.init_bytes.is_empty() {
+                                        p_prod.webm_init_cache.set(k, parsed);
+                                    }
+                                }
+                            }
+                            return;
+                        }
+
+                        let was_planned_chunk = chunk_target_end.is_some_and(|end| cursor > end);
+                        if was_planned_chunk {
+                            let permit_ok = tokio::select! {
+                                biased;
+                                _ = prod_cancel.cancelled() => false,
+                                res = comp_tx.reserve() => res.is_ok(),
+                            };
+                            if !permit_ok {
+                                return;
+                            }
+                        } else {
+                            resumes_left -= 1;
+                            tokio::select! {
+                                biased;
+                                _ = prod_cancel.cancelled() => return,
+                                _ = tokio::time::sleep(Duration::from_millis(180)) => {}
+                            }
+                        }
+                        let mut next_chunk_end: Option<u64> = None;
+                        let resume_range = if prod_chunked_ranges && cur_accepts_ranges {
+                            let next_window: u64 = 512 * 1024;
+                            let end = expected_total
+                                .filter(|&t| t > cursor)
+                                .map(|t| (cursor + next_window - 1).min(t - 1))
+                                .unwrap_or(cursor + next_window - 1);
+                            next_chunk_end = Some(end);
+                            format!("bytes={cursor}-{end}")
+                        } else {
+                            format!("bytes={cursor}-")
+                        };
+                        let next_res = tokio::select! {
+                            biased;
+                            _ = prod_cancel.cancelled() => return,
+                            res = p_prod.fetch_upstream_with_retry(&prod_active, Some(&resume_range)) => res,
+                        };
+                        let mut resp = match next_res {
+                            Ok(r) => r,
+                            Err(e) => {
+                                let _ = comp_tx
+                                    .send(CompressedStreamEvent::Error(std::io::Error::other(
+                                        e.message,
+                                    )))
+                                    .await;
+                                return;
+                            }
+                        };
+                        if resp.status().as_u16() == 403 {
+                            let refresh_res = tokio::select! {
+                                biased;
+                                _ = prod_cancel.cancelled() => return,
+                                res = p_prod.refresh_after_403_opts(
+                                    &prod_active,
+                                    &mut prod_failed,
+                                    &prod_pref_codec,
+                                    &prod_fmt_pref,
+                                    &prod_hint,
+                                    false,
+                                ) => res,
+                            };
+                            match refresh_res {
+                                Ok(refreshed) if is_same_byte_stream(&prod_active, &refreshed) => {
+                                    prod_active = refreshed;
+                                    let retry_res = tokio::select! {
+                                        biased;
+                                        _ = prod_cancel.cancelled() => return,
+                                        res = p_prod.fetch_upstream_with_retry(&prod_active, Some(&resume_range)) => res,
+                                    };
+                                    match retry_res {
+                                        Ok(r) => resp = r,
+                                        Err(e) => {
+                                            let _ = comp_tx
+                                                .send(CompressedStreamEvent::Error(
+                                                    std::io::Error::other(e.message),
+                                                ))
+                                                .await;
+                                            return;
+                                        }
+                                    }
+                                }
+                                Ok(refreshed) => {
+                                    let _ = comp_tx
+                                        .send(CompressedStreamEvent::SwitchSource(refreshed))
+                                        .await;
+                                    return;
+                                }
+                                Err(e) => {
+                                    let _ = comp_tx
+                                        .send(CompressedStreamEvent::Error(std::io::Error::other(
+                                            e.message,
+                                        )))
+                                        .await;
+                                    return;
+                                }
+                            }
+                        }
+                        if resp.status().as_u16() == 416 && was_planned_chunk && expected_total.is_none() {
+                            if let Some((k, cap)) = webm_head_cap.take() {
+                                if !cap.is_empty() {
+                                    let parsed = parse_webm_init_and_cues(&cap);
+                                    if parsed.is_webm && !parsed.init_bytes.is_empty() {
+                                        p_prod.webm_init_cache.set(k, parsed);
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                        if !resp.status().is_success() {
+                            let _ = comp_tx
+                                .send(CompressedStreamEvent::Error(std::io::Error::other(format!(
+                                    "Upstream resume HTTP {}",
+                                    resp.status()
+                                ))))
+                                .await;
+                            return;
+                        }
+                        if expected_total.is_none() {
+                            expected_total = resp
+                                .headers()
+                                .get(header::CONTENT_RANGE)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(parse_content_range_total);
+                        }
+                        cur_accepts_ranges = resp.status().as_u16() == 206
+                            || resp
+                                .headers()
+                                .get(header::ACCEPT_RANGES)
+                                .and_then(|v| v.to_str().ok())
+                                .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
+                        chunk_target_end = if resp.status().as_u16() == 206 {
+                            next_chunk_end
+                        } else {
+                            None
+                        };
+                        cur_upstream = resp;
+                    }
+                });
+
+                // Feeder task writes buffered compressed chunks to ffmpeg stdin and handles seamless SwitchSource
+                let p_feed = self.clone();
+                let feed_video_id = video_id.to_string();
+                let ff_owned = ffmpeg_path.to_path_buf();
+                let feed_pref_codec = preferred_codec.to_string();
+                let feed_fmt_pref = format_pref.to_string();
+                let feed_hint = hint.clone();
+                let feed_cancelled = cancelled.clone();
+                let feed_cancel_rx = cancel_rx.clone();
+                let tx_feed = tx.clone();
+                let mut feed_cancel = CancelSignal::combined(
+                    Some(cancelled),
+                    Some(cancel_rx),
+                    Some((self.foreground_epoch_tx.subscribe(), fg_epoch)),
+                );
+                let init_prepend = webm_prepend_init;
+                tokio::spawn(async move {
+                    if let Some(init_hdr) = init_prepend {
+                        let ok_hdr = tokio::select! {
+                            biased;
+                            _ = feed_cancel.cancelled() => false,
+                            res = stdin.write_all(&init_hdr) => res.is_ok(),
+                        };
+                        if !ok_hdr {
+                            return;
+                        }
+                    }
+                    loop {
+                        let ev = tokio::select! {
+                            biased;
+                            _ = feed_cancel.cancelled() => break,
+                            item = comp_rx.recv() => item,
+                        };
+                        let Some(ev) = ev else {
+                            break;
+                        };
+                        match ev {
+                            CompressedStreamEvent::Chunk(chunk) => {
+                                let write_ok = tokio::select! {
+                                    biased;
+                                    _ = feed_cancel.cancelled() => false,
+                                    res = stdin.write_all(&chunk) => res.is_ok(),
+                                };
+                                if !write_ok {
+                                    break;
+                                }
+                            }
+                            CompressedStreamEvent::SwitchSource(refreshed) => {
+                                drop(stdin);
+                                let _ = initial_reader_handle.await;
+                                if feed_cancel.is_cancelled()
+                                    || feed_cancelled.load(Ordering::Acquire)
+                                {
+                                    return;
+                                }
+                                let resume_secs = seek_start_secs
+                                    + (bytes_emitted.load(Ordering::Acquire) as f64
+                                        / (8.0 * sample_rate as f64));
+                                p_feed
+                                    .stream_pcm_continuation(
+                                        refreshed,
+                                        &ff_owned,
+                                        &feed_pref_codec,
+                                        &feed_fmt_pref,
+                                        &feed_hint,
+                                        sample_rate,
+                                        resume_secs,
+                                        tx_feed,
+                                        fg_epoch,
+                                        feed_cancelled,
+                                        feed_cancel_rx,
+                                    )
+                                    .await;
+                                return;
+                            }
+                            CompressedStreamEvent::Error(e) => {
+                                if !feed_cancel.is_cancelled() {
+                                    p_feed.evict_track_resolution_caches(
+                                        &feed_video_id,
+                                        &feed_pref_codec,
+                                        &feed_fmt_pref,
+                                        None,
+                                    );
+                                    let _ = tx_feed.send(Err(e)).await;
+                                }
                                 break;
                             }
                         }
-                        Some(Ok(_)) => continue,
-                        Some(Err(e)) => {
-                            if !feed_cancel.is_cancelled() {
-                                let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
-                            }
-                            break;
-                        }
-                        None => break,
                     }
-                }
-            });
+                });
+            }
         }
 
-        let mut init_cancel =
-            CancelSignal::from_epoch_rx(self.foreground_epoch_tx.subscribe(), fg_epoch);
         let first_chunk = match recv_first_live_chunk(&mut rx, &mut init_cancel, "Audio PCM").await {
             Ok(c) => c,
             Err(e) => {
@@ -2881,12 +5126,17 @@ impl StreamPipeline {
         };
 
         let pipeline_label = format!("pcm-stream-{}", sanitize_token(&active.ext, "audio"));
+        let duration_header = if active.duration > 0 {
+            active.duration as f64
+        } else {
+            webm_duration_secs.filter(|&d| d > 0.0).unwrap_or(0.0)
+        };
         let mut headers = HeaderMap::new();
         set_pcm_response_headers(
             &mut headers,
             sample_rate,
             &pipeline_label,
-            active.duration as f64,
+            duration_header,
         );
         set_custom_header(&mut headers, "x-mymuse-seekable", "1");
         set_custom_header(
@@ -2898,7 +5148,7 @@ impl StreamPipeline {
             set_custom_header(
                 &mut headers,
                 "x-mymuse-seek-start",
-                &format!("{seek_seconds}.000"),
+                &format!("{seek_start_secs:.3}"),
             );
         }
         set_custom_header(
@@ -2919,7 +5169,13 @@ impl StreamPipeline {
             active.abr,
         );
 
-        Ok(self.build_live_stream_response(headers, Some(first_chunk), rx, cancel_guard))
+        Ok(self.build_live_stream_response(
+            headers,
+            Some(first_chunk),
+            rx,
+            cancel_guard,
+            Some(StreamPacer::pcm(sample_rate)),
+        ))
     }
 
     async fn stream_hls_live(
@@ -2927,6 +5183,7 @@ impl StreamPipeline {
         resolved: &ResolvedAudio,
         ffmpeg_path: &Path,
         video_id: &str,
+        seek_seconds: u64,
         fg_epoch: u64,
         live_mode: LiveStreamMode,
     ) -> Result<Response, String> {
@@ -2939,31 +5196,68 @@ impl StreamPipeline {
             CancelSignal::from_epoch_rx(self.foreground_epoch_tx.subscribe(), fg_epoch);
         wait_until_ms_cancellable(hls.available_at_ms, Some(&mut init_cancel)).await?;
 
-        let (seg_urls, is_fmp4) =
+        let hls_list =
             fetch_hls_segments_list(&self.http, &hls, Some(&mut init_cancel), "Download superseded")
                 .await?;
-        if seg_urls.is_empty() {
+        if hls_list.seg_urls.is_empty() {
             return Err("HLS playlist empty".to_string());
         }
 
-        let in_fmt = if is_fmp4 { "mp4" } else { "aac" };
+        let (start_idx, seg_start_secs) = compute_hls_seek_start(
+            hls_list.seg_urls.len(),
+            &hls_list.seg_durations,
+            resolved.duration,
+            seek_seconds as f64,
+        );
+        let seek_applied = seek_seconds > 0;
+        let trim_secs = if seek_applied {
+            (seek_seconds as f64 - seg_start_secs).max(0.0)
+        } else {
+            0.0
+        };
+        let applied_trim = if trim_secs > 0.05 { trim_secs } else { 0.0 };
+        let seek_start_secs = if seek_applied {
+            seg_start_secs + applied_trim
+        } else {
+            0.0
+        };
+
+        let mut feed_urls = Vec::with_capacity(
+            hls_list.seg_urls.len().saturating_sub(start_idx)
+                + usize::from(hls_list.is_fmp4 && hls_list.init_url.is_some()),
+        );
+        if hls_list.is_fmp4 {
+            if let Some(init_u) = hls_list.init_url {
+                feed_urls.push(init_u);
+            }
+        }
+        feed_urls.extend(hls_list.seg_urls.into_iter().skip(start_idx));
+
+        let in_fmt = if hls_list.is_fmp4 { "mp4" } else { "aac" };
         let sr_str;
+        let trim_str = format!("{applied_trim:.3}");
         let (child, stdin_opt, stdout) = match live_mode {
             LiveStreamMode::Pcm { sample_rate } => {
                 sr_str = sample_rate.to_string();
-                spawn_ffmpeg_pipe(
-                    ffmpeg_path,
-                    &["-f", in_fmt, "-i", "pipe:0"],
-                    &["-vn", "-f", "f32le", "-ac", "2", "-ar", &sr_str, "pipe:1"],
-                    true,
-                )?
+                let mut out_args: Vec<&str> = Vec::with_capacity(9);
+                if applied_trim > 0.0 {
+                    out_args.push("-ss");
+                    out_args.push(&trim_str);
+                }
+                out_args.extend_from_slice(&["-vn", "-f", "f32le", "-ac", "2", "-ar", &sr_str, "pipe:1"]);
+                spawn_ffmpeg_pipe(ffmpeg_path, &["-f", in_fmt, "-i", "pipe:0"], &out_args, true)?
             }
-            _ => spawn_ffmpeg_pipe(
-                ffmpeg_path,
-                &["-f", in_fmt, "-i", "pipe:0"],
-                &[
-                    "-c:a",
-                    "copy",
+            _ => {
+                let mut out_args: Vec<&str> = Vec::with_capacity(13);
+                if applied_trim > 0.0 {
+                    out_args.push("-ss");
+                    out_args.push(&trim_str);
+                }
+                out_args.extend_from_slice(&["-c:a", "copy"]);
+                if !hls_list.is_fmp4 {
+                    out_args.extend_from_slice(&["-bsf:a", "aac_adtstoasc"]);
+                }
+                out_args.extend_from_slice(&[
                     "-f",
                     "mp4",
                     "-movflags",
@@ -2971,13 +5265,13 @@ impl StreamPipeline {
                     "-frag_duration",
                     "1500000",
                     "pipe:1",
-                ],
-                true,
-            )?,
+                ]);
+                spawn_ffmpeg_pipe(ffmpeg_path, &["-f", in_fmt, "-i", "pipe:0"], &out_args, true)?
+            }
         };
-        let mut stdin = stdin_opt.ok_or_else(|| "ffmpeg stdin missing".to_string())?;
+        let stdin = stdin_opt.ok_or_else(|| "ffmpeg stdin missing".to_string())?;
 
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
         let cancelled = Arc::new(AtomicBool::new(false));
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let notify = Arc::new(tokio::sync::Notify::new());
@@ -2994,137 +5288,28 @@ impl StreamPipeline {
             Some(cancel_rx.clone()),
             Some((self.foreground_epoch_tx.subscribe(), fg_epoch)),
         );
-        spawn_ffmpeg_stdout_reader(child, stdout, tx.clone(), out_cancel, cancelled.clone());
+        spawn_ffmpeg_stdout_reader(child, stdout, tx.clone(), out_cancel, cancelled.clone(), None);
 
-        let pipeline = self.clone();
+        let http_feed = self.http.clone();
         let hls_headers = hls.headers.clone();
-        let cancelled_feed = cancelled;
-        let notify_feed = notify;
-        let feed_prog_feed = feed_progress_notify;
-        let feed_cancel_rx = cancel_rx;
+        let fg_tx = self.foreground_epoch_tx.clone();
+        let tx_feed = tx.clone();
 
         tokio::spawn(async move {
-            const MAX_LOOKAHEAD_SEGS: usize = 16;
-            let total_segs = seg_urls.len();
-            let seg_urls = Arc::new(seg_urls);
-            let ready_map: Arc<Mutex<HashMap<usize, Bytes>>> = Arc::new(Mutex::new(HashMap::new()));
-            let next_fetch = Arc::new(AtomicUsize::new(0));
-            let next_feed_atomic = Arc::new(AtomicUsize::new(0));
-            let fetch_err: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
-            let workers_n = total_segs.min(5);
-
-            let mut workers = Vec::with_capacity(workers_n);
-            for _ in 0..workers_n {
-                let http = pipeline.http.clone();
-                let hdrs = hls_headers.clone();
-                let urls = seg_urls.clone();
-                let rm = ready_map.clone();
-                let nf = next_fetch.clone();
-                let nfeed = next_feed_atomic.clone();
-                let ntf = notify_feed.clone();
-                let fp = feed_prog_feed.clone();
-                let fe = fetch_err.clone();
-                let canc = cancelled_feed.clone();
-                let mut worker_cancel = CancelSignal::combined(
-                    Some(canc),
-                    Some(feed_cancel_rx.clone()),
-                    Some((pipeline.foreground_epoch_tx.subscribe(), fg_epoch)),
-                );
-                workers.push(tokio::spawn(async move {
-                    loop {
-                        if worker_cancel.is_cancelled()
-                            || fe.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-                        {
-                            break;
-                        }
-                        let idx = nf.fetch_add(1, Ordering::Relaxed);
-                        if idx >= urls.len() {
-                            break;
-                        }
-                        while idx > nfeed.load(Ordering::Acquire).saturating_add(MAX_LOOKAHEAD_SEGS) {
-                            if worker_cancel.is_cancelled()
-                                || fe.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-                            {
-                                return;
-                            }
-                            tokio::select! {
-                                biased;
-                                _ = worker_cancel.cancelled() => return,
-                                _ = fp.notified() => {}
-                            }
-                        }
-                        match fetch_segment_with_retry(
-                            &http,
-                            &urls[idx],
-                            &hdrs,
-                            Some(&mut worker_cancel),
-                        )
-                        .await
-                        {
-                            Ok(bytes) => {
-                                rm.lock().await.insert(idx, bytes);
-                                ntf.notify_one();
-                            }
-                            Err(e) => {
-                                if !worker_cancel.is_cancelled() {
-                                    let mut g = fe.lock().unwrap_or_else(|err| err.into_inner());
-                                    if g.is_none() {
-                                        *g = Some(e);
-                                    }
-                                }
-                                ntf.notify_one();
-                                break;
-                            }
-                        }
-                    }
-                }));
-            }
-
-            let mut feed_cancel = CancelSignal::combined(
-                Some(cancelled_feed),
-                Some(feed_cancel_rx),
-                Some((pipeline.foreground_epoch_tx.subscribe(), fg_epoch)),
-            );
-            let mut next_feed = 0usize;
-            while next_feed < total_segs {
-                if feed_cancel.is_cancelled() {
-                    break;
-                }
-                let maybe_seg = ready_map.lock().await.remove(&next_feed);
-                if let Some(seg) = maybe_seg {
-                    let write_ok = tokio::select! {
-                        biased;
-                        _ = feed_cancel.cancelled() => false,
-                        res = stdin.write_all(&seg) => res.is_ok(),
-                    };
-                    if !write_ok {
-                        break;
-                    }
-                    next_feed += 1;
-                    next_feed_atomic.store(next_feed, Ordering::Release);
-                    feed_prog_feed.notify_waiters();
-                    continue;
-                }
-                let err_opt = {
-                    let guard = fetch_err.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.clone()
-                };
-                if let Some(err) = err_opt {
-                    let _ = tx.send(Err(std::io::Error::other(err))).await;
-                    break;
-                }
-                tokio::select! {
-                    biased;
-                    _ = feed_cancel.cancelled() => break,
-                    _ = notify_feed.notified() => {}
-                }
-            }
-
-            feed_prog_feed.notify_waiters();
-            drop(stdin);
-            for w in workers {
-                let _ = w.await;
-            }
+            drive_hls_segment_feed(
+                http_feed,
+                hls_headers,
+                feed_urls,
+                stdin,
+                tx_feed,
+                cancelled,
+                cancel_rx,
+                fg_tx,
+                fg_epoch,
+                notify,
+                feed_progress_notify,
+            )
+            .await;
         });
 
         let first_chunk = match recv_first_live_chunk(&mut rx, &mut init_cancel, "Live HLS").await {
@@ -3159,6 +5344,19 @@ impl StreamPipeline {
                 "mse-hls-live"
             }
         };
+        set_custom_header(&mut headers, "x-mymuse-seekable", "1");
+        set_custom_header(
+            &mut headers,
+            "x-mymuse-seek-applied",
+            if seek_applied { "1" } else { "0" },
+        );
+        if seek_applied {
+            set_custom_header(
+                &mut headers,
+                "x-mymuse-seek-start",
+                &format!("{seek_start_secs:.3}"),
+            );
+        }
         set_custom_header(
             &mut headers,
             "x-mymuse-codec",
@@ -3172,7 +5370,13 @@ impl StreamPipeline {
         self.telemetry
             .record_stream(video_id, &resolved.resolved_id, pipeline_label, "aac", hls.abr);
 
-        Ok(self.build_live_stream_response(headers, Some(first_chunk), rx, cancel_guard))
+        let pacer = match live_mode {
+            LiveStreamMode::Pcm { sample_rate } => Some(StreamPacer::pcm(sample_rate)),
+            LiveStreamMode::Mse if resolved.duration > 1500 => Some(StreamPacer::long_mse()),
+            _ => None,
+        };
+
+        Ok(self.build_live_stream_response(headers, Some(first_chunk), rx, cancel_guard, pacer))
     }
 
     async fn run_fast_hls_download(
@@ -3195,88 +5399,180 @@ impl StreamPipeline {
             return Err(cancel_err.to_string());
         }
 
-        let (seg_urls, is_fmp4) =
+        let hls_list =
             fetch_hls_segments_list(&self.http, hls, cancel.as_mut(), cancel_err).await?;
+        let is_fmp4 = hls_list.is_fmp4;
+        let mut seg_urls = Vec::with_capacity(
+            hls_list.seg_urls.len() + usize::from(is_fmp4 && hls_list.init_url.is_some()),
+        );
+        if is_fmp4 {
+            if let Some(init_u) = hls_list.init_url {
+                seg_urls.push(init_u);
+            }
+        }
+        seg_urls.extend(hls_list.seg_urls);
         if seg_urls.is_empty() {
             return Err("HLS playlist empty".to_string());
         }
 
         let total_segs = seg_urls.len();
-        let seg_urls = Arc::new(seg_urls);
-        let buffers: Arc<Vec<StdMutex<Option<Bytes>>>> =
-            Arc::new((0..total_segs).map(|_| StdMutex::new(None)).collect());
-        let cursor = Arc::new(AtomicUsize::new(0));
-        // Keep background prefetch gentle (2 workers) so it never starves foreground streaming.
-        let max_workers = if is_bg_prefetch { 2 } else { 6 };
-        let concurrency = total_segs.min(max_workers);
-
-        let mut workers = Vec::with_capacity(concurrency);
-        for _ in 0..concurrency {
-            let http = self.http.clone();
-            let headers = hls.headers.clone();
-            let urls = seg_urls.clone();
-            let bufs = buffers.clone();
-            let cur = cursor.clone();
-            let mut worker_cancel = cancel.clone();
-            let worker_cancel_err = cancel_err;
-            workers.push(tokio::spawn(async move {
-                loop {
-                    if worker_cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
-                        return Err(worker_cancel_err.to_string());
-                    }
-                    let idx = cur.fetch_add(1, Ordering::Relaxed);
-                    if idx >= urls.len() {
-                        break;
-                    }
-                    let data = fetch_segment_with_retry(
-                        &http,
-                        &urls[idx],
-                        &headers,
-                        worker_cancel.as_mut(),
-                    )
-                    .await
-                    .map_err(|e| {
-                        if worker_cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
-                            worker_cancel_err.to_string()
-                        } else {
-                            e
-                        }
-                    })?;
-                    *bufs[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(data);
-                }
-                Ok::<(), String>(())
-            }));
-        }
-
-        for w in workers {
-            w.await.map_err(|e| format!("HLS worker join: {e}"))??;
-        }
-        if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
-            return Err(cancel_err.to_string());
+        if is_bg_prefetch && total_segs > 240 {
+            return Err("Skipped long HLS prefetch".to_string());
         }
 
         let stamp = now_ms();
+        let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
         let raw_ext = if is_fmp4 { "raw.m4a" } else { "raw.aac" };
-        let raw_tmp = PathBuf::from(format!("{}.{stamp}.{raw_ext}", final_path.display()));
-        let part_m4a = PathBuf::from(format!("{}.{stamp}.part.m4a", final_path.display()));
+        let raw_tmp = PathBuf::from(format!("{}.{stamp}.{seq}.{raw_ext}", final_path.display()));
+        let part_m4a = PathBuf::from(format!("{}.{stamp}.{seq}.part.m4a", final_path.display()));
 
         let write_res: Result<(), String> = async {
-            let mut total_len = 0usize;
-            let mut chunks = Vec::with_capacity(total_segs);
-            for slot in buffers.iter() {
-                if let Some(chunk) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    total_len += chunk.len();
-                    chunks.push(chunk);
+            let mut raw_file = tokio::fs::File::create(&raw_tmp)
+                .await
+                .map_err(|e| format!("raw.aac create: {e}"))?;
+
+            const MAX_LOOKAHEAD_SEGS: usize = 6;
+            let seg_urls = Arc::new(seg_urls);
+            let ready_map: Arc<Mutex<HashMap<usize, Bytes>>> = Arc::new(Mutex::new(HashMap::new()));
+            let cursor = Arc::new(AtomicUsize::new(0));
+            let next_write_atomic = Arc::new(AtomicUsize::new(0));
+            let worker_wake = Arc::new(tokio::sync::Notify::new());
+            let write_wake = Arc::new(tokio::sync::Notify::new());
+            let fetch_err: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+            let (batch_cancel_tx, _) = watch::channel(false);
+            let cancel_epoch = cancel.as_ref().and_then(|c| c.epoch_rx.clone());
+            let cancel_flag = cancel.as_ref().and_then(|c| c.flag.clone());
+
+            // Keep background prefetch gentle (2 workers) and stream straight to disk (~1 MB RAM).
+            let max_workers = if is_bg_prefetch { 2 } else { 4 };
+            let concurrency = total_segs.min(max_workers);
+            let mut workers = Vec::with_capacity(concurrency);
+
+            for _ in 0..concurrency {
+                let http = self.http.clone();
+                let headers = hls.headers.clone();
+                let urls = seg_urls.clone();
+                let rm = ready_map.clone();
+                let cur = cursor.clone();
+                let nw = next_write_atomic.clone();
+                let w_wake = worker_wake.clone();
+                let r_wake = write_wake.clone();
+                let fe = fetch_err.clone();
+                let mut worker_cancel = CancelSignal::combined(
+                    cancel_flag.clone(),
+                    Some(batch_cancel_tx.subscribe()),
+                    cancel_epoch.clone(),
+                );
+                let worker_cancel_err = cancel_err;
+                workers.push(tokio::spawn(async move {
+                    loop {
+                        if worker_cancel.is_cancelled()
+                            || fe.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                        {
+                            break;
+                        }
+                        let idx = cur.fetch_add(1, Ordering::Relaxed);
+                        if idx >= urls.len() {
+                            break;
+                        }
+                        loop {
+                            let notified = r_wake.notified();
+                            if idx < nw.load(Ordering::Acquire).saturating_add(MAX_LOOKAHEAD_SEGS) {
+                                break;
+                            }
+                            if worker_cancel.is_cancelled()
+                                || fe.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                            {
+                                return;
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = worker_cancel.cancelled() => return,
+                                _ = notified => {}
+                            }
+                        }
+                        match fetch_segment_with_retry(
+                            &http,
+                            &urls[idx],
+                            &headers,
+                            Some(&mut worker_cancel),
+                        )
+                        .await
+                        {
+                            Ok(data) => {
+                                rm.lock().await.insert(idx, data);
+                                w_wake.notify_one();
+                            }
+                            Err(e) => {
+                                let msg = if worker_cancel.is_cancelled() {
+                                    worker_cancel_err.to_string()
+                                } else {
+                                    e
+                                };
+                                let mut g = fe.lock().unwrap_or_else(|err| err.into_inner());
+                                if g.is_none() {
+                                    *g = Some(msg);
+                                }
+                                w_wake.notify_one();
+                                break;
+                            }
+                        }
+                    }
+                }));
+            }
+
+            let mut next_write = 0usize;
+            let mut stream_err: Option<String> = None;
+            while next_write < total_segs {
+                if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+                    stream_err = Some(cancel_err.to_string());
+                    break;
+                }
+                let notified = worker_wake.notified();
+                if let Some(chunk) = ready_map.lock().await.remove(&next_write) {
+                    if let Err(e) = raw_file.write_all(&chunk).await {
+                        stream_err = Some(format!("raw.aac write: {e}"));
+                        break;
+                    }
+                    next_write += 1;
+                    next_write_atomic.store(next_write, Ordering::Release);
+                    write_wake.notify_waiters();
+                    continue;
+                }
+                if let Some(e) = fetch_err.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                    stream_err = Some(e);
+                    break;
+                }
+                if let Some(ref mut sig) = cancel {
+                    tokio::select! {
+                        biased;
+                        _ = sig.cancelled() => {
+                            stream_err = Some(cancel_err.to_string());
+                            break;
+                        }
+                        _ = notified => {}
+                    }
+                } else {
+                    notified.await;
                 }
             }
-            let mut joined = Vec::with_capacity(total_len);
-            for chunk in chunks {
-                joined.extend_from_slice(&chunk);
+
+            let _ = batch_cancel_tx.send_replace(true);
+            write_wake.notify_waiters();
+            for w in workers {
+                let _ = w.await;
             }
-            tokio::fs::write(&raw_tmp, &joined)
+            if let Some(e) = stream_err {
+                return Err(e);
+            }
+            if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+                return Err(cancel_err.to_string());
+            }
+            raw_file
+                .flush()
                 .await
-                .map_err(|e| format!("raw.aac write: {e}"))?;
-            drop(joined);
+                .map_err(|e| format!("raw.aac flush: {e}"))?;
+            drop(raw_file);
 
             remux_to_faststart_m4a(ffmpeg_path, &raw_tmp, &part_m4a).await?;
             tokio::fs::rename(&part_m4a, final_path)
@@ -3385,22 +5681,18 @@ impl StreamPipeline {
         let fast_part = PathBuf::from(format!("{}.{stamp}.fast.m4a", final_path.display()));
 
         let res: Result<PathBuf, String> = async {
-            let raw_bytes = self
-                .download_parallel_to_bytes(
-                    resolved,
-                    preferred_codec,
-                    format_pref,
-                    hint,
-                    cancel.clone(),
-                )
-                .await?;
+            self.download_parallel_to_file(
+                resolved,
+                preferred_codec,
+                format_pref,
+                hint,
+                &raw_part,
+                cancel.clone(),
+            )
+            .await?;
             if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
                 return Err("Download superseded".to_string());
             }
-            tokio::fs::write(&raw_part, &raw_bytes)
-                .await
-                .map_err(|e| format!("M4A temp write: {e}"))?;
-            drop(raw_bytes);
             remux_to_faststart_m4a(&ffmpeg_path, &raw_part, &fast_part).await?;
             tokio::fs::rename(&fast_part, &final_path)
                 .await
@@ -3421,15 +5713,17 @@ impl StreamPipeline {
         res
     }
 
-    async fn download_parallel_to_bytes(
+    async fn download_parallel_to_file(
         self: &Arc<Self>,
         resolved: &ResolvedAudio,
         preferred_codec: &str,
         format_pref: &str,
         hint: &TrackHint,
+        dest_path: &Path,
         mut cancel: Option<CancelSignal>,
-    ) -> Result<Vec<u8>, String> {
-        const CONCURRENCY: usize = 6;
+    ) -> Result<(), String> {
+        const CONCURRENCY: usize = 4;
+        const MAX_LOOKAHEAD_CHUNKS: usize = 6;
 
         let mut current = resolved.clone();
         let mut failed_clients: Vec<String> = Vec::new();
@@ -3479,18 +5773,40 @@ impl StreamPipeline {
                 if !res.status().is_success() {
                     return Err(format!("Upstream HTTP {}", res.status()));
                 }
-                let bytes = if let Some(sig) = cancel.as_mut() {
-                    tokio::select! {
-                        biased;
-                        _ = sig.cancelled() => return Err("Download superseded".to_string()),
-                        b = res.bytes() => b.map_err(|e| format!("Stream read: {e}"))?,
-                    }
-                } else {
-                    res.bytes().await.map_err(|e| format!("Stream read: {e}"))?
-                };
-                return Ok(bytes.to_vec());
+                let mut out_file = tokio::fs::File::create(dest_path)
+                    .await
+                    .map_err(|e| format!("M4A temp create: {e}"))?;
+                use futures::StreamExt;
+                let mut bs = res.bytes_stream();
+                loop {
+                    let next_chunk = if let Some(sig) = cancel.as_mut() {
+                        tokio::select! {
+                            biased;
+                            _ = sig.cancelled() => return Err("Download superseded".to_string()),
+                            c = bs.next() => c,
+                        }
+                    } else {
+                        bs.next().await
+                    };
+                    let Some(chunk_res) = next_chunk else {
+                        break;
+                    };
+                    let chunk = chunk_res.map_err(|e| format!("Stream read: {e}"))?;
+                    out_file
+                        .write_all(&chunk)
+                        .await
+                        .map_err(|e| format!("M4A temp write: {e}"))?;
+                }
+                out_file
+                    .flush()
+                    .await
+                    .map_err(|e| format!("M4A temp flush: {e}"))?;
+                return Ok(());
             }
 
+            let mut out_file = tokio::fs::File::create(dest_path)
+                .await
+                .map_err(|e| format!("M4A temp create: {e}"))?;
             let chunk_size = (total_size / CONCURRENCY as u64).clamp(256 * 1024, 512 * 1024);
             let mut chunks = Vec::new();
             let mut start = 0u64;
@@ -3501,42 +5817,67 @@ impl StreamPipeline {
             }
 
             let num_chunks = chunks.len();
-            let slot_buffers: Arc<Vec<StdMutex<Option<Bytes>>>> =
-                Arc::new((0..num_chunks).map(|_| StdMutex::new(None)).collect());
+            let ready_map: Arc<Mutex<HashMap<usize, Bytes>>> = Arc::new(Mutex::new(HashMap::new()));
             let shared_chunks = Arc::new(chunks);
             let cursor = Arc::new(AtomicUsize::new(0));
+            let next_write_atomic = Arc::new(AtomicUsize::new(0));
+            let worker_wake = Arc::new(tokio::sync::Notify::new());
+            let write_wake = Arc::new(tokio::sync::Notify::new());
+            let fetch_err: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
             let saw_403 = Arc::new(AtomicBool::new(false));
             let (cancel_tx, _) = watch::channel(false);
             let workers_n = num_chunks.min(CONCURRENCY);
             let parent_epoch = cancel.as_ref().and_then(|c| c.epoch_rx.clone());
+            let parent_flag = cancel.as_ref().and_then(|c| c.flag.clone());
 
             let mut workers = Vec::with_capacity(workers_n);
             for _ in 0..workers_n {
                 let http = self.http.clone();
                 let url = current.url.clone();
                 let headers = current.headers.clone();
-                let sb = slot_buffers.clone();
+                let rm = ready_map.clone();
                 let sc = shared_chunks.clone();
                 let cur = cursor.clone();
+                let nw = next_write_atomic.clone();
+                let w_wake = worker_wake.clone();
+                let r_wake = write_wake.clone();
+                let fe = fetch_err.clone();
                 let flag_403 = saw_403.clone();
                 let c_tx = cancel_tx.clone();
                 let mut worker_cancel = CancelSignal::combined(
-                    Some(flag_403.clone()),
+                    parent_flag.clone(),
                     Some(cancel_tx.subscribe()),
                     parent_epoch.clone(),
                 );
 
                 workers.push(tokio::spawn(async move {
                     loop {
-                        if flag_403.load(Ordering::Acquire) {
-                            return Err("Upstream HTTP 403".to_string());
-                        }
-                        if worker_cancel.is_cancelled() {
-                            return Err("Download superseded".to_string());
+                        if flag_403.load(Ordering::Acquire)
+                            || worker_cancel.is_cancelled()
+                            || fe.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                        {
+                            break;
                         }
                         let idx = cur.fetch_add(1, Ordering::Relaxed);
                         if idx >= sc.len() {
                             break;
+                        }
+                        loop {
+                            let notified = r_wake.notified();
+                            if idx < nw.load(Ordering::Acquire).saturating_add(MAX_LOOKAHEAD_CHUNKS) {
+                                break;
+                            }
+                            if flag_403.load(Ordering::Acquire)
+                                || worker_cancel.is_cancelled()
+                                || fe.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                            {
+                                return;
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = worker_cancel.cancelled() => return,
+                                _ = notified => {}
+                            }
                         }
                         let (s, e) = sc[idx];
                         let range = format!("bytes={s}-{e}");
@@ -3550,47 +5891,93 @@ impl StreamPipeline {
                         .await
                         {
                             Ok(ChunkFetchOutcome::Bytes { data: bytes, .. }) => {
-                                *sb[idx].lock().unwrap_or_else(|err| err.into_inner()) =
-                                    Some(bytes);
+                                rm.lock().await.insert(idx, bytes);
+                                w_wake.notify_one();
                             }
                             Ok(ChunkFetchOutcome::Forbidden) => {
                                 flag_403.store(true, Ordering::Release);
-                                c_tx.send_replace(true);
-                                return Err("Upstream HTTP 403".to_string());
+                                let _ = c_tx.send_replace(true);
+                                let mut g = fe.lock().unwrap_or_else(|err| err.into_inner());
+                                if g.is_none() {
+                                    *g = Some("Upstream HTTP 403".to_string());
+                                }
+                                w_wake.notify_one();
+                                break;
                             }
                             Ok(ChunkFetchOutcome::Eof) => {
-                                return Err("Unexpected empty range chunk".to_string());
+                                let mut g = fe.lock().unwrap_or_else(|err| err.into_inner());
+                                if g.is_none() {
+                                    *g = Some("Unexpected empty range chunk".to_string());
+                                }
+                                w_wake.notify_one();
+                                break;
                             }
                             Err(e) => {
-                                if flag_403.load(Ordering::Acquire) {
-                                    return Err("Upstream HTTP 403".to_string());
+                                let msg = if flag_403.load(Ordering::Acquire) {
+                                    "Upstream HTTP 403".to_string()
+                                } else {
+                                    e
+                                };
+                                let mut g = fe.lock().unwrap_or_else(|err| err.into_inner());
+                                if g.is_none() {
+                                    *g = Some(msg);
                                 }
-                                return Err(e);
+                                w_wake.notify_one();
+                                break;
                             }
                         }
                     }
-                    Ok::<(), String>(())
                 }));
             }
 
+            let mut next_write = 0usize;
             let mut batch_err: Option<String> = None;
-            for w in workers {
-                match w.await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        if batch_err.is_none() {
-                            batch_err = Some(e);
-                        }
+            while next_write < num_chunks {
+                if saw_403.load(Ordering::Acquire) {
+                    batch_err = Some("Upstream HTTP 403".to_string());
+                    break;
+                }
+                if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+                    batch_err = Some("Download superseded".to_string());
+                    break;
+                }
+                let notified = worker_wake.notified();
+                if let Some(chunk) = ready_map.lock().await.remove(&next_write) {
+                    if let Err(e) = out_file.write_all(&chunk).await {
+                        batch_err = Some(format!("M4A temp write: {e}"));
+                        break;
                     }
-                    Err(e) => {
-                        if batch_err.is_none() {
-                            batch_err = Some(format!("Join error: {e}"));
+                    next_write += 1;
+                    next_write_atomic.store(next_write, Ordering::Release);
+                    write_wake.notify_waiters();
+                    continue;
+                }
+                if let Some(e) = fetch_err.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                    batch_err = Some(e);
+                    break;
+                }
+                if let Some(ref mut sig) = cancel {
+                    tokio::select! {
+                        biased;
+                        _ = sig.cancelled() => {
+                            batch_err = Some("Download superseded".to_string());
+                            break;
                         }
+                        _ = notified => {}
                     }
+                } else {
+                    notified.await;
                 }
             }
 
+            let _ = cancel_tx.send_replace(true);
+            write_wake.notify_waiters();
+            for w in workers {
+                let _ = w.await;
+            }
+
             if let Some(err) = batch_err {
+                drop(out_file);
                 if attempt < 3 && err == "Upstream HTTP 403" {
                     current = self
                         .refresh_after_403(
@@ -3607,13 +5994,11 @@ impl StreamPipeline {
                 return Err(err);
             }
 
-            let mut out = Vec::with_capacity(total_size as usize);
-            for slot in slot_buffers.iter() {
-                if let Some(b) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    out.extend_from_slice(&b);
-                }
-            }
-            return Ok(out);
+            out_file
+                .flush()
+                .await
+                .map_err(|e| format!("M4A temp flush: {e}"))?;
+            return Ok(());
         }
 
         Err("Parallel download retries exhausted".to_string())
@@ -4121,21 +6506,8 @@ impl StreamPipeline {
             if self.active_prefetches.load(Ordering::Relaxed) >= PREFETCH_CONCURRENCY {
                 return;
             }
-            // Never contend with active foreground playback extraction or downloading
-            let foreground_busy = {
-                let resolves_busy = !self
-                    .inflight_resolves
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_empty();
-                let downloads_busy = !self
-                    .active_downloads
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_empty();
-                resolves_busy || downloads_busy
-            };
-            if foreground_busy {
+            // Never contend with active foreground playback extraction, teeing, seeking, or switching
+            if self.is_foreground_busy() {
                 return;
             }
             let next_item = {
@@ -4150,20 +6522,7 @@ impl StreamPipeline {
             self.active_prefetches.fetch_add(1, Ordering::Relaxed);
             tokio::spawn(async move {
                 // Re-check foreground busy state inside task before fetching
-                let busy = {
-                    let resolves_busy = !pipeline
-                        .inflight_resolves
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .is_empty();
-                    let downloads_busy = !pipeline
-                        .active_downloads
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .is_empty();
-                    resolves_busy || downloads_busy
-                };
-                if busy {
+                if pipeline.is_foreground_busy() {
                     let mut q = pipeline
                         .prefetch_queue
                         .lock()
@@ -4226,7 +6585,18 @@ impl StreamPipeline {
                             ffmpeg_available,
                         );
                         let mut completed_ok = true;
+                        let cache_path =
+                            pipeline.audio_disk_cache.file_path(&resolved.cache_filename);
+                        let tee_active = pipeline
+                            .active_live_tees
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .contains(&cache_path);
+                        let skip_long_prefetch = resolved.duration > 1500
+                            || resolved.total_size > PROGRESSIVE_CACHE_THRESHOLD_BYTES;
                         if item.mode == PrefetchMode::Full
+                            && !tee_active
+                            && !skip_long_prefetch
                             && pipeline
                                 .find_existing_cached_file(&resolved, &item.format_pref)
                                 .is_none()
@@ -4416,41 +6786,137 @@ impl StreamPipeline {
             now_ms(),
             sanitize_token(&resolved.ext, "webm")
         ));
+        let mut temp_guard = TempPartCleanupGuard {
+            path: Some(temp_path.clone()),
+        };
         let mut active = resolved.clone();
         let mut failed_clients: Vec<String> = Vec::new();
-        let mut upstream = self.fetch_upstream_with_retry(&active, None).await?;
-        for _ in 0..2 {
-            if upstream.status().as_u16() != 403 {
-                break;
-            }
-            active = self
-                .refresh_after_403(&active, &mut failed_clients, "opus", "auto", hint)
-                .await?;
-            upstream = self.fetch_upstream_with_retry(&active, None).await?;
-        }
-        if !upstream.status().is_success() {
-            return Err(StreamError::internal(format!(
-                "Failed to fetch source audio (HTTP {})",
-                upstream.status()
-            )));
-        }
         let mut file = tokio::fs::File::create(&temp_path)
             .await
             .map_err(|e| StreamError::internal(format!("Create temp audio: {e}")))?;
-        let mut bs = upstream.bytes_stream();
-        use futures::StreamExt;
-        while let Some(chunk_res) = bs.next().await {
-            let chunk = chunk_res
-                .map_err(|e| StreamError::internal(format!("Source audio read: {e}")))?;
-            file.write_all(&chunk)
-                .await
-                .map_err(|e| StreamError::internal(format!("Temp audio write: {e}")))?;
+
+        let mut written: u64 = 0;
+        let mut expected_total: Option<u64> = (active.total_size > 0).then_some(active.total_size);
+        let mut accepts_ranges = true;
+
+        for attempt in 0..=4 {
+            let range_hdr = if written > 0 && accepts_ranges {
+                Some(format!("bytes={written}-"))
+            } else {
+                None
+            };
+            let mut upstream = self
+                .fetch_upstream_with_retry(&active, range_hdr.as_deref())
+                .await?;
+            for _ in 0..2 {
+                if upstream.status().as_u16() != 403 {
+                    break;
+                }
+                active = self
+                    .refresh_after_403(&active, &mut failed_clients, "opus", "auto", hint)
+                    .await?;
+                upstream = self
+                    .fetch_upstream_with_retry(&active, range_hdr.as_deref())
+                    .await?;
+            }
+            if !upstream.status().is_success() {
+                return Err(StreamError::internal(format!(
+                    "Failed to fetch source audio (HTTP {})",
+                    upstream.status()
+                )));
+            }
+            if written > 0 && upstream.status().as_u16() == 200 {
+                // Server ignored Range header and sent from byte 0; rewind file to rewrite cleanly.
+                file.seek(std::io::SeekFrom::Start(0))
+                    .await
+                    .map_err(|e| StreamError::internal(format!("Temp audio rewind: {e}")))?;
+                file.set_len(0)
+                    .await
+                    .map_err(|e| StreamError::internal(format!("Temp audio truncate: {e}")))?;
+                written = 0;
+                accepts_ranges = false;
+            }
+            if expected_total.is_none() {
+                expected_total = upstream
+                    .headers()
+                    .get(header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range_total)
+                    .or_else(|| {
+                        (upstream.status().as_u16() == 200)
+                            .then(|| {
+                                upstream
+                                    .headers()
+                                    .get(header::CONTENT_LENGTH)
+                                    .and_then(|v| v.to_str().ok())
+                                    .and_then(|s| s.trim().parse::<u64>().ok())
+                            })
+                            .flatten()
+                    })
+                    .or_else(|| (active.total_size > 0).then_some(active.total_size));
+            }
+            if upstream.status().as_u16() != 206 {
+                accepts_ranges = upstream
+                    .headers()
+                    .get(header::ACCEPT_RANGES)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
+            }
+
+            let mut bs = upstream.bytes_stream();
+            use futures::StreamExt;
+            let mut stream_broken: Option<String> = None;
+            while let Some(chunk_res) = bs.next().await {
+                match chunk_res {
+                    Ok(chunk) => {
+                        file.write_all(&chunk)
+                            .await
+                            .map_err(|e| StreamError::internal(format!("Temp audio write: {e}")))?;
+                        written = written.saturating_add(chunk.len() as u64);
+                    }
+                    Err(e) => {
+                        stream_broken = Some(format!("Source audio read: {e}"));
+                        break;
+                    }
+                }
+            }
+            let incomplete = expected_total.is_some_and(|tot| written < tot);
+            if stream_broken.is_none() && !incomplete {
+                break;
+            }
+            if attempt >= 4 || !accepts_ranges || written == 0 {
+                return Err(StreamError::internal(
+                    stream_broken.unwrap_or_else(|| "Source audio truncated".to_string()),
+                ));
+            }
         }
         file.flush()
             .await
             .map_err(|e| StreamError::internal(format!("Temp audio flush: {e}")))?;
+        let _ = temp_guard.disarm();
 
         Ok((temp_path, active, true))
+    }
+
+    fn is_foreground_busy(&self) -> bool {
+        let resolves_busy = !self
+            .inflight_resolves
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        let downloads_busy = !self
+            .active_downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        let tees_busy = !self
+            .active_live_tees
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        let fetches_busy = self.active_foreground_fetches.load(Ordering::Acquire) > 0;
+        let in_cooldown = now_ms() < self.foreground_cooldown_until_ms.load(Ordering::Acquire);
+        resolves_busy || downloads_busy || tees_busy || fetches_busy || in_cooldown
     }
 
     pub async fn clear_audio_cache(&self) -> ClearCacheStats {
@@ -4533,6 +6999,9 @@ impl StreamPipeline {
         let now = now_ms();
         let should_touch = {
             let mut guard = self.last_touch_at.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() > 256 {
+                guard.clear();
+            }
             let prev = guard.get(file_path).copied().unwrap_or(0);
             if now.saturating_sub(prev) > 60_000 {
                 guard.insert(file_path.to_path_buf(), now);
@@ -4590,8 +7059,9 @@ fn spawn_ffmpeg_pipe(
 > {
     let mut cmd = tokio::process::Command::new(ffmpeg_path);
     cmd.kill_on_drop(true);
-    cmd.args(["-hide_banner", "-loglevel", "error"])
+    cmd.args(["-hide_banner", "-loglevel", "error", "-threads", "1", "-filter_threads", "1"])
         .args(input_args)
+        .args(["-threads", "1"])
         .args(output_args)
         .stdin(if with_stdin {
             std::process::Stdio::piped()
@@ -4626,7 +7096,8 @@ fn spawn_ffmpeg_stdout_reader(
     tx: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
     mut out_cancel: CancelSignal,
     cancelled_flag: Arc<AtomicBool>,
-) {
+    bytes_emitted: Option<Arc<AtomicU64>>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 32 * 1024];
         loop {
@@ -4650,6 +7121,9 @@ fn spawn_ffmpeg_stdout_reader(
                         cancelled_flag.store(true, Ordering::Release);
                         break;
                     }
+                    if let Some(ref counter) = bytes_emitted {
+                        counter.fetch_add(n as u64, Ordering::Release);
+                    }
                 }
                 Err(e) => {
                     if !out_cancel.is_cancelled() {
@@ -4660,7 +7134,7 @@ fn spawn_ffmpeg_stdout_reader(
             }
         }
         let _ = child.kill().await;
-    });
+    })
 }
 
 async fn recv_first_live_chunk(
@@ -4840,14 +7314,25 @@ async fn fetch_range_chunk_with_retry(
                                 None
                             }
                         });
+                    // Bound bounded-range chunk transfers so throttled CDN sockets fail fast and retry/switch instead of hanging for minutes.
+                    let body_fut = async {
+                        if range_header.is_some() {
+                            timeout(Duration::from_secs(15), res.bytes())
+                                .await
+                                .map_err(|_| "Range chunk body timed out".to_string())?
+                                .map_err(|e| format!("Range bytes: {e}"))
+                        } else {
+                            res.bytes().await.map_err(|e| format!("Range bytes: {e}"))
+                        }
+                    };
                     let bytes_res = if let Some(sig) = cancel.as_deref_mut() {
                         tokio::select! {
                             biased;
                             _ = sig.cancelled() => return Err("Download superseded".to_string()),
-                            res = res.bytes() => res,
+                            res = body_fut => res,
                         }
                     } else {
-                        res.bytes().await
+                        body_fut.await
                     };
                     match bytes_res {
                         Ok(b) => {
@@ -4856,7 +7341,7 @@ async fn fetch_range_chunk_with_retry(
                                 total_size,
                             });
                         }
-                        Err(e) => last_err = format!("Range bytes: {e}"),
+                        Err(e) => last_err = e,
                     }
                 }
             }
@@ -4998,6 +7483,7 @@ fn parse_sidx_segments(sidx_body: &[u8], sidx_end_offset: u64) -> (Vec<SidxSegme
         if ref_type == 0 {
             segments.push(SidxSegment {
                 byte_offset: cur_offset,
+                byte_size: ref_size,
                 start_secs: cur_time as f64 / timescale as f64,
             });
         }
@@ -5082,6 +7568,397 @@ fn lookup_sidx_seek(segments: &[SidxSegment], target_secs: u64) -> Option<(u64, 
     let chosen = if idx == 0 { 0 } else { idx - 1 };
     let seg = &segments[chosen];
     Some((seg.byte_offset, seg.start_secs))
+}
+
+fn lookup_sidx_seek_window(
+    segments: &[SidxSegment],
+    target_secs: u64,
+    default_probe_bytes: u64,
+) -> Option<(u64, f64, u64)> {
+    if segments.is_empty() {
+        return None;
+    }
+    let target = target_secs as f64;
+    let idx = segments.partition_point(|seg| seg.start_secs <= target);
+    let chosen = if idx == 0 { 0 } else { idx - 1 };
+    let seg = &segments[chosen];
+    let mut need_bytes = if seg.byte_size > 0 {
+        seg.byte_size
+    } else {
+        default_probe_bytes
+    };
+    if let Some(next_seg) = segments.get(chosen + 1) {
+        if next_seg.start_secs - target < 2.0 {
+            let next_sz = if next_seg.byte_size > 0 {
+                next_seg.byte_size
+            } else {
+                128 * 1024
+            };
+            need_bytes = need_bytes.saturating_add(next_sz);
+        }
+    }
+    let window = need_bytes.clamp(128 * 1024, 512 * 1024);
+    Some((seg.byte_offset, seg.start_secs, window))
+}
+
+fn read_ebml_id(data: &[u8], pos: usize) -> Option<(u32, usize)> {
+    let first = *data.get(pos)?;
+    if first == 0 {
+        return None;
+    }
+    let len = first.leading_zeros() as usize + 1;
+    if len > 4 || pos + len > data.len() {
+        return None;
+    }
+    let mut id = 0u32;
+    for i in 0..len {
+        id = (id << 8) | data[pos + i] as u32;
+    }
+    Some((id, len))
+}
+
+fn read_ebml_size(data: &[u8], pos: usize) -> Option<(Option<u64>, usize)> {
+    let first = *data.get(pos)?;
+    if first == 0 {
+        return None;
+    }
+    let len = first.leading_zeros() as usize + 1;
+    if len > 8 || pos + len > data.len() {
+        return None;
+    }
+    let mask = (1u64 << (8 - len)) - 1;
+    let mut val = (first as u64) & mask;
+    for i in 1..len {
+        val = (val << 8) | data[pos + i] as u64;
+    }
+    let unknown_sentinel = (1u64 << (7 * len)) - 1;
+    if val == unknown_sentinel {
+        Some((None, len))
+    } else {
+        Some((Some(val), len))
+    }
+}
+
+fn read_be_uint(b: &[u8]) -> u64 {
+    let mut v = 0u64;
+    for &byte in b {
+        v = (v << 8) | byte as u64;
+    }
+    v
+}
+
+fn read_ebml_float(b: &[u8]) -> Option<f64> {
+    if b.len() == 4 {
+        Some(f32::from_be_bytes(b.try_into().ok()?) as f64)
+    } else if b.len() == 8 {
+        Some(f64::from_be_bytes(b.try_into().ok()?))
+    } else {
+        None
+    }
+}
+
+fn parse_webm_cues_block(
+    cues_elem: &[u8],
+    seg_payload_offset: u64,
+    timecode_scale_ns: u64,
+) -> Vec<WebmCuePoint> {
+    let Some((id, id_len)) = read_ebml_id(cues_elem, 0) else {
+        return Vec::new();
+    };
+    if id != 0x1C53BB6B {
+        return Vec::new();
+    }
+    let Some((sz_opt, sz_len)) = read_ebml_size(cues_elem, id_len) else {
+        return Vec::new();
+    };
+    let body_start = id_len + sz_len;
+    let body_end = sz_opt
+        .map(|s| body_start.saturating_add(s as usize).min(cues_elem.len()))
+        .unwrap_or(cues_elem.len());
+
+    let mut cues = Vec::new();
+    let mut qp = body_start;
+    while qp < body_end {
+        let Some((qid, qil)) = read_ebml_id(cues_elem, qp) else {
+            break;
+        };
+        let Some((qsz_opt, qsl)) = read_ebml_size(cues_elem, qp + qil) else {
+            break;
+        };
+        let Some(qsz) = qsz_opt else {
+            break;
+        };
+        let qpay = qp + qil + qsl;
+        let qend = qpay.saturating_add(qsz as usize);
+        if qend > body_end {
+            break;
+        }
+        if qid == 0xBB {
+            let mut pt_time = None;
+            let mut pt_pos = None;
+            let mut pp = qpay;
+            while pp < qend {
+                let Some((pid, pil)) = read_ebml_id(cues_elem, pp) else {
+                    break;
+                };
+                let Some((psz_opt, psl)) = read_ebml_size(cues_elem, pp + pil) else {
+                    break;
+                };
+                let Some(psz) = psz_opt else {
+                    break;
+                };
+                let ppay = pp + pil + psl;
+                let pend = ppay.saturating_add(psz as usize);
+                if pend > qend {
+                    break;
+                }
+                if pid == 0xB3 {
+                    pt_time = Some(read_be_uint(&cues_elem[ppay..pend]));
+                } else if pid == 0xB7 {
+                    let mut tp = ppay;
+                    while tp < pend {
+                        let Some((tid, til)) = read_ebml_id(cues_elem, tp) else {
+                            break;
+                        };
+                        let Some((tsz_opt, tsl)) = read_ebml_size(cues_elem, tp + til) else {
+                            break;
+                        };
+                        let Some(tsz) = tsz_opt else {
+                            break;
+                        };
+                        let tpay = tp + til + tsl;
+                        let tend = tpay.saturating_add(tsz as usize);
+                        if tend > pend {
+                            break;
+                        }
+                        if tid == 0xF1 {
+                            pt_pos = Some(read_be_uint(&cues_elem[tpay..tend]));
+                        }
+                        tp = tend;
+                    }
+                }
+                pp = pend;
+            }
+            if let (Some(ts), Some(cl_off)) = (pt_time, pt_pos) {
+                let start_secs = (ts as f64) * (timecode_scale_ns as f64) / 1_000_000_000.0;
+                cues.push(WebmCuePoint {
+                    byte_offset: seg_payload_offset.saturating_add(cl_off),
+                    start_secs,
+                });
+            }
+        }
+        qp = qend;
+    }
+    cues
+}
+
+/// Parses WebM EBML + Segment header (`Info` + `Tracks`) and `Cues` seek index.
+fn parse_webm_init_and_cues(data: &[u8]) -> WebmInitIndex {
+    let mut init_buf = Vec::new();
+    let mut is_webm = false;
+    let mut has_cues = false;
+    let mut cues_file_offset: Option<u64> = None;
+    let mut cues_end_offset = 0u64;
+    let mut seg_payload_offset = 0u64;
+    let mut timecode_scale_ns = 1_000_000u64;
+    let mut raw_duration: Option<f64> = None;
+    let mut cues = Vec::new();
+
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let Some((id, id_len)) = read_ebml_id(data, pos) else {
+            break;
+        };
+        let Some((sz_opt, sz_len)) = read_ebml_size(data, pos + id_len) else {
+            break;
+        };
+        let payload_pos = pos + id_len + sz_len;
+        if id == 0x1A45DFA3 {
+            let Some(sz) = sz_opt else {
+                break;
+            };
+            let end = payload_pos.saturating_add(sz as usize);
+            if end > data.len() {
+                break;
+            }
+            init_buf.extend_from_slice(&data[pos..end]);
+            pos = end;
+            continue;
+        }
+        if id != 0x18538067 {
+            break;
+        }
+
+        is_webm = !init_buf.is_empty();
+        seg_payload_offset = payload_pos as u64;
+        // Write Segment ID + unknown 8-byte size so `ffmpeg` accepts any seeked Cluster offset cleanly.
+        init_buf.extend_from_slice(&data[pos..pos + id_len]);
+        init_buf.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+
+        let seg_end = sz_opt
+            .map(|s| (payload_pos as u64).saturating_add(s).min(data.len() as u64) as usize)
+            .unwrap_or(data.len());
+        let mut cpos = payload_pos;
+        while cpos < seg_end {
+            let Some((cid, cil)) = read_ebml_id(data, cpos) else {
+                break;
+            };
+            let Some((csz_opt, csl)) = read_ebml_size(data, cpos + cil) else {
+                break;
+            };
+            let cpay = cpos + cil + csl;
+            if cid == 0x1F43B675 {
+                break;
+            }
+            let Some(csz) = csz_opt else {
+                break;
+            };
+            let cend_u64 = (cpay as u64).saturating_add(csz);
+            if cid == 0x1C53BB6B {
+                has_cues = true;
+                cues_file_offset = Some(cpos as u64);
+                cues_end_offset = cend_u64;
+                if cend_u64 <= seg_end as u64 {
+                    cues = parse_webm_cues_block(
+                        &data[cpos..cend_u64 as usize],
+                        seg_payload_offset,
+                        timecode_scale_ns,
+                    );
+                } else {
+                    break;
+                }
+                cpos = cend_u64 as usize;
+                continue;
+            }
+            if cend_u64 > seg_end as u64 {
+                break;
+            }
+            let cend = cend_u64 as usize;
+            if cid == 0x114D9B74 {
+                // SeekHead: locate Cues even if placed at the tail of the WebM file
+                let mut sp = cpay;
+                while sp < cend {
+                    let Some((sid, sil)) = read_ebml_id(data, sp) else {
+                        break;
+                    };
+                    let Some((ssz_opt, ssl)) = read_ebml_size(data, sp + sil) else {
+                        break;
+                    };
+                    let Some(ssz) = ssz_opt else {
+                        break;
+                    };
+                    let spay = sp + sil + ssl;
+                    let send = spay.saturating_add(ssz as usize);
+                    if send > cend {
+                        break;
+                    }
+                    if sid == 0x4DBB {
+                        let mut seek_id = None;
+                        let mut seek_pos = None;
+                        let mut ep = spay;
+                        while ep < send {
+                            let Some((eid, eil)) = read_ebml_id(data, ep) else {
+                                break;
+                            };
+                            let Some((esz_opt, esl)) = read_ebml_size(data, ep + eil) else {
+                                break;
+                            };
+                            let Some(esz) = esz_opt else {
+                                break;
+                            };
+                            let epay = ep + eil + esl;
+                            let eend = epay.saturating_add(esz as usize);
+                            if eend > send {
+                                break;
+                            }
+                            if eid == 0x53AB {
+                                seek_id = Some(read_be_uint(&data[epay..eend]));
+                            } else if eid == 0x53AC {
+                                seek_pos = Some(read_be_uint(&data[epay..eend]));
+                            }
+                            ep = eend;
+                        }
+                        if seek_id == Some(0x1C53BB6B) {
+                            if let Some(rel_off) = seek_pos {
+                                has_cues = true;
+                                if cues_file_offset.is_none() {
+                                    cues_file_offset = Some(seg_payload_offset.saturating_add(rel_off));
+                                }
+                            }
+                        }
+                    }
+                    sp = send;
+                }
+            } else if cid == 0x1549A966 {
+                let mut ip = cpay;
+                while ip < cend {
+                    let Some((iid, iil)) = read_ebml_id(data, ip) else {
+                        break;
+                    };
+                    let Some((isz_opt, isl)) = read_ebml_size(data, ip + iil) else {
+                        break;
+                    };
+                    let Some(isz) = isz_opt else {
+                        break;
+                    };
+                    let ipay = ip + iil + isl;
+                    let iend = ipay.saturating_add(isz as usize);
+                    if iend > cend {
+                        break;
+                    }
+                    if iid == 0x2AD7B1 {
+                        let ts = read_be_uint(&data[ipay..iend]);
+                        if ts > 0 {
+                            timecode_scale_ns = ts;
+                        }
+                    } else if iid == 0x4489 {
+                        raw_duration = read_ebml_float(&data[ipay..iend]);
+                    }
+                    ip = iend;
+                }
+                init_buf.extend_from_slice(&data[cpos..cend]);
+            } else if cid == 0x1654AE6B {
+                init_buf.extend_from_slice(&data[cpos..cend]);
+            }
+            cpos = cend;
+        }
+        break;
+    }
+
+    let duration_secs = raw_duration
+        .map(|d| d * (timecode_scale_ns as f64) / 1_000_000_000.0)
+        .unwrap_or(0.0);
+
+    WebmInitIndex {
+        init_bytes: Bytes::from(init_buf),
+        duration_secs,
+        is_webm,
+        has_cues,
+        cues_file_offset,
+        cues_end_offset,
+        seg_payload_offset,
+        timecode_scale_ns,
+        cues,
+    }
+}
+
+fn lookup_webm_cue_seek(cues: &[WebmCuePoint], target_secs: u64) -> Option<(u64, f64)> {
+    if cues.is_empty() {
+        return None;
+    }
+    let target = target_secs as f64;
+    let idx = cues.partition_point(|c| c.start_secs <= target);
+    let chosen = if let Some(next_cue) = cues.get(idx) {
+        if next_cue.start_secs <= target + 0.35 {
+            idx
+        } else {
+            idx.saturating_sub(1)
+        }
+    } else {
+        cues.len() - 1
+    };
+    let cue = &cues[chosen];
+    Some((cue.byte_offset, cue.start_secs))
 }
 
 fn maybe_cleanup_progressive_artifacts(state: &Arc<ProgressiveState>) {
@@ -5176,7 +8053,7 @@ async fn remux_to_faststart_m4a(
 ) -> Result<(), String> {
     let mut cmd = tokio::process::Command::new(ffmpeg_path);
     cmd.kill_on_drop(true);
-    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-threads", "1", "-i"])
         .arg(input_path)
         .args(["-c:a", "copy", "-movflags", "+faststart"])
         .arg(output_path);
@@ -5400,10 +8277,7 @@ fn build_cache_filename(
 }
 
 fn cached_needs_pcm(mime_type: &str) -> bool {
-    mime_type.contains("webm")
-        || mime_type.contains("flac")
-        || mime_type.contains("wav")
-        || mime_type.contains("ogg")
+    mime_type.contains("webm") || mime_type.contains("ogg")
 }
 
 fn is_pipe_decodable_ext(ext: &str) -> bool {
@@ -5421,19 +8295,237 @@ fn ffmpeg_input_format_for_ext(ext: &str) -> &'static str {
     }
 }
 
+struct HlsSegmentList {
+    init_url: Option<String>,
+    seg_urls: Vec<String>,
+    seg_durations: Vec<f64>,
+    is_fmp4: bool,
+}
+
+fn compute_hls_seek_start(
+    seg_count: usize,
+    seg_durations: &[f64],
+    track_duration_secs: u64,
+    seek_secs: f64,
+) -> (usize, f64) {
+    if seg_count == 0 || seek_secs <= 0.0 {
+        return (0, 0.0);
+    }
+    if seg_durations.len() == seg_count && seg_durations.iter().any(|&d| d > 0.0) {
+        let fallback_dur = if track_duration_secs > 0 {
+            track_duration_secs as f64 / seg_count as f64
+        } else {
+            5.0
+        };
+        let mut last_start = 0.0f64;
+        let mut cum = 0.0f64;
+        for (i, &raw_d) in seg_durations.iter().enumerate() {
+            let d = if raw_d > 0.0 { raw_d } else { fallback_dur };
+            if cum + d > seek_secs {
+                return (i, cum);
+            }
+            last_start = cum;
+            cum += d;
+        }
+        return (seg_count - 1, last_start);
+    }
+    if track_duration_secs > 0 {
+        let avg = track_duration_secs as f64 / seg_count as f64;
+        if avg > 0.0 {
+            let idx = ((seek_secs / avg).floor() as usize).min(seg_count.saturating_sub(1));
+            return (idx, idx as f64 * avg);
+        }
+    }
+    (0, 0.0)
+}
+
+fn build_ffmpeg_http_input_args(
+    seek_str: Option<&str>,
+    in_fmt: &str,
+    url: &str,
+    headers: &HashMap<String, String>,
+) -> Vec<String> {
+    let mut args = Vec::with_capacity(12);
+    if let Some((_, ua)) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")) {
+        if !ua.trim().is_empty() {
+            args.push("-user_agent".to_string());
+            args.push(ua.clone());
+        }
+    }
+    let extra_hdrs: String = headers
+        .iter()
+        .filter(|(k, v)| !k.eq_ignore_ascii_case("user-agent") && !v.trim().is_empty())
+        .map(|(k, v)| format!("{k}: {v}\r\n"))
+        .collect();
+    if !extra_hdrs.is_empty() {
+        args.push("-headers".to_string());
+        args.push(extra_hdrs);
+    }
+    if let Some(ss) = seek_str {
+        args.push("-ss".to_string());
+        args.push(ss.to_string());
+    }
+    args.extend([
+        "-multiple_requests".to_string(),
+        "1".to_string(),
+        "-seekable".to_string(),
+        "1".to_string(),
+        "-reconnect".to_string(),
+        "1".to_string(),
+        "-reconnect_streamed".to_string(),
+        "1".to_string(),
+        "-f".to_string(),
+        in_fmt.to_string(),
+        "-i".to_string(),
+        url.to_string(),
+    ]);
+    args
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_hls_segment_feed(
+    http: Client,
+    hls_headers: HashMap<String, String>,
+    feed_urls: Vec<String>,
+    mut stdin: tokio::process::ChildStdin,
+    tx: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+    cancelled: Arc<AtomicBool>,
+    cancel_rx: watch::Receiver<bool>,
+    fg_epoch_tx: watch::Sender<u64>,
+    fg_epoch: u64,
+    notify: Arc<tokio::sync::Notify>,
+    feed_prog: Arc<tokio::sync::Notify>,
+) {
+    const MAX_LOOKAHEAD_SEGS: usize = 8;
+    let total_segs = feed_urls.len();
+    let seg_urls = Arc::new(feed_urls);
+    let ready_map: Arc<Mutex<HashMap<usize, Bytes>>> = Arc::new(Mutex::new(HashMap::new()));
+    let next_fetch = Arc::new(AtomicUsize::new(0));
+    let next_feed_atomic = Arc::new(AtomicUsize::new(0));
+    let fetch_err: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+    let workers_n = total_segs.min(3);
+
+    let mut workers = Vec::with_capacity(workers_n);
+    for _ in 0..workers_n {
+        let http_w = http.clone();
+        let hdrs = hls_headers.clone();
+        let urls = seg_urls.clone();
+        let rm = ready_map.clone();
+        let nf = next_fetch.clone();
+        let nfeed = next_feed_atomic.clone();
+        let ntf = notify.clone();
+        let fp = feed_prog.clone();
+        let fe = fetch_err.clone();
+        let mut worker_cancel = CancelSignal::combined(
+            Some(cancelled.clone()),
+            Some(cancel_rx.clone()),
+            Some((fg_epoch_tx.subscribe(), fg_epoch)),
+        );
+        workers.push(tokio::spawn(async move {
+            loop {
+                if worker_cancel.is_cancelled()
+                    || fe.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                {
+                    break;
+                }
+                let idx = nf.fetch_add(1, Ordering::Relaxed);
+                if idx >= urls.len() {
+                    break;
+                }
+                while idx > nfeed.load(Ordering::Acquire).saturating_add(MAX_LOOKAHEAD_SEGS) {
+                    if worker_cancel.is_cancelled()
+                        || fe.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                    {
+                        return;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = worker_cancel.cancelled() => return,
+                        _ = fp.notified() => {}
+                    }
+                }
+                match fetch_segment_with_retry(&http_w, &urls[idx], &hdrs, Some(&mut worker_cancel))
+                    .await
+                {
+                    Ok(bytes) => {
+                        rm.lock().await.insert(idx, bytes);
+                        ntf.notify_one();
+                    }
+                    Err(e) => {
+                        if !worker_cancel.is_cancelled() {
+                            let mut g = fe.lock().unwrap_or_else(|err| err.into_inner());
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                        }
+                        ntf.notify_one();
+                        break;
+                    }
+                }
+            }
+        }));
+    }
+
+    let mut feed_cancel = CancelSignal::combined(
+        Some(cancelled),
+        Some(cancel_rx),
+        Some((fg_epoch_tx.subscribe(), fg_epoch)),
+    );
+    let mut next_feed = 0usize;
+    while next_feed < total_segs {
+        if feed_cancel.is_cancelled() {
+            break;
+        }
+        let maybe_seg = ready_map.lock().await.remove(&next_feed);
+        if let Some(seg) = maybe_seg {
+            let write_ok = tokio::select! {
+                biased;
+                _ = feed_cancel.cancelled() => false,
+                res = stdin.write_all(&seg) => res.is_ok(),
+            };
+            if !write_ok {
+                break;
+            }
+            next_feed += 1;
+            next_feed_atomic.store(next_feed, Ordering::Release);
+            feed_prog.notify_waiters();
+            continue;
+        }
+        let err_opt = {
+            let guard = fetch_err.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        if let Some(err) = err_opt {
+            let _ = tx.send(Err(std::io::Error::other(err))).await;
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = feed_cancel.cancelled() => break,
+            _ = notify.notified() => {}
+        }
+    }
+
+    feed_prog.notify_waiters();
+    drop(stdin);
+    for w in workers {
+        let _ = w.await;
+    }
+}
+
 async fn fetch_hls_segments_list(
     http: &Client,
     hls: &HlsInfo,
     cancel: Option<&mut CancelSignal>,
     cancel_err: &str,
-) -> Result<(Vec<String>, bool), String> {
+) -> Result<HlsSegmentList, String> {
     if !hls.seg_urls.is_empty() {
-        let mut urls = Vec::with_capacity(hls.seg_urls.len() + usize::from(hls.init_url.is_some()));
-        if let Some(ref init_u) = hls.init_url {
-            urls.push(init_u.clone());
-        }
-        urls.extend(hls.seg_urls.iter().cloned());
-        return Ok((urls, hls.is_fmp4));
+        return Ok(HlsSegmentList {
+            init_url: hls.init_url.clone(),
+            seg_urls: hls.seg_urls.clone(),
+            seg_durations: hls.seg_durations.clone(),
+            is_fmp4: hls.is_fmp4,
+        });
     }
 
     let mut req = http.get(&hls.url).timeout(Duration::from_secs(10));
@@ -5457,13 +8549,12 @@ async fn fetch_hls_segments_list(
         .await
         .map_err(|e| format!("HLS playlist body: {e}"))?;
     let parsed = parse_hls_playlist_text(&hls.url, &m3u8_text);
-    let mut urls =
-        Vec::with_capacity(parsed.segment_urls.len() + usize::from(parsed.init_url.is_some()));
-    if let Some(init_u) = parsed.init_url {
-        urls.push(init_u);
-    }
-    urls.extend(parsed.segment_urls);
-    Ok((urls, parsed.is_fmp4))
+    Ok(HlsSegmentList {
+        init_url: parsed.init_url,
+        seg_urls: parsed.segment_urls,
+        seg_durations: parsed.segment_durations,
+        is_fmp4: parsed.is_fmp4,
+    })
 }
 
 pub fn sanitize_token(val: &str, fallback: &str) -> String {
@@ -5686,6 +8777,7 @@ mod tests {
             http_headers: HashMap::new(),
             is_drc,
             hls_segments: Vec::new(),
+            hls_seg_durations: Vec::new(),
             hls_init_url: None,
             hls_is_fmp4: false,
         };
@@ -5834,6 +8926,7 @@ mod tests {
             available_at_ms: 0,
             cache_filename: "test_234.m4a".to_string(),
             seg_urls: vec![],
+            seg_durations: vec![],
             init_url: None,
             is_fmp4: false,
         };
@@ -5881,6 +8974,7 @@ mod tests {
             http_headers: HashMap::new(),
             is_drc: false,
             hls_segments: Vec::new(),
+            hls_seg_durations: Vec::new(),
             hls_init_url: None,
             hls_is_fmp4: false,
         };
@@ -5907,5 +9001,726 @@ mod tests {
             build_cache_filename("vid123", "altVid456", "innertube_alt", "141", "m4a"),
             "altVid456_141.m4a"
         );
+    }
+
+    #[test]
+    fn validates_same_byte_stream_compatibility_before_splicing() {
+        let base = ResolvedAudio {
+            original_id: "vid_1".to_string(),
+            resolved_id: "vid_1".to_string(),
+            used_fallback: false,
+            title: "Song".to_string(),
+            artist: "Artist".to_string(),
+            album: String::new(),
+            duration: 180,
+            thumbnail: String::new(),
+            format_id: "140".to_string(),
+            ext: "m4a".to_string(),
+            acodec: "mp4a.40.2".to_string(),
+            abr: 130,
+            asr: 44100,
+            mime_type: "audio/mp4".to_string(),
+            total_size: 3_000_000,
+            url: "https://cdn1.example.com/videoplayback".to_string(),
+            headers: HashMap::new(),
+            available_at_ms: 0,
+            expires_at_ms: 0,
+            cache_filename: "vid_1_140.m4a".to_string(),
+            hls: None,
+            client_used: "android_vr".to_string(),
+        };
+
+        let mut same_fmt = base.clone();
+        same_fmt.url = "https://cdn2.example.com/videoplayback".to_string();
+        same_fmt.client_used = "ytdlp".to_string();
+        assert!(is_same_byte_stream(&base, &same_fmt));
+
+        let mut diff_fmt = base.clone();
+        diff_fmt.format_id = "141".to_string();
+        assert!(!is_same_byte_stream(&base, &diff_fmt));
+
+        let mut diff_id = base.clone();
+        diff_id.resolved_id = "alt_vid_2".to_string();
+        assert!(!is_same_byte_stream(&base, &diff_id));
+
+        let mut diff_ext = base.clone();
+        diff_ext.ext = "webm".to_string();
+        assert!(!is_same_byte_stream(&base, &diff_ext));
+
+        let mut hls_url = base.clone();
+        hls_url.url = "https://cdn.example.com/playlist.m3u8".to_string();
+        assert!(!is_same_byte_stream(&base, &hls_url));
+
+        let mut diff_size = base.clone();
+        diff_size.total_size = 2_500_000;
+        assert!(!is_same_byte_stream(&base, &diff_size));
+    }
+
+    #[tokio::test]
+    async fn streams_full_fmp4_and_resumes_upstream_pcm_across_midstream_drops() {
+        use axum::extract::State as AxumState;
+        use axum::routing::get;
+        use futures::StreamExt;
+
+        let ff_candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("bin")
+            .join(AppConfig::ffmpeg_bin_name());
+        if !ff_candidate.exists() {
+            return;
+        }
+
+        let tmp_root = std::env::temp_dir().join(format!("mymuse_stream_test_{}", now_ms()));
+        let _ = std::fs::create_dir_all(&tmp_root);
+        let fmp4_path = tmp_root.join("sample_fmp4.m4a");
+        let wav_path = tmp_root.join("sample_src.wav");
+        let webm_path = tmp_root.join("sample_opus.webm");
+
+        // Generate 10s fMP4 (> HEAD_PROBE_BYTES when encoded at 256kbps? Use 256k or ~350KB) and 6s WAV
+        let fmp4_status = tokio::process::Command::new(&ff_candidate)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=20",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "256k",
+                "-f",
+                "mp4",
+                "-movflags",
+                "frag_keyframe+empty_moov+default_base_moof",
+                "-frag_duration",
+                "1000000",
+                "-y",
+            ])
+            .arg(&fmp4_path)
+            .status()
+            .await
+            .expect("ffmpeg fmp4 gen");
+        assert!(fmp4_status.success());
+
+        let wav_status = tokio::process::Command::new(&ff_candidate)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=523:duration=8",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-y",
+            ])
+            .arg(&wav_path)
+            .status()
+            .await
+            .expect("ffmpeg wav gen");
+        assert!(wav_status.success());
+
+        let fmp4_bytes = Bytes::from(tokio::fs::read(&fmp4_path).await.unwrap());
+        let wav_bytes = Bytes::from(tokio::fs::read(&wav_path).await.unwrap());
+        assert!(fmp4_bytes.len() > 260 * 1024, "fmp4 fixture must span multiple range chunks");
+
+        let webm_status = tokio::process::Command::new(&ff_candidate)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=20",
+                "-c:a",
+                "libopus",
+                "-b:a",
+                "256k",
+                "-vbr",
+                "off",
+                "-f",
+                "webm",
+                "-y",
+            ])
+            .arg(&webm_path)
+            .status()
+            .await
+            .expect("ffmpeg webm gen");
+        assert!(webm_status.success());
+        let webm_bytes = Bytes::from(tokio::fs::read(&webm_path).await.unwrap());
+        assert!(webm_bytes.len() > 260 * 1024, "webm fixture must exceed head probe");
+
+        #[derive(Clone)]
+        struct MockRangeState {
+            fmp4: Bytes,
+            wav: Bytes,
+            webm: Bytes,
+            wav_reqs: Arc<AtomicUsize>,
+            webm_range_starts: Arc<std::sync::Mutex<Vec<u64>>>,
+        }
+
+        let mock_state = MockRangeState {
+            fmp4: fmp4_bytes.clone(),
+            wav: wav_bytes.clone(),
+            webm: webm_bytes.clone(),
+            wav_reqs: Arc::new(AtomicUsize::new(0)),
+            webm_range_starts: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+
+        let app = axum::Router::new()
+            .route(
+                "/fmp4",
+                get(|AxumState(st): AxumState<MockRangeState>, hdrs: HeaderMap| async move {
+                    let range_str = hdrs.get(header::RANGE).and_then(|v| v.to_str().ok());
+                    match parse_byte_range(range_str, st.fmp4.len() as u64) {
+                        ByteRange::Invalid => StatusCode::RANGE_NOT_SATISFIABLE.into_response(),
+                        ByteRange::Ok { is_range, start, end } => {
+                            let slice = st.fmp4.slice(start as usize..=end as usize);
+                            let mut h = HeaderMap::new();
+                            set_header(&mut h, header::CONTENT_TYPE, "audio/mp4");
+                            set_header(&mut h, header::ACCEPT_RANGES, "bytes");
+                            set_header(&mut h, header::CONTENT_LENGTH, &slice.len().to_string());
+                            if is_range {
+                                set_header(
+                                    &mut h,
+                                    header::CONTENT_RANGE,
+                                    &format!("bytes {start}-{end}/{}", st.fmp4.len()),
+                                );
+                                (StatusCode::PARTIAL_CONTENT, h, Body::from(slice)).into_response()
+                            } else {
+                                (StatusCode::OK, h, Body::from(slice)).into_response()
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/wav",
+                get(|AxumState(st): AxumState<MockRangeState>, hdrs: HeaderMap| async move {
+                    let req_num = st.wav_reqs.fetch_add(1, Ordering::Relaxed);
+                    let range_str = hdrs.get(header::RANGE).and_then(|v| v.to_str().ok());
+                    match parse_byte_range(range_str, st.wav.len() as u64) {
+                        ByteRange::Invalid => StatusCode::RANGE_NOT_SATISFIABLE.into_response(),
+                        ByteRange::Ok { is_range, start, end } => {
+                            // Intentionally truncate first request at 40% to force mid-stream Range resume
+                            let effective_end = if req_num == 0 && start == 0 {
+                                (st.wav.len() as u64 * 2 / 5).min(end)
+                            } else {
+                                end
+                            };
+                            let slice = st.wav.slice(start as usize..=effective_end as usize);
+                            let mut h = HeaderMap::new();
+                            set_header(&mut h, header::CONTENT_TYPE, "audio/wav");
+                            set_header(&mut h, header::ACCEPT_RANGES, "bytes");
+                            let body = Body::from(slice);
+                            if is_range {
+                                set_header(
+                                    &mut h,
+                                    header::CONTENT_RANGE,
+                                    &format!("bytes {start}-{end}/{}", st.wav.len()),
+                                );
+                                (StatusCode::PARTIAL_CONTENT, h, body).into_response()
+                            } else {
+                                (StatusCode::OK, h, body).into_response()
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/webm",
+                get(|AxumState(st): AxumState<MockRangeState>, hdrs: HeaderMap| async move {
+                    let range_str = hdrs.get(header::RANGE).and_then(|v| v.to_str().ok());
+                    match parse_byte_range(range_str, st.webm.len() as u64) {
+                        ByteRange::Invalid => StatusCode::RANGE_NOT_SATISFIABLE.into_response(),
+                        ByteRange::Ok { is_range, start, end } => {
+                            st.webm_range_starts.lock().unwrap().push(start);
+                            let slice = st.webm.slice(start as usize..=end as usize);
+                            let mut h = HeaderMap::new();
+                            set_header(&mut h, header::CONTENT_TYPE, "audio/webm");
+                            set_header(&mut h, header::ACCEPT_RANGES, "bytes");
+                            set_header(&mut h, header::CONTENT_LENGTH, &slice.len().to_string());
+                            if is_range {
+                                set_header(
+                                    &mut h,
+                                    header::CONTENT_RANGE,
+                                    &format!("bytes {start}-{end}/{}", st.webm.len()),
+                                );
+                                (StatusCode::PARTIAL_CONTENT, h, Body::from(slice)).into_response()
+                            } else {
+                                (StatusCode::OK, h, Body::from(slice)).into_response()
+                            }
+                        }
+                    }
+                }),
+            )
+            .with_state(mock_state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = Arc::new(AppConfig {
+            bin_dir: tmp_root.join("bin"),
+            audio_cache_dir: tmp_root.join("audio_cache"),
+            mp3_cache_dir: tmp_root.join("mp3_cache"),
+            ytdlp_cache_dir: tmp_root.join("ytdlp_cache"),
+            resource_bin_dirs: vec![],
+            downloads_dir: None,
+        });
+        let _ = std::fs::create_dir_all(&cfg.audio_cache_dir);
+        let sidecars = Arc::new(SidecarManager::new(cfg.clone()));
+        {
+            let mut bins = sidecars.binaries.write().await;
+            bins.ffmpeg_path = Some(ff_candidate.clone());
+        }
+        let innertube = Arc::new(InnertubeClient::new());
+        let ytdlp = Arc::new(YtdlpRunner::new(sidecars.clone(), cfg.ytdlp_cache_dir.clone()));
+        let pipeline = StreamPipeline::new(cfg.clone(), sidecars, ytdlp, innertube);
+
+        let fmp4_resolved = ResolvedAudio {
+            original_id: "testFmp4Id1".to_string(),
+            resolved_id: "testFmp4Id1".to_string(),
+            used_fallback: false,
+            title: "Test".to_string(),
+            artist: "Artist".to_string(),
+            album: String::new(),
+            duration: 20,
+            thumbnail: String::new(),
+            format_id: "141".to_string(),
+            ext: "m4a".to_string(),
+            acodec: "mp4a.40.2".to_string(),
+            abr: 256,
+            asr: 44100,
+            mime_type: "audio/mp4".to_string(),
+            total_size: fmp4_bytes.len() as u64,
+            url: format!("http://127.0.0.1:{port}/fmp4"),
+            headers: HashMap::new(),
+            available_at_ms: 0,
+            expires_at_ms: u64::MAX,
+            cache_filename: "testFmp4Id1_141.m4a".to_string(),
+            hls: None,
+            client_used: "android_vr".to_string(),
+        };
+
+        // 1. Test MSE mode produces 100% of fMP4 bytes across multi-worker range requests
+        let fg1 = pipeline.record_foreground_video("testFmp4Id1", true);
+        let mse_resp = pipeline
+            .stream_chunked_fmp4_live(
+                &fmp4_resolved,
+                "testFmp4Id1",
+                "aac",
+                "aac",
+                &TrackHint::default(),
+                0,
+                fg1,
+                LiveStreamMode::Mse,
+                Some(&ff_candidate),
+            )
+            .await
+            .expect("mse live resp");
+        let mut mse_out = Vec::new();
+        let mut mse_stream = mse_resp.into_body().into_data_stream();
+        while let Some(chunk) = mse_stream.next().await {
+            mse_out.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(mse_out.len(), fmp4_bytes.len(), "MSE stream must deliver full track without stopping after buffer 1");
+        assert_eq!(mse_out.as_slice(), fmp4_bytes.as_ref());
+
+        // 2. Test PCM mode decodes full 20s fMP4 stream seamlessly
+        let fg2 = pipeline.record_foreground_video("testFmp4Id1", true);
+        let pcm_resp = pipeline
+            .stream_chunked_fmp4_live(
+                &fmp4_resolved,
+                "testFmp4Id1",
+                "aac",
+                "aac",
+                &TrackHint::default(),
+                0,
+                fg2,
+                LiveStreamMode::Pcm { sample_rate: 48000 },
+                Some(&ff_candidate),
+            )
+            .await
+            .expect("pcm live resp");
+        let mut pcm_bytes = 0usize;
+        let mut pcm_stream = pcm_resp.into_body().into_data_stream();
+        while let Some(chunk) = pcm_stream.next().await {
+            pcm_bytes += chunk.unwrap().len();
+        }
+        let decoded_secs = pcm_bytes as f64 / (48000.0 * 8.0);
+        assert!(decoded_secs > 19.0, "PCM fMP4 stream must decode all ~20s, got {decoded_secs:.2}s");
+
+        // 3. Test stream_upstream_audio_pcm resumes transparently when HTTP body drops at 40%
+        let fg3 = pipeline.record_foreground_video("testWavId12", true);
+        let wav_resolved = ResolvedAudio {
+            original_id: "testWavId12".to_string(),
+            resolved_id: "testWavId12".to_string(),
+            used_fallback: false,
+            title: "Wav".to_string(),
+            artist: "Artist".to_string(),
+            album: String::new(),
+            duration: 8,
+            thumbnail: String::new(),
+            format_id: "wav".to_string(),
+            ext: "wav".to_string(),
+            acodec: "pcm_s16le".to_string(),
+            abr: 1411,
+            asr: 44100,
+            mime_type: "audio/wav".to_string(),
+            total_size: wav_bytes.len() as u64,
+            url: format!("http://127.0.0.1:{port}/wav"),
+            headers: HashMap::new(),
+            available_at_ms: 0,
+            expires_at_ms: u64::MAX,
+            cache_filename: "testWavId12_wav.wav".to_string(),
+            hls: None,
+            client_used: "audius".to_string(),
+        };
+        let wav_resp = pipeline
+            .stream_upstream_audio_pcm(
+                &wav_resolved,
+                &ff_candidate,
+                "testWavId12",
+                "aac",
+                "aac",
+                &TrackHint::default(),
+                0,
+                48000,
+                fg3,
+            )
+            .await
+            .expect("wav pcm resp");
+        let mut wav_pcm_bytes = 0usize;
+        let mut wav_stream = wav_resp.into_body().into_data_stream();
+        while let Some(chunk) = wav_stream.next().await {
+            wav_pcm_bytes += chunk.unwrap().len();
+        }
+        let wav_secs = wav_pcm_bytes as f64 / (48000.0 * 8.0);
+        assert!(mock_state.wav_reqs.load(Ordering::Relaxed) >= 2, "must issue Range resume request");
+        assert!(wav_secs > 7.5, "PCM upstream stream must decode full ~8s across Range resume, got {wav_secs:.2}s");
+
+        // 4. Test stream_pcm_continuation seamlessly resumes from timestamp 12.0s on an alternate source
+        let fg4 = pipeline.record_foreground_video("testFmp4Id1", true);
+        let (cont_tx, mut cont_rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+        let cont_cancelled = Arc::new(AtomicBool::new(false));
+        let (_cont_cancel_tx, cont_cancel_rx) = watch::channel(false);
+        let p_cont = pipeline.clone();
+        let fmp4_cont = fmp4_resolved.clone();
+        let ff_cont = ff_candidate.clone();
+        let cont_handle = tokio::spawn(async move {
+            p_cont
+                .stream_pcm_continuation(
+                    fmp4_cont,
+                    &ff_cont,
+                    "aac",
+                    "aac",
+                    &TrackHint::default(),
+                    48000,
+                    12.0,
+                    cont_tx,
+                    fg4,
+                    cont_cancelled,
+                    cont_cancel_rx,
+                )
+                .await;
+        });
+        let mut cont_bytes = 0usize;
+        while let Some(item) = cont_rx.recv().await {
+            cont_bytes += item.unwrap().len();
+        }
+        let _ = cont_handle.await;
+        let cont_secs = cont_bytes as f64 / (48000.0 * 8.0);
+        assert!(
+            cont_secs > 7.0 && cont_secs < 9.5,
+            "PCM continuation from 12s of 20s track should emit ~8s, got {cont_secs:.2}s"
+        );
+
+        // 5. Test stream_upstream_audio_pcm seeks Opus/WebM via EBML/Cues HTTP Range without downloading from byte 0
+        let fg5 = pipeline.record_foreground_video("testWebmId1", true);
+        let webm_resolved = ResolvedAudio {
+            original_id: "testWebmId1".to_string(),
+            resolved_id: "testWebmId1".to_string(),
+            used_fallback: false,
+            title: "Opus".to_string(),
+            artist: "Artist".to_string(),
+            album: String::new(),
+            duration: 20,
+            thumbnail: String::new(),
+            format_id: "251".to_string(),
+            ext: "webm".to_string(),
+            acodec: "opus".to_string(),
+            abr: 256,
+            asr: 48000,
+            mime_type: "audio/webm".to_string(),
+            total_size: webm_bytes.len() as u64,
+            url: format!("http://127.0.0.1:{port}/webm"),
+            headers: HashMap::new(),
+            available_at_ms: 0,
+            expires_at_ms: u64::MAX,
+            cache_filename: "testWebmId1_251.webm".to_string(),
+            hls: None,
+            client_used: "visionos".to_string(),
+        };
+        let webm_resp = pipeline
+            .stream_upstream_audio_pcm(
+                &webm_resolved,
+                &ff_candidate,
+                "testWebmId1",
+                "opus",
+                "opus",
+                &TrackHint::default(),
+                12,
+                48000,
+                fg5,
+            )
+            .await
+            .expect("webm cue seek pcm resp");
+        assert_eq!(
+            webm_resp
+                .headers()
+                .get("x-mymuse-seek-applied")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let mut webm_pcm_bytes = 0usize;
+        let mut webm_stream = webm_resp.into_body().into_data_stream();
+        while let Some(chunk) = webm_stream.next().await {
+            webm_pcm_bytes += chunk.unwrap().len();
+        }
+        let webm_seek_secs = webm_pcm_bytes as f64 / (48000.0 * 8.0);
+        let range_starts = mock_state.webm_range_starts.lock().unwrap().clone();
+        assert!(
+            range_starts.iter().any(|&s| s > 50_000),
+            "WebM seek should jump to Cluster via HTTP Range instead of streaming from byte 0; starts={range_starts:?}"
+        );
+        assert!(
+            webm_seek_secs > 6.5 && webm_seek_secs < 9.5,
+            "WebM Cues seek to 12s of 20s track should emit ~8s PCM, got {webm_seek_secs:.2}s"
+        );
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn hls_seek_start_uses_extinf_durations_and_ffmpeg_http_args() {
+        let durs = vec![4.0, 6.0, 5.5, 4.5, 10.0];
+        assert_eq!(compute_hls_seek_start(5, &durs, 30, 0.0), (0, 0.0));
+        let (idx1, s1) = compute_hls_seek_start(5, &durs, 30, 11.0);
+        assert_eq!(idx1, 2);
+        assert!((s1 - 10.0).abs() < 1e-6);
+        let (idx_end, s_end) = compute_hls_seek_start(5, &durs, 30, 99.0);
+        assert_eq!(idx_end, 4);
+        assert!((s_end - 20.0).abs() < 1e-6);
+
+        // Uniform estimate when #EXTINF durations are empty
+        let (idx_u, s_u) = compute_hls_seek_start(10, &[], 100, 45.0);
+        assert_eq!(idx_u, 4);
+        assert!((s_u - 40.0).abs() < 1e-6);
+
+        let mut hdrs = HashMap::new();
+        hdrs.insert("User-Agent".to_string(), "TestUA/1.0".to_string());
+        hdrs.insert("Referer".to_string(), "https://example.org/".to_string());
+        let ff_args = build_ffmpeg_http_input_args(
+            Some("42.000"),
+            "mp3",
+            "https://cdn.example.com/track.mp3",
+            &hdrs,
+        );
+        assert!(ff_args.windows(2).any(|w| w == ["-user_agent", "TestUA/1.0"]));
+        assert!(ff_args.windows(2).any(|w| w == ["-ss", "42.000"]));
+        assert!(ff_args.windows(2).any(|w| w == ["-multiple_requests", "1"]));
+        assert!(ff_args.windows(2).any(|w| w == ["-seekable", "1"]));
+        assert!(ff_args
+            .windows(2)
+            .any(|w| w[0] == "-headers" && w[1].contains("Referer: https://example.org/\r\n")));
+    }
+
+    #[test]
+    fn parses_webm_init_and_cues_and_computes_sidx_seek_window() {
+        let sidx_segs = vec![
+            SidxSegment {
+                byte_offset: 1000,
+                byte_size: 90 * 1024,
+                start_secs: 0.0,
+            },
+            SidxSegment {
+                byte_offset: 1000 + 90 * 1024,
+                byte_size: 320 * 1024,
+                start_secs: 5.0,
+            },
+            SidxSegment {
+                byte_offset: 1000 + 410 * 1024,
+                byte_size: 160 * 1024,
+                start_secs: 15.0,
+            },
+        ];
+        // Normal middle-of-segment seek keeps 128KB..512KB around the segment size
+        let (off1, start1, win1) = lookup_sidx_seek_window(&sidx_segs, 7, 256 * 1024).unwrap();
+        assert_eq!(off1, 1000 + 90 * 1024);
+        assert!((start1 - 5.0).abs() < 1e-6);
+        assert_eq!(win1, 320 * 1024);
+
+        // Seeking within 2s of next segment boundary expands window to cover next segment
+        let (_, _, win_boundary) = lookup_sidx_seek_window(&sidx_segs, 14, 256 * 1024).unwrap();
+        assert_eq!(win_boundary, 480 * 1024);
+
+        // Build minimal valid EBML + Segment(Info + Tracks + Cues) bytes
+        let mut webm = Vec::new();
+        // EBML header (0x1A45DFA3, size 4 -> 0x84, dummy 4 bytes)
+        webm.extend_from_slice(&[0x1A, 0x45, 0xDF, 0xA3, 0x84, 0x42, 0x86, 0x81, 0x01]);
+        // Segment (0x18538067, unknown size 8-byte VINT)
+        let seg_start = webm.len();
+        webm.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        let seg_payload = webm.len() as u64;
+        // Info (0x1549A966, size 6: TimecodeScale 0x2AD7B1 = 1_000_000 (3 bytes: 0x0F4240))
+        webm.extend_from_slice(&[0x15, 0x49, 0xA9, 0x66, 0x87, 0x2A, 0xD7, 0xB1, 0x83, 0x0F, 0x42, 0x40]);
+        // Tracks (0x1654AE6B, size 1: dummy byte)
+        webm.extend_from_slice(&[0x16, 0x54, 0xAE, 0x6B, 0x81, 0x00]);
+        // Cues (0x1C53BB6B): two CuePoints at t=0ms (off=500) and t=10000ms (off=250000)
+        // CuePoint 1: 0xBB len=9 -> 0xB3 len=1 val=0 (3B) + 0xB7 len=4 -> 0xF1 len=2 val=500 (6B)
+        // CuePoint 2: 0xBB len=11 -> 0xB3 len=2 val=10000 (4B) + 0xB7 len=5 -> 0xF1 len=3 val=250000 (7B)
+        let cues_body: Vec<u8> = vec![
+            0xBB, 0x89, 0xB3, 0x81, 0x00, 0xB7, 0x84, 0xF1, 0x82, 0x01, 0xF4,
+            0xBB, 0x8B, 0xB3, 0x82, 0x27, 0x10, 0xB7, 0x85, 0xF1, 0x83, 0x03, 0xD0, 0x90,
+        ];
+        webm.extend_from_slice(&[0x1C, 0x53, 0xBB, 0x6B, (0x80 | cues_body.len() as u8)]);
+        webm.extend_from_slice(&cues_body);
+        // Cluster marker (0x1F43B675)
+        webm.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0x81, 0x00]);
+
+        let parsed = parse_webm_init_and_cues(&webm);
+        assert!(parsed.is_webm);
+        assert!(parsed.has_cues);
+        assert_eq!(parsed.seg_payload_offset, seg_payload);
+        assert_eq!(parsed.cues.len(), 2);
+        assert_eq!(parsed.cues[0].byte_offset, seg_payload + 500);
+        assert!((parsed.cues[0].start_secs - 0.0).abs() < 1e-6);
+        assert_eq!(parsed.cues[1].byte_offset, seg_payload + 250_000);
+        assert!((parsed.cues[1].start_secs - 10.0).abs() < 1e-6);
+        // init_bytes should contain EBML + unknown-size Segment header + Info + Tracks (excluding Cues/Cluster)
+        assert!(parsed.init_bytes.len() < webm.len() - cues_body.len());
+        assert_eq!(&parsed.init_bytes[seg_start..seg_start + 12], &[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+
+        let (seek_off, seek_secs) = lookup_webm_cue_seek(&parsed.cues, 15).unwrap();
+        assert_eq!(seek_off, seg_payload + 250_000);
+        assert!((seek_secs - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn evicts_poisoned_caches_and_purges_corrupt_disk_cache() {
+        let tmp_root = std::env::temp_dir().join(format!("mymuse_evict_{}", now_ms()));
+        let cfg = Arc::new(AppConfig {
+            bin_dir: tmp_root.join("bin"),
+            audio_cache_dir: tmp_root.join("audio"),
+            mp3_cache_dir: tmp_root.join("mp3"),
+            ytdlp_cache_dir: tmp_root.join("ytdlp"),
+            resource_bin_dirs: vec![],
+            downloads_dir: None,
+        });
+        std::fs::create_dir_all(&cfg.audio_cache_dir).unwrap();
+        let sidecars = Arc::new(SidecarManager::new(cfg.clone()));
+        let ytdlp = Arc::new(YtdlpRunner::new(sidecars.clone(), cfg.ytdlp_cache_dir.clone()));
+        let innertube = Arc::new(InnertubeClient::new());
+        let pipeline = StreamPipeline::new(cfg, sidecars, ytdlp, innertube);
+
+        let vid = "poisonVid11";
+        let resolved_id = "altVid22222";
+        let cached_path = pipeline.audio_disk_cache.file_path("poisonVid11_251.webm");
+        std::fs::write(&cached_path, b"corrupt-webm-bytes").unwrap();
+        assert!(
+            pipeline
+                .find_disk_cached_by_video_id(vid, "opus", "auto")
+                .is_some()
+        );
+
+        let sample = ResolvedAudio {
+            original_id: vid.to_string(),
+            resolved_id: resolved_id.to_string(),
+            used_fallback: true,
+            title: "T".to_string(),
+            artist: "A".to_string(),
+            album: String::new(),
+            duration: 180,
+            thumbnail: String::new(),
+            format_id: "140".to_string(),
+            ext: "m4a".to_string(),
+            acodec: "mp4a.40.2".to_string(),
+            abr: 130,
+            asr: 44100,
+            mime_type: "audio/mp4".to_string(),
+            total_size: 1000,
+            url: "https://example.com/bad".to_string(),
+            headers: HashMap::new(),
+            available_at_ms: 0,
+            expires_at_ms: u64::MAX,
+            cache_filename: "poisonVid11_140.m4a".to_string(),
+            hls: None,
+            client_used: "android_vr".to_string(),
+        };
+        pipeline
+            .resolved_cache
+            .set(format!("{vid}:aac:std"), sample.clone());
+        pipeline.fallback_id_map.set(vid.to_string(), resolved_id.to_string());
+        pipeline.mp4_init_cache.set(
+            format!("{resolved_id}:140"),
+            Mp4InitIndex {
+                init_bytes: Bytes::from_static(b"init"),
+                head_bytes: Bytes::from_static(b"head"),
+                total_size: 1000,
+                duration_secs: 180.0,
+                is_fmp4: true,
+                has_sidx: false,
+                sidx_end_offset: 0,
+                segments: Vec::new(),
+            },
+        );
+
+        pipeline.evict_track_resolution_caches(vid, "aac", "auto", Some(&sample));
+        assert!(pipeline.resolved_cache.get(&format!("{vid}:aac:std")).is_none());
+        assert!(pipeline.mp4_init_cache.get(&format!("{resolved_id}:140")).is_none());
+        assert!(pipeline.fallback_id_map.get(vid).is_none());
+
+        pipeline.purge_disk_cache_for_video(vid, "opus", "auto");
+        assert!(!cached_path.exists());
+        assert!(
+            pipeline
+                .find_disk_cached_by_video_id(vid, "opus", "auto")
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn stream_pacer_allows_initial_burst_then_throttles_long_streams() {
+        let mut pcm = StreamPacer::pcm(48_000);
+        // Within 16s burst (~6.14 MB): no pacing sleep needed
+        assert!(pcm.delay_for_len(4 * 1024 * 1024).is_none());
+        // Beyond burst: must schedule future deadline instead of pumping unlimited RAM
+        assert!(pcm.delay_for_len(4 * 1024 * 1024).is_some());
+
+        let mut mse = StreamPacer::long_mse();
+        assert!(mse.delay_for_len(1024 * 1024).is_none());
+        assert!(mse.delay_for_len(1024 * 1024).is_some());
+    }
+
+    #[test]
+    fn cached_needs_pcm_limits_decoding_to_unplayable_containers() {
+        assert!(cached_needs_pcm("audio/webm; codecs=opus"));
+        assert!(cached_needs_pcm("audio/ogg"));
+        assert!(!cached_needs_pcm("audio/mp4"));
+        assert!(!cached_needs_pcm("audio/mpeg"));
+        assert!(!cached_needs_pcm("audio/flac"));
+        assert!(!cached_needs_pcm("audio/wav"));
     }
 }

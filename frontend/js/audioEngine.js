@@ -62,6 +62,8 @@ export class AudioEngine extends EventTarget {
     this._mseActive = false;
     this._mseSeekable = false;
     this._mseSeekStart = null;
+    this._liveSeekSec = 0;
+    this._pcmReseekPending = false;
     this._mseWakePacer = null;
     this.pcmNode = null;
     this._pcmWorkletPromise = null;
@@ -77,14 +79,18 @@ export class AudioEngine extends EventTarget {
     this._pcmSampleRate = 48000;
     this._pcmBaseTime = 0;
     this._pcmPlayedFrames = 0;
+    this._pcmMinPlayedFrames = 0;
     this._pcmQueuedFrames = 0;
     this._pcmCurrentTime = 0;
     this._pcmBufferedEnd = 0;
     this._pcmDuration = 0;
     this._pcmSeekable = false;
     this._pcmBuffering = false;
+    this._pcmForcedBySource = false;
     this._pcmWakePacer = null;
+    this._directReloadAttempted = false;
     this._webaudioBypassed = false;
+    this._lastPosStateAt = 0;
 
     this._bindEvents();
   }
@@ -210,7 +216,7 @@ export class AudioEngine extends EventTarget {
       try {
         a.currentTime = target;
         this.pendingSeek = 0;
-        this._updatePositionState();
+        this._updatePositionState(true);
         this.dispatchEvent(new CustomEvent('time', { detail: this.getProgress() }));
       } catch {
         // Retry once media metadata enables seeking
@@ -235,7 +241,7 @@ export class AudioEngine extends EventTarget {
     });
     a.addEventListener('seeked', () => {
       if (!this._isEventForActiveMedia()) return;
-      this._updatePositionState();
+      this._updatePositionState(true);
       this.dispatchEvent(new Event('seeked'));
       this.dispatchEvent(new CustomEvent('time', { detail: this.getProgress() }));
     });
@@ -293,7 +299,7 @@ export class AudioEngine extends EventTarget {
     a.addEventListener('loadedmetadata', () => {
       if (!this._isEventForActiveMedia()) return;
       this._applyPendingSeek();
-      this._updatePositionState();
+      this._updatePositionState(true);
       this.dispatchEvent(new CustomEvent('time', { detail: this.getProgress() }));
     });
 
@@ -301,6 +307,45 @@ export class AudioEngine extends EventTarget {
       if (!this._isEventForActiveMedia() || !a.error) return;
       const code = a.error.code || 0;
       if (code === 1) return;
+      if (
+        !this._directReloadAttempted &&
+        !this._mseActive &&
+        this._currentStreamUrl &&
+        this.currentTrack
+      ) {
+        this._directReloadAttempted = true;
+        const reloadUrl = this._withQueryParam(this._currentStreamUrl, 'reload', '1');
+        const resumeAt = Math.max(0, this.getCurrentTime());
+        if (resumeAt > 2 && this.pendingSeek <= 0) {
+          this.pendingSeek = resumeAt;
+        }
+        const myLoadSeq = ++this._loadSeq;
+        this._clearAudioElement();
+        const isOpus = reloadUrl.includes('format=opus');
+        const hasMse = !isOpus && this._supportsMseAac();
+        const wantsPcm =
+          this._wantPlay &&
+          this._supportsPcmWorklet() &&
+          (isOpus || this._needsWebAudioDsp() || !hasMse);
+        if (wantsPcm && (this.pcmNode || !this.ctx)) {
+          if (!this.ctx) this._ensureAudioGraph();
+          this._ensurePcmWorklet().then((ok) => {
+            if (myLoadSeq !== this._loadSeq) return;
+            if (ok) {
+              this._startLiveFetch(reloadUrl, myLoadSeq, this.pendingSeek, { preferPcm: true });
+            } else if (hasMse) {
+              this._startLiveFetch(reloadUrl, myLoadSeq, this.pendingSeek, { preferPcm: false });
+            } else {
+              this._playDirectSrc(reloadUrl, this._wantPlay, myLoadSeq);
+            }
+          });
+        } else if (hasMse) {
+          this._startLiveFetch(reloadUrl, myLoadSeq, this.pendingSeek, { preferPcm: false });
+        } else {
+          this._playDirectSrc(reloadUrl, this._wantPlay, myLoadSeq);
+        }
+        return;
+      }
       this._emitStreamError(code, this.currentTrack, this._loadSeq);
     });
   }
@@ -330,8 +375,12 @@ export class AudioEngine extends EventTarget {
     }
   }
 
+  _needsWebAudioDsp() {
+    return this.eqPreset !== 'flat' || this.normalize;
+  }
+
   resumeAudioGraph() {
-    if (!this.ctx && !this._deferredUrl) {
+    if (!this.ctx && !this._deferredUrl && (this._needsWebAudioDsp() || !this._isAppleWebKit())) {
       this._ensureAudioGraph();
     }
     if (this.ctx?.state === 'suspended') {
@@ -552,26 +601,44 @@ export class AudioEngine extends EventTarget {
 
   setEqPreset(preset) {
     this.eqPreset = EQ_PRESETS[preset] ? preset : 'flat';
-    if (!this.ctx && this.isLoaded()) {
+    this._syncDspGraphAndMode();
+  }
+
+  setNormalize(enabled) {
+    this.normalize = Boolean(enabled);
+    this._syncDspGraphAndMode();
+  }
+
+  async _syncDspGraphAndMode() {
+    const needsDsp = this._needsWebAudioDsp();
+    if (!this.ctx && this.isLoaded() && (needsDsp || !this._isAppleWebKit())) {
       this._ensureAudioGraph();
     } else if (this.ctx?.state === 'suspended') {
       this.ctx.resume().catch(() => {});
     }
     this._applyEqGains();
-  }
-
-  setNormalize(enabled) {
-    this.normalize = Boolean(enabled);
-    if (!this.ctx && this.isLoaded()) {
-      this._ensureAudioGraph();
-    } else if (this.ctx?.state === 'suspended') {
-      this.ctx.resume().catch(() => {});
-    }
     this._applyNormalizeParams();
     if (this.normalize && !this.isPaused()) {
       this._startNormalizeMeter();
     } else {
       this._stopNormalizeMeter();
+    }
+
+    if (!this.isLoaded() || !this._currentStreamUrl || !this._isAppleWebKit()) return;
+    if (needsDsp && (this._mseActive || this._mseAbort) && this._supportsPcmWorklet()) {
+      this._ensureAudioGraph();
+      const workletReady = await this._ensurePcmWorklet();
+      if (workletReady && (this._mseActive || this._mseAbort)) {
+        this._reseekLiveStream(this.getCurrentTime(), true);
+      }
+    } else if (
+      !needsDsp &&
+      (this._pcmActive || this._pcmAbort) &&
+      !this._pcmForcedBySource &&
+      !this._currentStreamUrl.includes('format=opus') &&
+      this._supportsMseAac()
+    ) {
+      this._reseekLiveStream(this.getCurrentTime(), false);
     }
   }
 
@@ -586,12 +653,17 @@ export class AudioEngine extends EventTarget {
     this._applyMasterGain();
   }
 
+  _getMseClass() {
+    if (typeof window === 'undefined') return null;
+    return window.MediaSource || window.ManagedMediaSource || null;
+  }
+
   _supportsMseAac() {
-    return (
-      typeof window !== 'undefined' &&
-      typeof window.MediaSource !== 'undefined' &&
-      typeof window.MediaSource.isTypeSupported === 'function' &&
-      window.MediaSource.isTypeSupported('audio/mp4; codecs="mp4a.40.2"')
+    const MseClass = this._getMseClass();
+    return Boolean(
+      MseClass &&
+        typeof MseClass.isTypeSupported === 'function' &&
+        MseClass.isTypeSupported('audio/mp4; codecs="mp4a.40.2"')
     );
   }
 
@@ -651,7 +723,7 @@ export class AudioEngine extends EventTarget {
       myLoadSeq === this._loadSeq &&
       this._mediaSource === ms &&
       ms.readyState === 'open' &&
-      this._getBufferedAhead() > 120
+      this._getBufferedAhead() > 60
     ) {
       await new Promise((resolve) => {
         let timer = null;
@@ -745,11 +817,16 @@ export class AudioEngine extends EventTarget {
     }
   }
 
-  _streamResponseViaMse(res, fallbackUrl, myLoadSeq, { allowFallback = true } = {}) {
+  _streamResponseViaMse(res, fallbackUrl, myLoadSeq, { allowFallback = true, resumeCount = 0 } = {}) {
+    const MseClass = this._getMseClass();
+    if (!MseClass) {
+      throw new Error('MediaSource unavailable');
+    }
     let mime = res.headers.get('x-mymuse-codec-mime') || 'audio/mp4; codecs="mp4a.40.2"';
-    if (!window.MediaSource.isTypeSupported(mime)) {
+    if (!MseClass.isTypeSupported(mime)) {
       mime = 'audio/mp4; codecs="mp4a.40.2"';
     }
+    const pipeline = res.headers.get('x-mymuse-pipeline') || '';
     const seekable = res.headers.get('x-mymuse-seekable') === '1';
     const seekApplied = res.headers.get('x-mymuse-seek-applied') === '1';
     const seekStartRaw = res.headers.get('x-mymuse-seek-start');
@@ -759,13 +836,22 @@ export class AudioEngine extends EventTarget {
       this.pendingSeek = 0;
     }
 
-    const ms = new window.MediaSource();
+    const ms = new MseClass();
+    if (typeof window !== 'undefined' && MseClass === window.ManagedMediaSource) {
+      this.audio.disableRemotePlayback = true;
+    }
     const objUrl = URL.createObjectURL(ms);
     this._mediaSource = ms;
     this._mseObjectUrl = objUrl;
     this._mseActive = true;
     this._mseSeekable = seekable;
     this._mseSeekStart = Number.isFinite(seekStartVal) ? seekStartVal : null;
+    if (this._isAppleWebKit()) {
+      // WebKit routes MediaSource audio straight to the element speaker; keep native volume active
+      // even if an earlier PCM/Opus track initialized WebAudio nodes.
+      this._webaudioBypassed = true;
+      this._applyMasterGain(true);
+    }
 
     const opened = new Promise((resolve, reject) => {
       ms.addEventListener('sourceopen', () => resolve(), { once: true });
@@ -804,6 +890,13 @@ export class AudioEngine extends EventTarget {
           if (myLoadSeq !== this._loadSeq || this._mediaSource !== ms) return;
 
           const sb = ms.addSourceBuffer(mime);
+          if (pipeline === 'mse-hls-live' && Number.isFinite(seekStartVal) && seekStartVal > 0) {
+            try {
+              sb.timestampOffset = seekStartVal;
+            } catch {
+              // ignore if browser disallows timestampOffset update here
+            }
+          }
           this._sourceBuffer = sb;
 
           const waitIdle = () => {
@@ -857,12 +950,12 @@ export class AudioEngine extends EventTarget {
               return;
             }
 
-            // For long tracks (> 25 min), proactively slide buffer window to keep WebKit MSE RAM compact
-            if (this.getDuration() > 1500 && sb.buffered.length > 0) {
+            // Proactively slide the MSE buffer window so long sessions stay bounded in RAM
+            if (sb.buffered.length > 0) {
               const cur = this.audio.currentTime || 0;
-              if (cur - sb.buffered.start(0) > 180) {
+              if (cur - sb.buffered.start(0) > 120) {
                 try {
-                  await evictPlayed(60);
+                  await evictPlayed(45);
                 } catch {
                   // Ignore proactive eviction failures
                 }
@@ -919,6 +1012,9 @@ export class AudioEngine extends EventTarget {
           this._mseAbort = null;
         } catch (err) {
           if (myLoadSeq !== this._loadSeq || err?.name === 'AbortError') return;
+          const resumeAt = Math.max(0, this.audio.currentTime || 0);
+          const canResume =
+            appendedFirst && this._mseSeekable && resumeCount < 2 && Boolean(this._currentStreamUrl);
           this._clearAudioElement();
           this._teardownMse();
           if (!appendedFirst) {
@@ -927,6 +1023,13 @@ export class AudioEngine extends EventTarget {
               return;
             }
             await this._playDirectSrc(fallbackUrl, this._wantPlay, myLoadSeq);
+          } else if (canResume) {
+            this.pendingSeek = resumeAt;
+            this.dispatchEvent(new Event('buffering'));
+            await this._startLiveFetch(this._currentStreamUrl, myLoadSeq, resumeAt, {
+              preferPcm: false,
+              resumeCount: resumeCount + 1,
+            });
           } else {
             this._emitStreamError(2, this.currentTrack, myLoadSeq);
           }
@@ -967,7 +1070,7 @@ export class AudioEngine extends EventTarget {
       myLoadSeq === this._loadSeq &&
       this._pcmActive &&
       myGen === this._pcmGen &&
-      this._pcmQueuedFrames / (this._pcmSampleRate || 48000) > 25
+      this._pcmQueuedFrames / (this._pcmSampleRate || 48000) > 12
     ) {
       await new Promise((resolve) => {
         let timer = null;
@@ -993,6 +1096,7 @@ export class AudioEngine extends EventTarget {
     this._pcmError = false;
     this._pcmBuffering = false;
     this._pcmPlayedFrames = 0;
+    this._pcmMinPlayedFrames = 0;
     this._pcmQueuedFrames = 0;
     this._pcmBaseTime = 0;
     this._pcmCurrentTime = 0;
@@ -1068,19 +1172,26 @@ export class AudioEngine extends EventTarget {
     if (!msg || msg.type !== 'status') return;
     if (!this._pcmActive || msg.gen !== this._pcmGen) return;
 
-    this._pcmPlayedFrames = Number(msg.playedFrames) || 0;
+    const nextPlayed = Number(msg.playedFrames) || 0;
+    if (nextPlayed < this._pcmMinPlayedFrames) return;
+    this._pcmPlayedFrames = nextPlayed;
     this._pcmQueuedFrames = Number(msg.queuedFrames) || 0;
     const sr = this._pcmSampleRate || 48000;
     this._pcmCurrentTime = this._pcmBaseTime + this._pcmPlayedFrames / sr;
     this._pcmBufferedEnd = this._pcmCurrentTime + this._pcmQueuedFrames / sr;
 
-    if (this._pcmQueuedFrames / sr < 20) {
+    if (this._pcmQueuedFrames / sr < 8) {
       this._wakePcmPacer();
     }
 
     if (!this._pcmReady && msg.started) {
       this._pcmReady = true;
       this.dispatchEvent(new Event('ready'));
+      this._updatePositionState(true);
+      if (this._pcmReseekPending) {
+        this._pcmReseekPending = false;
+        this.dispatchEvent(new Event('seeked'));
+      }
       if (this._wantPlay && !this._pcmPaused) {
         this._updateMediaSessionState('playing');
         this._startNormalizeMeter();
@@ -1111,7 +1222,7 @@ export class AudioEngine extends EventTarget {
     }
   }
 
-  _streamResponseViaPcm(res, fallbackUrl, myLoadSeq, { allowFallback = true } = {}) {
+  _streamResponseViaPcm(res, fallbackUrl, myLoadSeq, { allowFallback = true, resumeCount = 0 } = {}) {
     if (!this.pcmNode) {
       return Promise.reject(new Error('AudioWorklet node unavailable'));
     }
@@ -1129,6 +1240,18 @@ export class AudioEngine extends EventTarget {
     const durHeader = Number(res.headers.get('x-mymuse-duration') || 0);
 
     const desiredSeek = this.pendingSeek > 0 ? this.pendingSeek : 0;
+    if (
+      desiredSeek > 2 &&
+      !seekApplied &&
+      seekable &&
+      this._currentStreamUrl &&
+      resumeCount === 0 &&
+      !res.url?.includes('seek=')
+    ) {
+      res.body?.cancel?.().catch(() => {});
+      this._reseekLiveStream(desiredSeek, true);
+      return;
+    }
     if (!seekApplied && ((!seekable && desiredSeek > 15) || desiredSeek > 110)) {
       this.pendingSeek = 0;
     }
@@ -1140,6 +1263,8 @@ export class AudioEngine extends EventTarget {
       if (delta > 0.1) {
         framesToSkip = Math.floor(delta * sampleRate);
       }
+    } else if (!seekApplied && desiredSeek > 0.1 && desiredSeek <= 15) {
+      framesToSkip = Math.floor(desiredSeek * sampleRate);
     }
     this.pendingSeek = 0;
 
@@ -1153,11 +1278,15 @@ export class AudioEngine extends EventTarget {
     this._pcmSampleRate = sampleRate;
     this._pcmBaseTime = baseTime;
     this._pcmPlayedFrames = 0;
+    this._pcmMinPlayedFrames = 0;
     this._pcmQueuedFrames = 0;
     this._pcmCurrentTime = baseTime;
     this._pcmBufferedEnd = baseTime;
     this._pcmDuration = Number.isFinite(durHeader) && durHeader > 0 ? durHeader : 0;
     this._pcmSeekable = seekable;
+    if (seekApplied) {
+      this._pcmReseekPending = true;
+    }
 
     this.pcmNode.port.postMessage({
       type: 'reset',
@@ -1231,13 +1360,20 @@ export class AudioEngine extends EventTarget {
               framesToSkip = 0;
             }
 
-            const outSlice = combined.slice(startOffset, alignedLen);
-            const outFrames = outSlice.byteLength >> 3;
+            const sliceLen = alignedLen - startOffset;
+            const outFrames = sliceLen >> 3;
             if (outFrames <= 0) continue;
+
+            const buf =
+              startOffset === 0 &&
+              alignedLen === combined.byteLength &&
+              combined.byteOffset === 0 &&
+              combined.byteLength === combined.buffer.byteLength
+                ? combined.buffer
+                : combined.slice(startOffset, alignedLen).buffer;
 
             this._pcmQueuedFrames += outFrames;
             this._pcmBufferedEnd = this._pcmCurrentTime + this._pcmQueuedFrames / sampleRate;
-            const buf = outSlice.buffer;
             this.pcmNode.port.postMessage({ type: 'chunk', gen: myGen, buf }, [buf]);
 
             if (!sentFirst) {
@@ -1248,6 +1384,10 @@ export class AudioEngine extends EventTarget {
               if (!this._wantPlay || this._pcmPaused) {
                 this._pcmReady = true;
                 this.dispatchEvent(new Event('ready'));
+                if (this._pcmReseekPending) {
+                  this._pcmReseekPending = false;
+                  this.dispatchEvent(new Event('seeked'));
+                }
                 this.dispatchEvent(new Event('paused'));
               }
               finishInitial();
@@ -1265,6 +1405,9 @@ export class AudioEngine extends EventTarget {
           this._pcmAbort = null;
         } catch (err) {
           if (myLoadSeq !== this._loadSeq || err?.name === 'AbortError') return;
+          const resumeAt = Math.max(0, this.getCurrentTime());
+          const canResume =
+            sentFirst && this._pcmSeekable && resumeCount < 2 && Boolean(this._currentStreamUrl);
           this._teardownPcm();
           if (!sentFirst) {
             if (!allowFallback) {
@@ -1272,6 +1415,14 @@ export class AudioEngine extends EventTarget {
               return;
             }
             await this._playDirectSrc(fallbackUrl, this._wantPlay, myLoadSeq);
+          } else if (canResume) {
+            this.pendingSeek = resumeAt;
+            this._pcmCurrentTime = resumeAt;
+            this.dispatchEvent(new Event('buffering'));
+            await this._startLiveFetch(this._currentStreamUrl, myLoadSeq, resumeAt, {
+              preferPcm: true,
+              resumeCount: resumeCount + 1,
+            });
           } else {
             this._pcmError = true;
             this._emitStreamError(2, this.currentTrack, myLoadSeq);
@@ -1283,14 +1434,19 @@ export class AudioEngine extends EventTarget {
     });
   }
 
-  async _startLiveFetch(streamUrl, myLoadSeq, seekSec = 0, { preferPcm = false } = {}) {
+  async _startLiveFetch(streamUrl, myLoadSeq, seekSec = 0, { preferPcm = false, resumeCount = 0 } = {}) {
+    this._liveSeekSec = seekSec > 2 ? Math.floor(seekSec) : 0;
+    const srParam = String(this.ctx?.sampleRate || 48000);
     let baseFetchUrl = preferPcm
-      ? this._withQueryParam(
-          this._withQueryParam(streamUrl, 'pcm', '1'),
-          'sr',
-          String(this.ctx?.sampleRate || 48000)
-        )
+      ? this._withQueryParam(this._withQueryParam(streamUrl, 'pcm', '1'), 'sr', srParam)
       : this._withQueryParam(streamUrl, 'mse', '1');
+    if (!preferPcm && this._supportsPcmWorklet()) {
+      baseFetchUrl = this._withQueryParam(
+        this._withQueryParam(baseFetchUrl, 'pcm_ok', '1'),
+        'sr',
+        srParam
+      );
+    }
     if (seekSec > 2) {
       baseFetchUrl = this._withQueryParam(baseFetchUrl, 'seek', String(Math.floor(seekSec)));
     }
@@ -1318,6 +1474,10 @@ export class AudioEngine extends EventTarget {
           if (this._pcmAbort === ctrl) this._pcmAbort = null;
           if (this._mseAbort === ctrl) this._mseAbort = null;
           if (!res.ok && res.status !== 204) {
+            if (attempt === 0 && res.status >= 500 && !baseFetchUrl.includes('reload=1')) {
+              baseFetchUrl = this._withQueryParam(baseFetchUrl, 'reload', '1');
+              continue;
+            }
             this._emitStreamError(2, this.currentTrack, myLoadSeq);
             return;
           }
@@ -1326,9 +1486,29 @@ export class AudioEngine extends EventTarget {
         }
 
         if (mode === 'pcm-f32le') {
-          await this._streamResponseViaPcm(res, streamUrl, myLoadSeq, { allowFallback: attempt > 0 });
+          this._pcmForcedBySource = !preferPcm;
+          if (!this.ctx) {
+            this._ensureAudioGraph();
+          }
+          const workletReady = await this._ensurePcmWorklet();
+          if (myLoadSeq !== this._loadSeq) {
+            res.body?.cancel?.().catch(() => {});
+            return;
+          }
+          if (!workletReady) {
+            res.body?.cancel?.().catch(() => {});
+            await this._playDirectSrc(streamUrl, this._wantPlay, myLoadSeq);
+            return;
+          }
+          await this._streamResponseViaPcm(res, streamUrl, myLoadSeq, {
+            allowFallback: attempt > 0,
+            resumeCount,
+          });
         } else {
-          await this._streamResponseViaMse(res, streamUrl, myLoadSeq, { allowFallback: attempt > 0 });
+          await this._streamResponseViaMse(res, streamUrl, myLoadSeq, {
+            allowFallback: attempt > 0,
+            resumeCount,
+          });
         }
         return;
       } catch (err) {
@@ -1350,8 +1530,12 @@ export class AudioEngine extends EventTarget {
     this._teardownMse();
     this._teardownPcm();
     this._resetNormalizeMeter();
+    this._directReloadAttempted = false;
     this._webaudioBypassed = false;
     this._applyMasterGain(true);
+    this._liveSeekSec = 0;
+    this._pcmReseekPending = false;
+    this._pcmForcedBySource = false;
     this.currentTrack = track;
     this.pendingSeek = Number(startPosition) || 0;
     this._wantPlay = Boolean(autoplay);
@@ -1367,11 +1551,18 @@ export class AudioEngine extends EventTarget {
     this._deferredUrl = '';
     this.audio.preload = 'auto';
 
-    if (autoplay) {
+    const isApple = this._isAppleWebKit();
+    const isOpusStream = streamUrl.includes('format=opus');
+    const hasMse = !isOpusStream && this._supportsMseAac();
+    const wantsPcm =
+      autoplay &&
+      this._supportsPcmWorklet() &&
+      (!isApple || isOpusStream || this._needsWebAudioDsp() || !hasMse);
+    if (autoplay && (wantsPcm || !isApple)) {
       this._ensureAudioGraph();
     }
 
-    const canPcm = autoplay && this._supportsPcmWorklet() && Boolean(this.ctx?.audioWorklet);
+    const canPcm = wantsPcm && Boolean(this.ctx?.audioWorklet);
     if (canPcm) {
       const workletReady = await this._ensurePcmWorklet();
       if (myLoadSeq !== this._loadSeq) return;
@@ -1384,7 +1575,7 @@ export class AudioEngine extends EventTarget {
 
     const wantsMse =
       autoplay &&
-      !streamUrl.includes('format=opus') &&
+      !isOpusStream &&
       this._supportsMseAac();
 
     if (!wantsMse) {
@@ -1403,8 +1594,12 @@ export class AudioEngine extends EventTarget {
     this._teardownMse();
     this._teardownPcm();
     this._resetNormalizeMeter();
+    this._directReloadAttempted = false;
     this._webaudioBypassed = false;
     this._applyMasterGain(true);
+    this._liveSeekSec = 0;
+    this._pcmReseekPending = false;
+    this._pcmForcedBySource = false;
     this.currentTrack = null;
     this.pendingSeek = 0;
     this._deferredUrl = '';
@@ -1474,34 +1669,79 @@ export class AudioEngine extends EventTarget {
     }
   }
 
+  _reseekLiveStream(target, preferPcm = Boolean(this._pcmActive || this._pcmAbort)) {
+    if (!this._currentStreamUrl) return;
+    const keepPlay = this._wantPlay;
+    const myLoadSeq = ++this._loadSeq;
+    this._stopNormalizeMeter();
+    this._clearAudioElement();
+    this._teardownMse();
+    this._teardownPcm();
+    this._resetNormalizeMeter();
+    this._wantPlay = keepPlay;
+    this.pendingSeek = target;
+    if (preferPcm) {
+      this._pcmCurrentTime = target;
+    }
+    this.dispatchEvent(new Event('seeking'));
+    this.dispatchEvent(new CustomEvent('time', { detail: this.getProgress() }));
+    this._startLiveFetch(this._currentStreamUrl, myLoadSeq, target, { preferPcm });
+  }
+
   seekTo(seconds) {
     this.resumeAudioGraph();
     const dur = this.getDuration();
     if (!dur) return;
     const target = Math.max(0, Math.min(dur, Number(seconds) || 0));
 
-    if (this._deferredUrl || this.getReadyState() < 1) {
-      this.pendingSeek = target;
-      this.dispatchEvent(new CustomEvent('time', { detail: this.getProgress() }));
+    if (this._pcmActive) {
+      const sr = this._pcmSampleRate || 48000;
+      const skipFrames = Math.floor((target - this._pcmCurrentTime) * sr);
+      if (
+        this.pcmNode &&
+        target >= this._pcmCurrentTime &&
+        target < this._pcmBufferedEnd - 0.35 &&
+        skipFrames > 0
+      ) {
+        this._pcmPlayedFrames += skipFrames;
+        this._pcmQueuedFrames = Math.max(0, this._pcmQueuedFrames - skipFrames);
+        this._pcmMinPlayedFrames = this._pcmPlayedFrames;
+        this._pcmCurrentTime = this._pcmBaseTime + this._pcmPlayedFrames / sr;
+        this._pcmBufferedEnd = this._pcmCurrentTime + this._pcmQueuedFrames / sr;
+        this.pendingSeek = 0;
+        this.pcmNode.port.postMessage({
+          type: 'seek',
+          gen: this._pcmGen,
+          skipFrames,
+        });
+        if (this._pcmQueuedFrames / sr < 8) {
+          this._wakePcmPacer();
+        }
+        this._updatePositionState(true);
+        this.dispatchEvent(new Event('seeking'));
+        this.dispatchEvent(new CustomEvent('time', { detail: this.getProgress() }));
+        this.dispatchEvent(new CustomEvent('buffer', { detail: this.getProgress() }));
+        this.dispatchEvent(new Event('seeked'));
+        return;
+      }
+      if ((this._pcmSeekable || target <= 1.5) && this._currentStreamUrl) {
+        this._reseekLiveStream(target, true);
+      }
       return;
     }
 
-    if (this._pcmActive) {
-      if ((this._pcmSeekable || target <= 1.5) && this._currentStreamUrl) {
-        const keepPlay = this._wantPlay;
-        const myLoadSeq = ++this._loadSeq;
-        this._stopNormalizeMeter();
-        this._clearAudioElement();
-        this._teardownMse();
-        this._teardownPcm();
-        this._resetNormalizeMeter();
-        this._wantPlay = keepPlay;
-        this.pendingSeek = target;
-        this._pcmCurrentTime = target;
-        this.dispatchEvent(new Event('seeking'));
-        this.dispatchEvent(new CustomEvent('time', { detail: this.getProgress() }));
-        this._startLiveFetch(this._currentStreamUrl, myLoadSeq, target, { preferPcm: true });
+    if (this._deferredUrl || this.getReadyState() < 1) {
+      if (
+        !this._deferredUrl &&
+        (this._pcmAbort || this._mseAbort) &&
+        this._currentStreamUrl &&
+        (target > 2 || this._liveSeekSec > 2)
+      ) {
+        this._reseekLiveStream(target, Boolean(this._pcmAbort));
+        return;
       }
+      this.pendingSeek = target;
+      this.dispatchEvent(new CustomEvent('time', { detail: this.getProgress() }));
       return;
     }
 
@@ -1511,20 +1751,14 @@ export class AudioEngine extends EventTarget {
       this._currentStreamUrl &&
       !this._isSeekTargetBuffered(target)
     ) {
-      const myLoadSeq = ++this._loadSeq;
-      this._clearAudioElement();
-      this._teardownMse();
-      this.pendingSeek = target;
-      this.dispatchEvent(new Event('seeking'));
-      this.dispatchEvent(new CustomEvent('time', { detail: this.getProgress() }));
-      this._startLiveFetch(this._currentStreamUrl, myLoadSeq, target, { preferPcm: false });
+      this._reseekLiveStream(target, false);
       return;
     }
 
     this.pendingSeek = 0;
     this.audio.currentTime = target;
     this._wakeMsePacer();
-    this._updatePositionState();
+    this._updatePositionState(true);
     this.dispatchEvent(new CustomEvent('time', { detail: this.getProgress() }));
   }
 
@@ -1627,10 +1861,13 @@ export class AudioEngine extends EventTarget {
     }
   }
 
-  _updatePositionState() {
+  _updatePositionState(force = false) {
     if (!('mediaSession' in navigator) || typeof navigator.mediaSession.setPositionState !== 'function') return;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (!force && now - this._lastPosStateAt < 2000) return;
     const dur = this._pcmActive ? this.getDuration() : this.audio.duration;
     if (!Number.isFinite(dur) || dur <= 0) return;
+    this._lastPosStateAt = now;
     try {
       navigator.mediaSession.setPositionState({
         duration: dur,

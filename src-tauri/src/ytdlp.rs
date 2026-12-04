@@ -27,6 +27,8 @@ pub struct AudioFormatInfo {
     #[serde(default)]
     pub hls_segments: Vec<String>,
     #[serde(default)]
+    pub hls_seg_durations: Vec<f64>,
+    #[serde(default)]
     pub hls_init_url: Option<String>,
     #[serde(default)]
     pub hls_is_fmp4: bool,
@@ -372,6 +374,7 @@ fn parse_ytdlp_info(video_id: &str, info: &serde_json::Value) -> Option<Extracte
                 http_headers,
                 is_drc,
                 hls_segments: Vec::new(),
+                hls_seg_durations: Vec::new(),
                 hls_init_url: None,
                 hls_is_fmp4: false,
             });

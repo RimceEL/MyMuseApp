@@ -3,6 +3,7 @@ class PcmStreamProcessor extends AudioWorkletProcessor {
     super();
     this.gen = 0;
     this.queue = [];
+    this.headIdx = 0;
     this.offset = 0;
     this.queuedFrames = 0;
     this.playedFrames = 0;
@@ -21,6 +22,7 @@ class PcmStreamProcessor extends AudioWorkletProcessor {
       if (msg.type === 'reset') {
         this.gen = Number(msg.gen) || 0;
         this.queue = [];
+        this.headIdx = 0;
         this.offset = 0;
         this.queuedFrames = 0;
         this.playedFrames = 0;
@@ -57,8 +59,44 @@ class PcmStreamProcessor extends AudioWorkletProcessor {
 
       if (msg.type === 'play') {
         this.paused = false;
+        return;
+      }
+
+      if (msg.type === 'seek') {
+        let remaining = Math.max(0, Math.floor(Number(msg.skipFrames) || 0));
+        let skipped = 0;
+        while (remaining > 0 && this.headIdx < this.queue.length) {
+          const front = this.queue[this.headIdx];
+          const avail = Math.max(0, (front.length - this.offset) >> 1);
+          if (remaining >= avail) {
+            this._advanceHead();
+            remaining -= avail;
+            skipped += avail;
+            this.queuedFrames -= avail;
+          } else {
+            this.offset += remaining << 1;
+            skipped += remaining;
+            this.queuedFrames -= remaining;
+            remaining = 0;
+          }
+        }
+        this.playedFrames += skipped;
+        this.started = true;
+        this._postStatus(true);
       }
     };
+  }
+
+  _advanceHead() {
+    this.headIdx += 1;
+    this.offset = 0;
+    if (this.headIdx >= this.queue.length) {
+      this.queue.length = 0;
+      this.headIdx = 0;
+    } else if (this.headIdx >= 32) {
+      this.queue = this.queue.slice(this.headIdx);
+      this.headIdx = 0;
+    }
   }
 
   _postStatus(force = false) {
@@ -135,8 +173,8 @@ class PcmStreamProcessor extends AudioWorkletProcessor {
     }
 
     let written = 0;
-    while (written < frames && this.queue.length > 0) {
-      const head = this.queue[0];
+    while (written < frames && this.headIdx < this.queue.length) {
+      const head = this.queue[this.headIdx];
       const availFrames = (head.length - this.offset) >> 1;
       const take = Math.min(frames - written, availFrames);
       let srcIdx = this.offset;
@@ -157,8 +195,7 @@ class PcmStreamProcessor extends AudioWorkletProcessor {
       this.queuedFrames -= take;
       this.playedFrames += take;
       if (this.offset >= head.length) {
-        this.queue.shift();
-        this.offset = 0;
+        this._advanceHead();
       }
     }
 

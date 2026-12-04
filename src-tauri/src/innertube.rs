@@ -12,10 +12,10 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, Mutex, RwLock};
 
 const YTMUSIC_API_BASE: &str = "https://music.youtube.com/youtubei/v1";
 const YTWEB_API_BASE: &str = "https://www.youtube.com/youtubei/v1";
@@ -426,9 +426,13 @@ pub struct InnertubeClient {
     artist_summary_cache: TTLCache<ArtistCard>,
     artist_session_cache: TTLCache<ArtistSession>,
     album_cache: TTLCache<AlbumProfileResult>,
+    visionos_health: ClientHealth,
     vr_health: ClientHealth,
     ios_health: ClientHealth,
     android_health: ClientHealth,
+    warmed_up: AtomicBool,
+    warmup_attempted: AtomicBool,
+    warmup_lock: Mutex<()>,
     inflight_search: StdMutex<HashMap<String, broadcast::Sender<Result<SearchResult, String>>>>,
     inflight_upnext: InflightTrackMap,
     inflight_explore: StdMutex<Option<broadcast::Sender<Result<Vec<Track>, String>>>>,
@@ -476,9 +480,13 @@ impl InnertubeClient {
             artist_summary_cache: TTLCache::new(160, Duration::from_secs(60 * 60)),
             artist_session_cache: TTLCache::new(60, SESSION_CACHE_TTL),
             album_cache: TTLCache::new(100, ARTIST_CACHE_TTL),
+            visionos_health: ClientHealth::default(),
             vr_health: ClientHealth::default(),
             ios_health: ClientHealth::default(),
             android_health: ClientHealth::default(),
+            warmed_up: AtomicBool::new(false),
+            warmup_attempted: AtomicBool::new(false),
+            warmup_lock: Mutex::new(()),
             inflight_search: StdMutex::new(HashMap::new()),
             inflight_upnext: StdMutex::new(HashMap::new()),
             inflight_explore: StdMutex::new(None),
@@ -490,17 +498,36 @@ impl InnertubeClient {
 
     /// Best-effort warm-up: pre-warms TLS to music + www.youtube.com and retrieves fresh `visitorData`.
     pub async fn warm_up(&self) {
+        let _guard = self.warmup_lock.lock().await;
+        self.warm_up_locked(Duration::from_secs(6)).await;
+    }
+
+    /// Ensures session `visitorData` from `sw.js_data` is ready before calling clients that
+    /// reject synthetic visitor tokens (e.g. `VISIONOS`). Zero-cost atomic check once warmed.
+    async fn ensure_warmed_up(&self) {
+        if self.warmed_up.load(Ordering::Acquire) || self.warmup_attempted.load(Ordering::Acquire) {
+            return;
+        }
+        let _guard = self.warmup_lock.lock().await;
+        if self.warmed_up.load(Ordering::Acquire) || self.warmup_attempted.load(Ordering::Acquire) {
+            return;
+        }
+        self.warm_up_locked(Duration::from_millis(2200)).await;
+    }
+
+    async fn warm_up_locked(&self, req_timeout: Duration) {
+        self.warmup_attempted.store(true, Ordering::Release);
         let sw_fut = self
             .http
             .get("https://music.youtube.com/sw.js_data")
             .header("Accept-Language", "en-US,en;q=0.9")
             .header("Referer", "https://music.youtube.com/sw.js")
-            .timeout(Duration::from_secs(6))
+            .timeout(req_timeout)
             .send();
         let ytweb_tls_fut = self
             .http
             .head("https://www.youtube.com/generate_204")
-            .timeout(Duration::from_secs(4))
+            .timeout(req_timeout.min(Duration::from_secs(4)))
             .send();
 
         let (res_opt, _) = tokio::join!(sw_fut, ytweb_tls_fut);
@@ -530,6 +557,7 @@ impl InnertubeClient {
             if let Some(vd) = info.get(13).and_then(|v| v.as_str()) {
                 if !vd.is_empty() {
                     guard.visitor_data = vd.to_string();
+                    self.warmed_up.store(true, Ordering::Release);
                 }
             }
             if let Some(ver) = info.get(16).and_then(|v| v.as_str()) {
@@ -562,6 +590,7 @@ impl InnertubeClient {
         self.artist_summary_cache.clear();
         self.artist_session_cache.clear();
         self.album_cache.clear();
+        self.visionos_health.record_success();
         self.vr_health.record_success();
         self.ios_health.record_success();
         self.android_health.record_success();
@@ -3683,15 +3712,17 @@ impl InnertubeClient {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         match client_used {
+            "visionos" | "visionos_hls" => self.visionos_health.record_client_block(now_ms),
             "android_vr" => self.vr_health.record_client_block(now_ms),
-            "ios" => self.ios_health.record_client_block(now_ms),
+            "ios" | "ios_hls" => self.ios_health.record_client_block(now_ms),
             "android" => self.android_health.record_client_block(now_ms),
             _ => {}
         }
     }
 
-    /// Attempts ultra-fast (~180-300ms) pure-Rust audio extraction via Innertube `/player`
-    /// with hedged concurrency (`ANDROID_VR` / `IOS`), falling back cleanly to `ANDROID` / `yt-dlp`.
+    /// Attempts ultra-fast (~180-350ms) pure-Rust audio extraction via Innertube `/player`.
+    /// Prioritizes `VISIONOS` (full-range seekable AAC/Opus + HLS without ~900KB 403 gates),
+    /// falling back cleanly to hedged `ANDROID_VR` / `IOS`, `ANDROID`, and `yt-dlp`.
     pub async fn try_fast_innertube_extract(
         &self,
         video_id: &str,
@@ -3711,6 +3742,18 @@ impl InnertubeClient {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+
+        let visionos_ok = !excluded_clients.contains(&"visionos")
+            && !self.visionos_health.is_cooled_down(now_ms);
+        if visionos_ok {
+            self.ensure_warmed_up().await;
+            if let Some(media) = self
+                .try_visionos_player_client(video_id, preferred_codec, now_ms)
+                .await
+            {
+                return Some(media);
+            }
+        }
 
         let vr_ok =
             !excluded_clients.contains(&"android_vr") && !self.vr_health.is_cooled_down(now_ms);
@@ -3778,7 +3821,26 @@ impl InnertubeClient {
         now_ms: u64,
     ) -> Option<Value> {
         let sess = self.session.read().await.clone();
-        let (client_json, client_id, client_ver, ua, health) = match client_kind {
+        let (client_json, client_id, client_ver, ua, health, send_origin) = match client_kind {
+            PlayerClientKind::VisionOs => (
+                json!({
+                    "hl": "en",
+                    "gl": "US",
+                    "visitorData": sess.visitor_data,
+                    "clientName": "VISIONOS",
+                    "clientVersion": "1.02",
+                    "deviceMake": "Apple",
+                    "deviceModel": "RealityDevice17,1",
+                    "osName": "visionOS",
+                    "osVersion": "26.5.23O471",
+                    "userAgent": VISIONOS_UA
+                }),
+                "101",
+                "1.02",
+                VISIONOS_UA,
+                &self.visionos_health,
+                true,
+            ),
             PlayerClientKind::AndroidVr => (
                 json!({
                     "hl": "en",
@@ -3797,6 +3859,7 @@ impl InnertubeClient {
                 "1.62.27",
                 ANDROID_VR_UA,
                 &self.vr_health,
+                false,
             ),
             PlayerClientKind::Ios => (
                 json!({
@@ -3815,6 +3878,7 @@ impl InnertubeClient {
                 "20.10.4",
                 IOS_UA,
                 &self.ios_health,
+                false,
             ),
             PlayerClientKind::Android => (
                 json!({
@@ -3832,6 +3896,7 @@ impl InnertubeClient {
                 "20.10.38",
                 ANDROID_UA,
                 &self.android_health,
+                false,
             ),
         };
 
@@ -3848,7 +3913,7 @@ impl InnertubeClient {
             "context": { "client": client_json }
         });
 
-        let res = match self
+        let mut req = self
             .http
             .post(format!("{YTWEB_API_BASE}/player?prettyPrint=false&alt=json"))
             .header("Content-Type", "application/json")
@@ -3857,10 +3922,11 @@ impl InnertubeClient {
             .header("X-Youtube-Client-Version", client_ver)
             .header("X-Goog-Visitor-Id", &sess.visitor_data)
             .timeout(Duration::from_millis(1800))
-            .json(&payload)
-            .send()
-            .await
-        {
+            .json(&payload);
+        if send_origin {
+            req = req.header("Origin", "https://www.youtube.com");
+        }
+        let res = match req.send().await {
             Ok(r) => r,
             Err(_) => {
                 health.record_client_block(now_ms);
@@ -3896,24 +3962,73 @@ impl InnertubeClient {
     ) -> Option<ExtractedMedia> {
         let json = self.post_player_request(client_kind, video_id, now_ms).await?;
         let (ua, client_label) = match client_kind {
+            PlayerClientKind::VisionOs => (VISIONOS_UA, "visionos"),
             PlayerClientKind::AndroidVr => (ANDROID_VR_UA, "android_vr"),
             PlayerClientKind::Ios => (IOS_UA, "ios"),
             PlayerClientKind::Android => (ANDROID_UA, "android"),
         };
         let mut media = parse_player_adaptive_formats(&json, video_id, ua)?;
         media.client_used = client_label.to_string();
-        let has_preferred = media.audio_formats.iter().any(|f| {
-            if preferred_codec == "opus" {
-                f.ext == "webm" || f.acodec.contains("opus")
-            } else {
-                f.ext == "m4a" || f.acodec.contains("mp4a") || f.acodec.contains("aac")
-            }
-        });
-        if has_preferred {
+        if has_preferred_audio_codec(&media.audio_formats, preferred_codec) {
             Some(media)
         } else {
             None
         }
+    }
+
+    async fn try_visionos_player_client(
+        &self,
+        video_id: &str,
+        preferred_codec: &str,
+        now_ms: u64,
+    ) -> Option<ExtractedMedia> {
+        let json = self
+            .post_player_request(PlayerClientKind::VisionOs, video_id, now_ms)
+            .await?;
+
+        if let Some(mut media) = parse_player_adaptive_formats(&json, video_id, VISIONOS_UA) {
+            media.client_used = "visionos".to_string();
+            if has_preferred_audio_codec(&media.audio_formats, preferred_codec) {
+                return Some(media);
+            }
+        }
+
+        if preferred_codec != "aac" {
+            return None;
+        }
+
+        let master_hls = json
+            .pointer("/streamingData/hlsManifestUrl")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())?;
+        self.extract_hls_media(
+            &json,
+            video_id,
+            master_hls,
+            VISIONOS_UA,
+            "visionos_hls",
+            &self.visionos_health,
+            now_ms,
+        )
+        .await
+    }
+
+    /// Fast recovery (~200-350ms) for mid-stream/seek 403s using `VISIONOS` direct or HLS.
+    pub async fn try_visionos_recovery(
+        &self,
+        video_id: &str,
+        preferred_codec: &str,
+    ) -> Option<ExtractedMedia> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if self.visionos_health.is_cooled_down(now_ms) {
+            return None;
+        }
+        self.ensure_warmed_up().await;
+        self.try_visionos_player_client(video_id, preferred_codec, now_ms)
+            .await
     }
 
     async fn try_ios_player_client(
@@ -3931,14 +4046,7 @@ impl InnertubeClient {
         // Prefer direct AAC/Opus adaptive formats for fastest (~450-600ms) MSE startup
         if let Some(ref mut m) = media {
             m.client_used = "ios".to_string();
-            let has_preferred = m.audio_formats.iter().any(|f| {
-                if preferred_codec == "opus" {
-                    f.ext == "webm" || f.acodec.contains("opus")
-                } else {
-                    f.ext == "m4a" || f.acodec.contains("mp4a") || f.acodec.contains("aac")
-                }
-            });
-            if has_preferred {
+            if has_preferred_audio_codec(&m.audio_formats, preferred_codec) {
                 return media;
             }
         }
@@ -3952,27 +4060,68 @@ impl InnertubeClient {
             .pointer("/streamingData/hlsManifestUrl")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())?;
-        self.extract_ios_hls_media(&json, video_id, master_hls, now_ms)
-            .await
+        self.extract_hls_media(
+            &json,
+            video_id,
+            master_hls,
+            IOS_UA,
+            "ios_hls",
+            &self.ios_health,
+            now_ms,
+        )
+        .await
     }
 
-    async fn extract_ios_hls_media(
+    /// Fetches only the iOS HLS audio manifest (~300-450ms) — ideal for fast seek/mid-stream
+    /// recovery when direct YouTube adaptive URLs hit the ~900KB 403 PO-Token gate.
+    pub async fn try_ios_hls_only(&self, video_id: &str) -> Option<ExtractedMedia> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if self.ios_health.is_cooled_down(now_ms) {
+            return None;
+        }
+        let json = self
+            .post_player_request(PlayerClientKind::Ios, video_id, now_ms)
+            .await?;
+        let master_hls = json
+            .pointer("/streamingData/hlsManifestUrl")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())?;
+        self.extract_hls_media(
+            &json,
+            video_id,
+            master_hls,
+            IOS_UA,
+            "ios_hls",
+            &self.ios_health,
+            now_ms,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn extract_hls_media(
         &self,
         json: &Value,
         video_id: &str,
         master_hls: &str,
+        ua: &str,
+        client_label: &str,
+        health: &ClientHealth,
         now_ms: u64,
     ) -> Option<ExtractedMedia> {
         let master_res = self
             .http
             .get(master_hls)
-            .header("User-Agent", IOS_UA)
+            .header("User-Agent", ua)
             .timeout(Duration::from_millis(3500))
             .send()
             .await
             .ok()?;
         if !master_res.status().is_success() {
-            self.ios_health.record_client_block(now_ms);
+            health.record_client_block(now_ms);
             return None;
         }
         let master_text = master_res.text().await.ok()?;
@@ -3981,35 +4130,23 @@ impl InnertubeClient {
         let sub_res = self
             .http
             .get(&audio_playlist_url)
-            .header("User-Agent", IOS_UA)
+            .header("User-Agent", ua)
             .timeout(Duration::from_millis(3500))
             .send()
             .await
             .ok()?;
         if !sub_res.status().is_success() {
-            self.ios_health.record_client_block(now_ms);
+            health.record_client_block(now_ms);
             return None;
         }
         let sub_text = sub_res.text().await.ok()?;
-        let base_url = url::Url::parse(&audio_playlist_url).ok();
-        let seg_urls: Vec<String> = sub_text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .filter_map(|l| {
-                if l.starts_with("http://") || l.starts_with("https://") {
-                    Some(l.to_string())
-                } else {
-                    base_url.as_ref()?.join(l).ok().map(|u| u.to_string())
-                }
-            })
-            .collect();
-        if seg_urls.is_empty() {
+        let parsed = crate::sources::parse_hls_playlist_text(&audio_playlist_url, &sub_text);
+        if parsed.segment_urls.is_empty() {
             return None;
         }
 
         let mut headers = HashMap::new();
-        headers.insert("User-Agent".to_string(), IOS_UA.to_string());
+        headers.insert("User-Agent".to_string(), ua.to_string());
 
         let hls_fmt = AudioFormatInfo {
             format_id: hls_fmt_id,
@@ -4024,9 +4161,10 @@ impl InnertubeClient {
             available_at: 0,
             http_headers: headers,
             is_drc: false,
-            hls_segments: seg_urls,
-            hls_init_url: None,
-            hls_is_fmp4: false,
+            hls_segments: parsed.segment_urls,
+            hls_seg_durations: parsed.segment_durations,
+            hls_init_url: parsed.init_url,
+            hls_is_fmp4: parsed.is_fmp4,
         };
 
         let (title, artist, duration, thumbnail) = extract_player_video_details(json, video_id);
@@ -4038,11 +4176,13 @@ impl InnertubeClient {
             duration,
             thumbnail,
             audio_formats: vec![hls_fmt],
-            client_used: "ios_hls".to_string(),
+            client_used: client_label.to_string(),
         })
     }
 }
 
+const VISIONOS_UA: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const ANDROID_VR_UA: &str =
     "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 const IOS_UA: &str =
@@ -4052,9 +4192,20 @@ const ANDROID_UA: &str =
 
 #[derive(Clone, Copy)]
 enum PlayerClientKind {
+    VisionOs,
     AndroidVr,
     Ios,
     Android,
+}
+
+fn has_preferred_audio_codec(formats: &[AudioFormatInfo], preferred_codec: &str) -> bool {
+    formats.iter().any(|f| {
+        if preferred_codec == "opus" {
+            f.ext == "webm" || f.acodec.contains("opus")
+        } else {
+            f.ext == "m4a" || f.acodec.contains("mp4a") || f.acodec.contains("aac")
+        }
+    })
 }
 
 fn extract_player_video_details(json: &Value, video_id: &str) -> (String, String, u64, String) {
@@ -4186,6 +4337,7 @@ pub fn parse_player_adaptive_formats(
             http_headers: headers.clone(),
             is_drc,
             hls_segments: Vec::new(),
+            hls_seg_durations: Vec::new(),
             hls_init_url: None,
             hls_is_fmp4: false,
         });
@@ -5744,5 +5896,31 @@ mod tests {
         assert_eq!(card.name, "YOASOBI");
         assert_eq!(card.subscribers, "14M monthly audience");
         assert!(card.thumbnail.contains("=w544-h544"));
+    }
+
+    #[test]
+    fn parses_ios_hls_adts_segment_durations_and_urls() {
+        let playlist = "\
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:6
+#EXTINF:5.012,
+https://manifest.googlevideo.com/api/manifest/hls_playlist/seg/0.ts
+#EXTINF:4.988,
+seg/1.ts
+";
+        let parsed = crate::sources::parse_hls_playlist_text(
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/index.m3u8",
+            playlist,
+        );
+        assert!(!parsed.is_fmp4);
+        assert!(parsed.init_url.is_none());
+        assert_eq!(parsed.segment_urls.len(), 2);
+        assert_eq!(
+            parsed.segment_urls[1],
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/seg/1.ts"
+        );
+        assert!((parsed.segment_durations[0] - 5.012).abs() < 1e-6);
+        assert!((parsed.segment_durations[1] - 4.988).abs() < 1e-6);
     }
 }

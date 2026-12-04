@@ -1080,6 +1080,7 @@ test('AudioEngine uses AudioWorklet PCM streaming on AppleWebKit and unlocks ele
   globalThis.window = {
     AudioContext: MockAudioContext,
     AudioWorkletNode: MockAudioWorkletNode,
+    MediaSource: Object.assign(function MockMediaSource() {}, { isTypeSupported: () => true }),
     location: { href: 'http://127.0.0.1:5000/' },
   };
   Object.defineProperty(globalThis, 'navigator', {
@@ -1143,10 +1144,22 @@ test('AudioEngine uses AudioWorklet PCM streaming on AppleWebKit and unlocks ele
     engine.addEventListener('ended', () => events.push('ended'));
 
     const track = { id: 'pcm_track_1', title: 'PCM Track', artist: 'Artist', durationSeconds: 180 };
+    // With flat EQ + Sound Check off on AppleWebKit AAC, engine avoids upfront AudioContext/PCM
+    // and sends mse=1&pcm_ok=1; if server upgrades a fallback container to pcm-f32le, it loads worklet lazily.
     await engine.load(track, 'http://127.0.0.1:5000/api/stream/pcm_track_1?format=aac', { autoplay: true });
 
+    assert.ok(fetchedUrls[0].includes('mse=1') && fetchedUrls[0].includes('pcm_ok=1'), 'Default AppleWebKit AAC load should use mse=1&pcm_ok=1');
+    assert.ok(!fetchedUrls[0].includes('pcm=1'), 'Default AppleWebKit AAC should not force pcm=1 when EQ/normalize are off');
+    assert.ok(addedWorkletUrl.endsWith('/frontend/js/pcmWorklet.js'), `Expected pcmWorklet.js URL on server PCM upgrade, got ${addedWorkletUrl}`);
+    assert.equal(engine._pcmForcedBySource, true);
+    assert.equal(engine._pcmActive, true);
+
+    // Explicitly requesting Opus (or enabling EQ/Normalize) selects pcm=1 upfront
+    fetchedUrls.length = 0;
+    await engine.load(track, 'http://127.0.0.1:5000/api/stream/pcm_track_2?format=opus', { autoplay: true });
+
     assert.ok(addedWorkletUrl.endsWith('/frontend/js/pcmWorklet.js'), `Expected pcmWorklet.js URL, got ${addedWorkletUrl}`);
-    assert.ok(fetchedUrls[0].includes('pcm=1'), 'AppleWebKit should request pcm=1 stream');
+    assert.ok(fetchedUrls[0].includes('pcm=1'), 'AppleWebKit Opus/DSP mode should request pcm=1 stream');
     assert.ok(fetchedUrls[0].includes('sr=48000'), 'AppleWebKit should pass AudioContext sampleRate');
     assert.equal(engine._pcmActive, true);
     assert.equal(engine.isPaused(), false);
@@ -1222,6 +1235,672 @@ test('AudioEngine uses AudioWorklet PCM streaming on AppleWebKit and unlocks ele
     globalThis.Audio = prevAudio;
     globalThis.window = prevWindow;
     globalThis.fetch = prevFetch;
+    if (prevNavDesc) {
+      Object.defineProperty(globalThis, 'navigator', prevNavDesc);
+    }
+  }
+});
+
+test('AudioEngine resumes seekable PCM stream from currentTime on mid-stream read error instead of skipping', async () => {
+  const mkParam = (initial = 0) => ({
+    value: initial,
+    cancelScheduledValues() {},
+    setValueAtTime(v) {
+      this.value = v;
+    },
+    setTargetAtTime(v) {
+      this.value = v;
+    },
+  });
+
+  class MockAudio extends EventTarget {
+    constructor() {
+      super();
+      this.preload = 'auto';
+      this.crossOrigin = '';
+      this.paused = true;
+      this.volume = 1;
+      this.muted = false;
+      this.src = '';
+      this.readyState = 0;
+      this.networkState = 0;
+      this.currentTime = 0;
+      this.duration = NaN;
+      this.error = null;
+      this.buffered = { length: 0, start: () => 0, end: () => 0 };
+    }
+    getAttribute(attr) {
+      return attr === 'src' ? (this.src || null) : null;
+    }
+    removeAttribute(attr) {
+      if (attr === 'src') this.src = '';
+    }
+    pause() {
+      this.paused = true;
+    }
+    play() {
+      this.paused = false;
+      return Promise.resolve();
+    }
+  }
+
+  let workletNode = null;
+  class MockAudioWorkletNode {
+    constructor() {
+      this.port = { onmessage: null, postMessage: () => {} };
+      workletNode = this;
+    }
+    connect() {}
+  }
+
+  class MockAudioContext {
+    constructor() {
+      this.state = 'running';
+      this.sampleRate = 48000;
+      this.currentTime = 0;
+      this.destination = { connect() {} };
+      this.audioWorklet = { addModule: async () => {} };
+    }
+    resume() {
+      return Promise.resolve();
+    }
+    createMediaElementSource() {
+      return { connect() {} };
+    }
+    createGain() {
+      return { gain: mkParam(1), connect() {} };
+    }
+    createBiquadFilter() {
+      return { type: 'peaking', frequency: mkParam(1000), Q: mkParam(1), gain: mkParam(0), connect() {} };
+    }
+    createDynamicsCompressor() {
+      return {
+        threshold: mkParam(-1),
+        knee: mkParam(3),
+        ratio: mkParam(12),
+        attack: mkParam(0.002),
+        release: mkParam(0.1),
+        connect() {},
+      };
+    }
+    createAnalyser() {
+      return { fftSize: 128, smoothingTimeConstant: 0, connect() {}, getByteFrequencyData() {}, getFloatTimeDomainData() {} };
+    }
+  }
+
+  const prevAudio = globalThis.Audio;
+  const prevWindow = globalThis.window;
+  const prevFetch = globalThis.fetch;
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+  const fetchedUrls = [];
+  let releaseErrorRead = null;
+
+  globalThis.Audio = MockAudio;
+  globalThis.window = {
+    AudioContext: MockAudioContext,
+    AudioWorkletNode: MockAudioWorkletNode,
+    MediaSource: Object.assign(function MockMediaSource() {}, { isTypeSupported: () => true }),
+    location: { href: 'http://127.0.0.1:5000/' },
+  };
+  Object.defineProperty(globalThis, 'navigator', {
+    value: {
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)',
+    },
+    configurable: true,
+  });
+
+  globalThis.fetch = async (url) => {
+    fetchedUrls.push(String(url));
+    const callNum = fetchedUrls.length;
+    let chunkIdx = 0;
+    const isSeek = String(url).includes('seek=12');
+    return {
+      status: 200,
+      ok: true,
+      headers: new Headers({
+        'x-mymuse-mode': 'pcm-f32le',
+        'x-mymuse-pcm-rate': '48000',
+        'x-mymuse-pcm-channels': '2',
+        'x-mymuse-seekable': '1',
+        'x-mymuse-seek-applied': isSeek ? '1' : '0',
+        'x-mymuse-seek-start': isSeek ? '12.000' : '0',
+        'x-mymuse-duration': '200.000',
+      }),
+      body: {
+        getReader() {
+          return {
+            read() {
+              chunkIdx += 1;
+              if (chunkIdx === 1) {
+                return Promise.resolve({ done: false, value: new Uint8Array(48000 * 8) });
+              }
+              if (callNum === 1) {
+                return new Promise((_, reject) => {
+                  releaseErrorRead = () => reject(new Error('Mid-stream drop'));
+                });
+              }
+              return Promise.resolve({ done: true, value: undefined });
+            },
+            async cancel() {},
+          };
+        },
+        async cancel() {},
+      },
+    };
+  };
+
+  try {
+    const { AudioEngine } = await import(`../frontend/js/audioEngine.js?resume_err=${Date.now()}`);
+    const engine = new AudioEngine();
+    const streamErrors = [];
+    engine.addEventListener('streamerror', (e) => streamErrors.push(e.detail));
+
+    const track = { id: 'pcm_resume_1', title: 'Resume Track', artist: 'Artist', durationSeconds: 200 };
+    await engine.load(track, 'http://127.0.0.1:5000/api/stream/pcm_resume_1?format=opus', { autoplay: true });
+
+    // Simulate 12 seconds played in worklet, then mid-stream network error on reader.read()
+    workletNode.port.onmessage({
+      data: {
+        type: 'status',
+        gen: engine._pcmGen,
+        playedFrames: 12 * 48000,
+        queuedFrames: 48000,
+        started: true,
+        buffering: false,
+        ended: false,
+      },
+    });
+    assert.ok(Math.abs(engine.getCurrentTime() - 12) < 0.01);
+
+    releaseErrorRead();
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(streamErrors.length, 0, 'Seekable mid-stream drop must auto-resume without firing streamerror');
+    assert.equal(fetchedUrls.length, 2, 'Should issue a single seamless resume fetch');
+    assert.ok(fetchedUrls[1].includes('seek=12'), `Resume fetch should seek to 12s, got ${fetchedUrls[1]}`);
+  } finally {
+    globalThis.Audio = prevAudio;
+    globalThis.window = prevWindow;
+    globalThis.fetch = prevFetch;
+    if (prevNavDesc) {
+      Object.defineProperty(globalThis, 'navigator', prevNavDesc);
+    }
+  }
+});
+
+test('AudioEngine seeks instantly inside buffered PCM queue, aborts slow live fetch on seek, and auto-reloads broken cache on error', async () => {
+  const prevAudio = globalThis.Audio;
+  const prevWindow = globalThis.window;
+  const prevFetch = globalThis.fetch;
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+  const workletPosted = [];
+  let workletNode = null;
+  let fetchScenario = 'buffered-and-reseek';
+  const fetchCalls = [];
+  let releasePendingHeaders = null;
+
+  class MockAudioWorkletNode {
+    constructor() {
+      this.port = {
+        onmessage: null,
+        postMessage: (msg) => workletPosted.push(msg),
+      };
+      workletNode = this;
+    }
+    connect() {}
+  }
+
+  class MockAudioContext {
+    constructor() {
+      this.state = 'running';
+      this.sampleRate = 48000;
+      this.currentTime = 0;
+      this.destination = {};
+      this.audioWorklet = { addModule: async () => {} };
+    }
+    resume() {
+      return Promise.resolve();
+    }
+    createMediaElementSource() {
+      return { connect() {} };
+    }
+    createBiquadFilter() {
+      return { type: '', frequency: { value: 0 }, Q: { value: 0 }, gain: { value: 0 }, connect() {} };
+    }
+    createDynamicsCompressor() {
+      return {
+        threshold: { value: 0 },
+        knee: { value: 0 },
+        ratio: { value: 0 },
+        attack: { value: 0 },
+        release: { value: 0 },
+        connect() {},
+      };
+    }
+    createGain() {
+      return { gain: { value: 1, cancelScheduledValues() {}, setValueAtTime() {}, setTargetAtTime() {} }, connect() {} };
+    }
+    createAnalyser() {
+      return { fftSize: 2048, getFloatTimeDomainData() {}, connect() {} };
+    }
+  }
+
+  class MockAudio extends EventTarget {
+    constructor() {
+      super();
+      this.preload = 'auto';
+      this.crossOrigin = 'anonymous';
+      this._src = '';
+      this.paused = true;
+      this.readyState = 0;
+      this.duration = NaN;
+      this.currentTime = 0;
+      this.error = null;
+      this.networkState = 0;
+      this.buffered = { length: 0, start: () => 0, end: () => 0 };
+      this.played = { length: 0 };
+    }
+    get src() {
+      return this._src;
+    }
+    set src(val) {
+      this._src = String(val || '');
+    }
+    getAttribute(k) {
+      return k === 'src' ? this._src : null;
+    }
+    removeAttribute(k) {
+      if (k === 'src') this._src = '';
+    }
+    load() {}
+    play() {
+      this.paused = false;
+      return Promise.resolve();
+    }
+    pause() {
+      this.paused = true;
+    }
+  }
+
+  globalThis.Audio = MockAudio;
+  globalThis.window = {
+    AudioContext: MockAudioContext,
+    AudioWorkletNode: MockAudioWorkletNode,
+    MediaSource: undefined,
+    location: { href: 'http://127.0.0.1:5000/' },
+  };
+  Object.defineProperty(globalThis, 'navigator', {
+    value: {
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)',
+    },
+    configurable: true,
+  });
+
+  globalThis.fetch = (url, opts = {}) => {
+    const u = String(url);
+    fetchCalls.push({ url: u, signal: opts.signal });
+
+    if (fetchScenario === 'hold-first-headers' && fetchCalls.length === 1) {
+      return new Promise((resolve, reject) => {
+        opts.signal?.addEventListener('abort', () => {
+          const err = new Error('Aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+        releasePendingHeaders = resolve;
+      });
+    }
+
+    if (fetchScenario === 'cache-204-then-reload') {
+      return Promise.resolve({
+        status: u.includes('reload=1') ? 200 : 204,
+        ok: true,
+        headers: new Headers(
+          u.includes('reload=1')
+            ? {
+                'x-mymuse-mode': 'pcm-f32le',
+                'x-mymuse-pcm-rate': '48000',
+                'x-mymuse-seekable': '1',
+                'x-mymuse-duration': '180.000',
+              }
+            : { 'x-mymuse-mode': 'native-cache' }
+        ),
+        body: u.includes('reload=1')
+          ? {
+              getReader() {
+                let sent = false;
+                return {
+                  read() {
+                    if (!sent) {
+                      sent = true;
+                      return Promise.resolve({ done: false, value: new Uint8Array(48000 * 8) });
+                    }
+                    return new Promise(() => {});
+                  },
+                  async cancel() {},
+                };
+              },
+              async cancel() {},
+            }
+          : null,
+      });
+    }
+
+    const seekMatch = u.match(/seek=(\d+)/);
+    const seekSec = seekMatch ? Number(seekMatch[1]) : 0;
+    let sentChunks = 0;
+    return Promise.resolve({
+      status: 200,
+      ok: true,
+      headers: new Headers({
+        'x-mymuse-mode': 'pcm-f32le',
+        'x-mymuse-pcm-rate': '48000',
+        'x-mymuse-pcm-channels': '2',
+        'x-mymuse-seekable': '1',
+        'x-mymuse-seek-applied': seekSec > 0 ? '1' : '0',
+        'x-mymuse-seek-start': `${seekSec}.000`,
+        'x-mymuse-duration': '200.000',
+      }),
+      body: {
+        getReader() {
+          return {
+            read() {
+              sentChunks += 1;
+              if (sentChunks === 1) {
+                // Push 10s of f32le stereo PCM @ 48kHz into worklet queue
+                return Promise.resolve({ done: false, value: new Uint8Array(10 * 48000 * 8) });
+              }
+              return new Promise(() => {});
+            },
+            async cancel() {},
+          };
+        },
+        async cancel() {},
+      },
+    });
+  };
+
+  try {
+    const { AudioEngine } = await import(`../frontend/js/audioEngine.js?seek_fixes=${Date.now()}`);
+
+    // 1. Instant wait-free buffered seek inside PCM worklet RAM
+    const engine1 = new AudioEngine();
+    await engine1.load(
+      { id: 'bufSeek1', title: 'Buffered', artist: 'A', durationSeconds: 200 },
+      'http://127.0.0.1:5000/api/stream/bufSeek1?format=opus',
+      { autoplay: true }
+    );
+    workletNode.port.onmessage({
+      data: {
+        type: 'status',
+        gen: engine1._pcmGen,
+        playedFrames: 48000, // 1s played
+        queuedFrames: 9 * 48000, // buffered up to 10s
+        started: true,
+        buffering: false,
+        ended: false,
+      },
+    });
+    let seekedEvents = 0;
+    engine1.addEventListener('seeked', () => { seekedEvents += 1; });
+    const fetchCountBeforeSeek = fetchCalls.length;
+    engine1.seekTo(6.0);
+    assert.equal(fetchCalls.length, fetchCountBeforeSeek, 'Seeking inside buffered PCM must not issue HTTP fetch');
+    assert.equal(seekedEvents, 1, 'Buffered PCM seek must dispatch seeked immediately');
+    const seekMsg = workletPosted.find((m) => m.type === 'seek');
+    assert.ok(seekMsg, 'Worklet must receive synchronous seek message');
+    assert.equal(seekMsg.skipFrames, 5 * 48000);
+    assert.ok(Math.abs(engine1.getCurrentTime() - 6.0) < 0.01);
+
+    // 2. Seeking while live fetch is waiting on headers (readyState < 1) aborts slow seek=0 fetch
+    fetchCalls.length = 0;
+    fetchScenario = 'hold-first-headers';
+    const engine2 = new AudioEngine();
+    const loadPromise = engine2.load(
+      { id: 'reseek1', title: 'Reseek', artist: 'A', durationSeconds: 200 },
+      'http://127.0.0.1:5000/api/stream/reseek1?format=opus',
+      { autoplay: true }
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(fetchCalls[0].signal.aborted, false);
+    engine2.seekTo(45);
+    assert.equal(fetchCalls[0].signal.aborted, true, 'Old seek=0 fetch must abort immediately on timeline click');
+    assert.equal(fetchCalls.length, 2, 'New seek=45 fetch must launch immediately');
+    assert.ok(fetchCalls[1].url.includes('seek=45'), `Expected seek=45, got ${fetchCalls[1].url}`);
+    await loadPromise;
+
+    // 3. Broken native-cache audio error auto-retries once with reload=1 before firing streamerror
+    fetchCalls.length = 0;
+    fetchScenario = 'cache-204-then-reload';
+    const engine3 = new AudioEngine();
+    const errors3 = [];
+    engine3.addEventListener('streamerror', (e) => errors3.push(e.detail));
+    await engine3.load(
+      { id: 'brokenCache1', title: 'Broken', artist: 'A', durationSeconds: 180 },
+      'http://127.0.0.1:5000/api/stream/brokenCache1?format=aac',
+      { autoplay: true }
+    );
+    assert.ok(engine3.audio.getAttribute('src').includes('brokenCache1'));
+    engine3.audio.error = { code: 3 };
+    engine3.audio.dispatchEvent(new Event('error'));
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(errors3.length, 0, 'First corrupt cache error must trigger reload=1 recovery instead of skipping');
+    assert.ok(fetchCalls.some((c) => c.url.includes('reload=1')), 'Must request reload=1 to purge corrupt cache');
+
+    // 4. Verify PcmStreamProcessor worklet handles msg.type === 'seek' across queued chunks
+    const workletSrc = fs.readFileSync(path.join(frontendDir, 'js/pcmWorklet.js'), 'utf8')
+      .replace(/registerProcessor\([\s\S]*$/m, 'return PcmStreamProcessor;');
+    const PcmStreamProcessor = new Function(
+      'AudioWorkletProcessor',
+      workletSrc
+    )(class {
+      constructor() {
+        this.port = { onmessage: null, postMessage: (d) => this._posted.push(d) };
+        this._posted = [];
+      }
+    });
+    const proc = new PcmStreamProcessor();
+    proc.port.onmessage({ data: { type: 'reset', gen: 7, paused: false } });
+    // Two 4-frame stereo chunks (4 frames * 2 channels * 4 bytes = 32 bytes each)
+    const c1 = new Float32Array([1, -1, 2, -2, 3, -3, 4, -4]);
+    const c2 = new Float32Array([5, -5, 6, -6, 30, 31, 40, 41]);
+    proc.port.onmessage({ data: { type: 'chunk', gen: 7, buf: c1.buffer } });
+    proc.port.onmessage({ data: { type: 'chunk', gen: 7, buf: c2.buffer } });
+    proc.port.onmessage({ data: { type: 'seek', gen: 7, skipFrames: 6 } });
+    assert.equal(proc.playedFrames, 6);
+    assert.equal(proc.queuedFrames, 2);
+    assert.equal(proc.queue.length - proc.headIdx, 1);
+    assert.equal(proc.offset, 4);
+    assert.equal(proc._posted.at(-1)?.type, 'status');
+    const outL = new Float32Array(4);
+    const outR = new Float32Array(4);
+    proc.process([], [[outL, outR]]);
+    assert.equal(outL[0], 30);
+    assert.equal(outR[0], 31);
+    assert.equal(outL[1], 40);
+    assert.equal(outR[1], 41);
+    assert.equal(outL[2], 0);
+  } finally {
+    globalThis.Audio = prevAudio;
+    globalThis.window = prevWindow;
+    globalThis.fetch = prevFetch;
+    if (prevNavDesc) {
+      Object.defineProperty(globalThis, 'navigator', prevNavDesc);
+    }
+  }
+});
+
+test('AudioEngine skips WebAudio/PCM for default AppleWebKit MSE and PcmStreamProcessor compacts queue without shift()', async () => {
+  const prevAudio = globalThis.Audio;
+  const prevWindow = globalThis.window;
+  const prevFetch = globalThis.fetch;
+  const prevUrl = globalThis.URL;
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+  let audioCtxConstructed = 0;
+  const fetchedUrls = [];
+  const urlsCreated = [];
+
+  class MockAudio extends EventTarget {
+    constructor() {
+      super();
+      this._src = '';
+      this.volume = 1;
+      this.muted = false;
+      this.paused = true;
+      this.currentTime = 0;
+      this.duration = 240;
+      this.readyState = 4;
+      this.buffered = { length: 1, start: () => 0, end: () => 40 };
+    }
+    set src(v) { this._src = v; }
+    get src() { return this._src; }
+    setAttribute(k, v) { if (k === 'src') this._src = v; }
+    getAttribute(k) { return k === 'src' ? this._src : ''; }
+    removeAttribute(k) { if (k === 'src') this._src = ''; }
+    play() { this.paused = false; return Promise.resolve(); }
+    pause() { this.paused = true; }
+  }
+
+  class MockSourceBuffer extends EventTarget {
+    constructor() {
+      super();
+      this.updating = false;
+      this.buffered = { length: 0, start: () => 0, end: () => 0 };
+    }
+    appendBuffer() {
+      this.buffered = { length: 1, start: () => 0, end: () => 20 };
+      queueMicrotask(() => this.dispatchEvent(new Event('updateend')));
+    }
+    remove() {
+      queueMicrotask(() => this.dispatchEvent(new Event('updateend')));
+    }
+  }
+
+  class MockMediaSource extends EventTarget {
+    static isTypeSupported() { return true; }
+    constructor() {
+      super();
+      this.readyState = 'closed';
+      queueMicrotask(() => {
+        this.readyState = 'open';
+        this.dispatchEvent(new Event('sourceopen'));
+      });
+    }
+    addSourceBuffer() { return new MockSourceBuffer(); }
+    endOfStream() { this.readyState = 'ended'; }
+  }
+
+  class MockAudioContext {
+    constructor() {
+      audioCtxConstructed += 1;
+      this.sampleRate = 48000;
+      this.state = 'running';
+      this.audioWorklet = { addModule: async () => {} };
+    }
+    resume() { return Promise.resolve(); }
+    createMediaElementSource() { return { connect() {} }; }
+    createGain() { return { gain: { value: 1, cancelScheduledValues() {}, setValueAtTime() {}, setTargetAtTime() {} }, connect() {} }; }
+    createBiquadFilter() { return { type: 'peaking', frequency: { value: 0 }, Q: { value: 1 }, gain: { value: 0, cancelScheduledValues() {}, setValueAtTime() {}, setTargetAtTime() {} }, connect() {} }; }
+    createDynamicsCompressor() { return { threshold: { value: 0 }, knee: { value: 0 }, ratio: { value: 0 }, attack: { value: 0 }, release: { value: 0 }, connect() {} }; }
+    createAnalyser() { return { fftSize: 128, smoothingTimeConstant: 0, connect() {} }; }
+  }
+
+  globalThis.Audio = MockAudio;
+  globalThis.URL = {
+    createObjectURL: () => { const u = `blob:mse-${urlsCreated.length}`; urlsCreated.push(u); return u; },
+    revokeObjectURL: () => {},
+  };
+  globalThis.window = {
+    AudioContext: MockAudioContext,
+    MediaSource: MockMediaSource,
+    AudioWorkletNode: class { constructor() { this.port = { onmessage: null, postMessage() {} }; } connect() {} },
+    location: { href: 'http://127.0.0.1:5000/' },
+  };
+  Object.defineProperty(globalThis, 'navigator', {
+    value: { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15' },
+    configurable: true,
+  });
+
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    fetchedUrls.push(u);
+    let sent = 0;
+    return {
+      status: 200,
+      ok: true,
+      headers: new Headers({
+        'x-mymuse-mode': 'mse-fmp4',
+        'x-mymuse-pipeline': 'mse-stream-fmp4',
+        'x-mymuse-seekable': '1',
+      }),
+      body: {
+        getReader() {
+          return {
+            read() {
+              sent += 1;
+              if (sent === 1) return Promise.resolve({ done: false, value: new Uint8Array([1, 2, 3, 4]) });
+              return new Promise(() => {});
+            },
+            async cancel() {},
+          };
+        },
+        async cancel() {},
+      },
+    };
+  };
+
+  try {
+    const { AudioEngine } = await import(`../frontend/js/audioEngine.js?lazy_mse=${Date.now()}`);
+    const engine = new AudioEngine();
+    await engine.load(
+      { id: 'longMix1', title: 'Long Mix', artist: 'DJ', durationSeconds: 3600 },
+      'http://127.0.0.1:5000/api/stream/longMix1?format=auto',
+      { autoplay: true }
+    );
+
+    assert.equal(audioCtxConstructed, 0, 'Default flat-EQ AAC playback must not construct AudioContext on macOS');
+    assert.equal(engine.ctx, null);
+    assert.equal(engine._mseActive, true);
+    assert.equal(engine._webaudioBypassed, true);
+    assert.ok(fetchedUrls[0].includes('mse=1') && fetchedUrls[0].includes('pcm_ok=1'));
+    assert.ok(!fetchedUrls[0].includes('pcm=1'));
+    engine.setVolume(0.35);
+    assert.equal(engine.audio.volume, 0.35);
+
+    // Compacting headIdx queue after >32 chunks
+    const workletSrc = fs.readFileSync(path.join(frontendDir, 'js/pcmWorklet.js'), 'utf8')
+      .replace(/registerProcessor\([\s\S]*$/m, 'return PcmStreamProcessor;');
+    const PcmStreamProcessor = new Function('AudioWorkletProcessor', workletSrc)(
+      class { constructor() { this.port = { onmessage: null, postMessage() {} }; } }
+    );
+    const proc = new PcmStreamProcessor();
+    proc.port.onmessage({ data: { type: 'reset', gen: 1, paused: false } });
+    for (let i = 0; i < 40; i += 1) {
+      const f = new Float32Array(256); // 128 frames (1 process quantum) per chunk
+      f[0] = i + 1;
+      proc.port.onmessage({ data: { type: 'chunk', gen: 1, buf: f.buffer } });
+    }
+    const outL = new Float32Array(128);
+    const outR = new Float32Array(128);
+    for (let i = 0; i < 32; i += 1) {
+      proc.process([], [[outL, outR]]);
+    }
+    assert.equal(proc.queue.length, 8, 'Worklet queue must compact once headIdx >= 32');
+    assert.equal(proc.headIdx, 0);
+    proc.process([], [[outL, outR]]);
+    proc.process([], [[outL, outR]]);
+    assert.equal(proc.headIdx, 2);
+    proc.process([], [[outL, outR]]);
+    assert.equal(outL[0], 35);
+  } finally {
+    globalThis.Audio = prevAudio;
+    globalThis.window = prevWindow;
+    globalThis.fetch = prevFetch;
+    globalThis.URL = prevUrl;
     if (prevNavDesc) {
       Object.defineProperty(globalThis, 'navigator', prevNavDesc);
     }

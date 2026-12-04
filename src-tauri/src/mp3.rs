@@ -96,13 +96,55 @@ impl Mp3Pipeline {
         self: &Arc<Self>,
         params: &Mp3RequestParams,
     ) -> Result<(PathBuf, ResolvedAudio, String), StreamError> {
+        let safe_bitrate = normalize_bitrate(Some(params.bitrate));
+        let mut candidate_ids = vec![sanitize_token(&params.video_id, "track")];
+        if let Some(fb) = self.stream_pipeline.fallback_id_for(&params.video_id) {
+            let safe_fb = sanitize_token(&fb, "track");
+            if !candidate_ids.contains(&safe_fb) {
+                candidate_ids.push(safe_fb);
+            }
+        }
+        for cand_id in &candidate_ids {
+            let cached_mp3 = self
+                .mp3_disk_cache
+                .file_path(&format!("{cand_id}_{safe_bitrate}.mp3"));
+            if std::fs::metadata(&cached_mp3).map(|m| m.len() > 0).unwrap_or(false) {
+                self.mp3_disk_cache.touch(&cached_mp3).await;
+                let cached_resolved = ResolvedAudio {
+                    original_id: params.video_id.clone(),
+                    resolved_id: cand_id.clone(),
+                    used_fallback: *cand_id != candidate_ids[0],
+                    title: params.title.clone().unwrap_or_default(),
+                    artist: params.artist.clone().unwrap_or_default(),
+                    album: params.album.clone().unwrap_or_default(),
+                    duration: 0,
+                    thumbnail: params.thumbnail.clone().unwrap_or_default(),
+                    format_id: String::new(),
+                    ext: "mp3".to_string(),
+                    acodec: "mp3".to_string(),
+                    abr: u64::from(safe_bitrate),
+                    asr: 44100,
+                    mime_type: "audio/mpeg".to_string(),
+                    total_size: 0,
+                    url: String::new(),
+                    headers: HashMap::new(),
+                    available_at_ms: 0,
+                    expires_at_ms: 0,
+                    cache_filename: String::new(),
+                    hls: None,
+                    client_used: String::new(),
+                };
+                let filename = build_mp3_filename(params, &cached_resolved);
+                return Ok((cached_mp3, cached_resolved, filename));
+            }
+        }
+
         let Some(ffmpeg_path) = self.sidecars.binaries.read().await.ffmpeg_path.clone() else {
             return Err(StreamError::internal(
                 "Audio converter is not ready yet",
             ));
         };
 
-        let safe_bitrate = normalize_bitrate(Some(params.bitrate));
         let hint = TrackHint {
             title: params.title.clone(),
             artist: params.artist.clone(),
@@ -412,7 +454,7 @@ async fn run_ffmpeg_to_mp3(
 ) -> Result<(), String> {
     let mut cmd = tokio::process::Command::new(ffmpeg_path);
     cmd.kill_on_drop(true);
-    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-threads", "2", "-i"])
         .arg(source_path);
 
     if let Some(cp) = cover_path {
@@ -462,7 +504,7 @@ async fn run_ffmpeg_to_mp3(
     .arg(output_part_path);
     configure_background_command(&mut cmd);
 
-    let output = timeout(Duration::from_secs(120), cmd.output())
+    let output = timeout(Duration::from_secs(300), cmd.output())
         .await
         .map_err(|_| "FFmpeg conversion timed out".to_string())?
         .map_err(|e| format!("FFmpeg spawn failed: {e}"))?;
