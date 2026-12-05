@@ -194,10 +194,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          shopt -s nullglob
-          FILES=(dist/*.dmg)
+          echo "Downloaded artifact files:"
+          find dist -type f | sort
+
+          mapfile -t FILES < <(find dist -type f -name '*.dmg' | sort)
           if [ ${#FILES[@]} -eq 0 ]; then
-            FILES=(dist/*.app.zip)
+            mapfile -t FILES < <(find dist -type f -name '*.app.zip' | sort)
           fi
           if [ ${#FILES[@]} -eq 0 ]; then
             echo "::error::No macOS installer bundles found to attach to release"
