@@ -10,9 +10,26 @@ OUT_DIR="$APP_DIR/src-tauri/resources/bin"
 mkdir -p "$OUT_DIR"
 
 OS="$(uname -s)"
-ARCH="$(uname -m)"
+HOST_ARCH="$(uname -m)"
+REQ_ARCH="${1:-${SIDECAR_ARCH:-$HOST_ARCH}}"
 
-echo "Fetching sidecars for OS=$OS ARCH=$ARCH into $OUT_DIR"
+case "$REQ_ARCH" in
+  arm64|aarch64|aarch64-*)
+    ARCH="arm64"
+    ;;
+  x86_64|x64|amd64|x86_64-*)
+    ARCH="x86_64"
+    ;;
+  *)
+    echo "Unsupported architecture: $REQ_ARCH"
+    exit 1
+    ;;
+esac
+
+echo "Fetching sidecars for OS=$OS ARCH=$ARCH (host=$HOST_ARCH) into $OUT_DIR"
+
+# Clear stale binaries/temp files while preserving .gitkeep
+find "$OUT_DIR" -mindepth 1 -maxdepth 1 ! -name '.gitkeep' -exec rm -rf {} +
 
 if [[ "$OS" == "Darwin" ]]; then
   YTDLP_URL="https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
@@ -24,7 +41,7 @@ if [[ "$OS" == "Darwin" ]]; then
     DENO_URL="https://github.com/denoland/deno/releases/latest/download/deno-x86_64-apple-darwin.zip"
   fi
 elif [[ "$OS" == "Linux" ]]; then
-  if [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
+  if [[ "$ARCH" == "arm64" ]]; then
     YTDLP_URL="https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux_aarch64"
     FFMPEG_URL="https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-linux-arm64.gz"
     DENO_URL="https://github.com/denoland/deno/releases/latest/download/deno-aarch64-unknown-linux-gnu.zip"
@@ -39,23 +56,40 @@ else
 fi
 
 echo "1/3 Downloading standalone yt-dlp..."
-curl -fL --retry 3 -o "$OUT_DIR/yt-dlp" "$YTDLP_URL"
+curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "$OUT_DIR/yt-dlp" "$YTDLP_URL"
 chmod +x "$OUT_DIR/yt-dlp"
 
 echo "2/3 Downloading static ffmpeg..."
-curl -fL --retry 3 -o "$OUT_DIR/ffmpeg.gz" "$FFMPEG_URL"
+curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "$OUT_DIR/ffmpeg.gz" "$FFMPEG_URL"
 gzip -df "$OUT_DIR/ffmpeg.gz"
 chmod +x "$OUT_DIR/ffmpeg"
 
 echo "3/3 Downloading standalone deno JS runtime (for yt-dlp EJS)..."
 TMP_DENO_ZIP="$OUT_DIR/deno.zip"
-curl -fL --retry 3 -o "$TMP_DENO_ZIP" "$DENO_URL"
+curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "$TMP_DENO_ZIP" "$DENO_URL"
 unzip -oq "$TMP_DENO_ZIP" deno -d "$OUT_DIR"
 rm -f "$TMP_DENO_ZIP"
 chmod +x "$OUT_DIR/deno"
 
+for bin in yt-dlp ffmpeg deno; do
+  if [[ ! -s "$OUT_DIR/$bin" ]]; then
+    echo "Downloaded sidecar missing or empty: $OUT_DIR/$bin"
+    exit 1
+  fi
+done
+
 if [[ "$OS" == "Darwin" ]]; then
   xattr -dr com.apple.quarantine "$OUT_DIR" 2>/dev/null || true
+  if command -v file >/dev/null 2>&1; then
+    file "$OUT_DIR/yt-dlp" "$OUT_DIR/ffmpeg" "$OUT_DIR/deno"
+  fi
+fi
+
+if [[ "$ARCH" == "$HOST_ARCH" ]]; then
+  echo "Verifying native sidecar binaries..."
+  echo "yt-dlp: $("$OUT_DIR/yt-dlp" --version | head -n 1)"
+  echo "ffmpeg: $("$OUT_DIR/ffmpeg" -version | head -n 1)"
+  echo "deno:   $("$OUT_DIR/deno" --version | head -n 1)"
 fi
 
 echo "Done! Bundled sidecars:"

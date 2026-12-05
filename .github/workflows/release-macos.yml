@@ -1,0 +1,214 @@
+name: Release macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "macOS target architectures to build (all = Apple Silicon + Intel)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - aarch64
+          - x64
+      bundles:
+        description: "macOS bundles to build (all = dmg + app)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - dmg
+          - app
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  prepare:
+    name: Prepare macOS build matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Compute target matrix
+        id: set-matrix
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ARCH: ${{ inputs.arch || 'all' }}
+        run: |
+          AARCH64='{"arch":"aarch64","label":"Apple Silicon (arm64)","target":"aarch64-apple-darwin","sidecar_arch":"arm64","run_rust_tests":true}'
+          X64='{"arch":"x64","label":"Intel (x64)","target":"x86_64-apple-darwin","sidecar_arch":"x86_64","run_rust_tests":false}'
+
+          if [ "$EVENT_NAME" != "workflow_dispatch" ] || [ "$INPUT_ARCH" = "all" ]; then
+            MATRIX="{\"include\":[$AARCH64,$X64]}"
+          elif [ "$INPUT_ARCH" = "aarch64" ]; then
+            MATRIX="{\"include\":[$AARCH64]}"
+          elif [ "$INPUT_ARCH" = "x64" ]; then
+            MATRIX="{\"include\":[$X64]}"
+          else
+            echo "::error::Unsupported arch input: $INPUT_ARCH"
+            exit 1
+          fi
+
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+
+  build-macos:
+    name: Build macOS (${{ matrix.label }})
+    needs: prepare
+    runs-on: macos-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: ${{ matrix.target }}
+
+      - name: Install npm dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Run frontend tests
+        run: npm run test:frontend
+
+      - name: Fetch macOS sidecars (yt-dlp, ffmpeg, deno)
+        run: bash ./scripts/fetch-sidecars.sh "${{ matrix.sidecar_arch }}"
+
+      - name: Run Rust unit tests
+        if: matrix.run_rust_tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Tauri macOS Release
+        env:
+          CI: "true"
+          BUNDLES: ${{ inputs.bundles || 'all' }}
+        run: |
+          if [ "$BUNDLES" = "all" ]; then
+            npx --no-install tauri build --target "${{ matrix.target }}"
+          else
+            npx --no-install tauri build --target "${{ matrix.target }}" --bundles "$BUNDLES"
+          fi
+
+      - name: Verify macOS bundles and package .app archive
+        env:
+          BUNDLES: ${{ inputs.bundles || 'all' }}
+          TARGET: ${{ matrix.target }}
+          ARCH_LABEL: ${{ matrix.arch }}
+          SIDECAR_ARCH: ${{ matrix.sidecar_arch }}
+        run: |
+          shopt -s nullglob
+          BUNDLE_DIR="src-tauri/target/$TARGET/release/bundle"
+          DMGS=("$BUNDLE_DIR/dmg/"*.dmg)
+          APPS=("$BUNDLE_DIR/macos/"*.app)
+
+          if [ "$BUNDLES" = "all" ] || [ "$BUNDLES" = "dmg" ]; then
+            if [ ${#DMGS[@]} -eq 0 ]; then
+              echo "::error::Expected DMG bundle was not generated in $BUNDLE_DIR/dmg"
+              exit 1
+            fi
+          fi
+
+          if [ ${#APPS[@]} -eq 0 ]; then
+            echo "::error::Expected .app bundle was not generated in $BUNDLE_DIR/macos"
+            exit 1
+          fi
+
+          for app_bundle in "${APPS[@]}"; do
+            for bin in yt-dlp ffmpeg deno; do
+              bin_path="$(find "$app_bundle/Contents/Resources" -type f -name "$bin" | head -n 1 || true)"
+              if [ -z "$bin_path" ]; then
+                echo "::error::Bundled sidecar '$bin' missing inside $app_bundle"
+                exit 1
+              fi
+              file "$bin_path"
+              if [ "$SIDECAR_ARCH" = "arm64" ]; then
+                file "$bin_path" | grep -q "arm64"
+              else
+                file "$bin_path" | grep -q "x86_64"
+              fi
+            done
+
+            app_name="$(basename "$app_bundle" .app)"
+            ditto -c -k --keepParent "$app_bundle" "$BUNDLE_DIR/macos/${app_name}_${ARCH_LABEL}.app.zip"
+          done
+
+          ls -lh "$BUNDLE_DIR/dmg/"*.dmg "$BUNDLE_DIR/macos/"*.app.zip 2>/dev/null || true
+
+      - name: Upload macOS build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MyMuse-macOS-${{ matrix.arch }}
+          if-no-files-found: error
+          path: |
+            src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+            src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app.zip
+
+  release:
+    name: Publish macOS Release
+    needs: build-macos
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Download macOS build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: MyMuse-macOS-*
+          path: dist
+          merge-multiple: true
+
+      - name: Create or update GitHub Release (on v* tag)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          shopt -s nullglob
+          FILES=(dist/*.dmg)
+          if [ ${#FILES[@]} -eq 0 ]; then
+            FILES=(dist/*.app.zip)
+          fi
+          if [ ${#FILES[@]} -eq 0 ]; then
+            echo "::error::No macOS installer bundles found to attach to release"
+            exit 1
+          fi
+
+          ls -lh "${FILES[@]}"
+          TAG="$GITHUB_REF_NAME"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${FILES[@]}" --clobber
+          else
+            gh release create "$TAG" "${FILES[@]}" --title "MyMuse $TAG" --generate-notes \
+              || gh release upload "$TAG" "${FILES[@]}" --clobber
+          fi
