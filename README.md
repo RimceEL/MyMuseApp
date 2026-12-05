@@ -10,6 +10,10 @@
 ![Rust](https://img.shields.io/badge/Backend-Pure%20Rust-DEA584?logo=rust&logoColor=white)
 ![Platforms](https://img.shields.io/badge/Desktop-macOS%20%7C%20Windows-blue)
 
+<br />
+
+<img src="docs/images/hero-3d-showcase.png" alt="MyMuse 3D Showcase — Home, Now Playing, and Artist View" width="960" />
+
 </div>
 
 ---
@@ -30,6 +34,36 @@
   - Built-in Equalizer, Sound Check (volume normalization), live audio visualizer, customizable themes & accents, Lyrics & Up Next Radio, local library management (Favorites, Playlists, Saved Albums, Followed Artists, History) with JSON backup, and bilingual **English / Vietnamese** UI.
 - **Self-Updating Audio Engine**
   - Bundles standalone `yt-dlp`, `ffmpeg`, and `deno` sidecars and automatically keeps `yt-dlp` up to date (with SHA-256 verification) so playback stays resilient.
+
+---
+
+## Visual Tour
+
+<table>
+  <tr>
+    <td width="33.3%" align="center">
+      <img src="docs/images/showcase-home-3d.png" alt="MyMuse Home & Music Space" />
+      <br />
+      <strong>Personalized Home</strong>
+      <br />
+      <sub>Curated taste mixes, mood pills, listening history, and local library sidebar.</sub>
+    </td>
+    <td width="33.3%" align="center">
+      <img src="docs/images/showcase-player-3d.png" alt="MyMuse Now Playing & Up Next Queue" />
+      <br />
+      <strong>Ambient Now Playing</strong>
+      <br />
+      <sub>Dynamic artwork aura, glass Up Next queue, lyrics, and instant seeking.</sub>
+    </td>
+    <td width="33.3%" align="center">
+      <img src="docs/images/showcase-artist-3d.png" alt="MyMuse Artist Discography & Batch MP3 Download" />
+      <br />
+      <strong>Artist & Album Explorer</strong>
+      <br />
+      <sub>Full discographies, artist radio, and one-click batch MP3 export.</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
