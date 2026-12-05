@@ -1,6 +1,6 @@
 {
   "name": "mymuse-desktop",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "description": "MyMuse Desktop — Tauri + Pure Rust Hybrid Engine + Self-Updating yt-dlp & ffmpeg Sidecars",

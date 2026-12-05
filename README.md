@@ -1,78 +1,69 @@
-# MyMuseApp — Desktop App (macOS & Windows)
+<div align="center">
 
-Ứng dụng desktop đa nền tảng **MyMuse** đóng gói theo kiến trúc **Hybrid (Tauri v2 + Pure Rust Backend + Sidecar `yt-dlp` / `ffmpeg`)**, tối ưu dung lượng, tốc độ phản hồi và khả năng tự vá lỗi khi YouTube thay đổi thuật toán.
+# MyMuse
 
-## 1. Kiến trúc Hybrid
+**A sleek, ad-free desktop music player & MP3 exporter built with Tauri v2 and Pure Rust.**
 
-1. **Shell & UI (`Tauri v2` + `frontend/`)**:
-   - Dùng WebView gốc của hệ điều hành (`WKWebView` trên macOS, `WebView2` trên Windows) bọc thẳng giao diện `frontend/` (HTML/CSS/JS thuần, không kéo theo Chromium nặng như Electron).
-2. **Lõi Backend bằng Rust (`src-tauri/src/`)**:
-   - **Local HTTP Range Server (`server.rs`, Axum trên `127.0.0.1:0`)**: tự động chọn cổng trống ngẫu nhiên khi khởi động, bảo vệ bằng token xác thực theo phiên (`X-MyMuse-Token` / `?token=...` với so sánh constant-time) để `<audio>` và `<img>` trong WebView tua seek byte-range mượt tuyệt đối.
-   - **Pure Rust Innertube Client (`innertube.rs`, `reqwest` + `serde_json`)**: gọi trực tiếp JSON endpoint của YouTube Music (`/search`, `/browse`, `/next`, `/music/get_search_suggestions`, `/player`) cho tìm kiếm (có phân trang continuation), trang nghệ sĩ, Up Next Radio, gợi ý thông minh và lời bài hát — loại bỏ hoàn toàn Node.js và `youtubei.js`.
-   - **Disk LRU Cache & Streaming Pipeline (`cache.rs`, `stream.rs`)**:
-     - Cache-hit tức thì trước khi gọi `yt-dlp`.
-     - Parallel HLS (`234`) + `ffmpeg` remux `+faststart` cho `.m4a`.
-     - Parallel Byte-Range Downloader cho `.m4a` (`140`) + remux `+faststart`.
-     - Progressive Cache-Through Tailing cho Opus WebM (`251`) kèm Fast-Seek Direct Range Proxy khi tua vượt vùng đệm.
-     - Prefetch nền các bài kế tiếp trong hàng đợi.
-   - **MP3 Converter (`mp3.rs`)**: dùng `ffmpeg` xuất MP3 128–320kbps kèm ảnh bìa 544×544 và ID3v2 tags, lưu thẳng vào thư mục `Downloads/MyMuse`.
-3. **Sidecar gọn nhẹ & Cơ chế tự động cập nhật (`updater.rs`, `ytdlp.rs`)**:
-   - Không cần Python `.venv`. Dùng `yt-dlp` bản standalone (kèm JS runtime `deno` / `quickjs` / `node` nếu có cho EJS) và `ffmpeg` static.
-   - **Tự động cập nhật trước khi vào app**: Khi mở app, nếu có mạng, Rust kiểm tra phiên bản mới nhất của `yt-dlp` (`HEAD https://github.com/yt-dlp/yt-dlp/releases/latest`), tự động chạy `yt-dlp -U` (hoặc tải bản phát hành chính thức có xác thực SHA-256) vào thư mục có quyền ghi (`app_local_data_dir/bin/`) rồi mới mở cổng host `127.0.0.1:0` và vào giao diện chính.
-   - **Tự cập nhật định kỳ ngầm**: Kiểm tra cập nhật `yt-dlp` mỗi 6 giờ trong lúc app đang mở (dùng `RwLock` để không xung đột file trên Windows).
+[![Release macOS](https://github.com/RimceEL/MyMuseApp/actions/workflows/release-macos.yml/badge.svg)](https://github.com/RimceEL/MyMuseApp/actions/workflows/release-macos.yml)
+[![Release Windows](https://github.com/RimceEL/MyMuseApp/actions/workflows/release-windows.yml/badge.svg)](https://github.com/RimceEL/MyMuseApp/actions/workflows/release-windows.yml)
+![Tauri v2](https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri&logoColor=white)
+![Rust](https://img.shields.io/badge/Backend-Pure%20Rust-DEA584?logo=rust&logoColor=white)
+![Platforms](https://img.shields.io/badge/Desktop-macOS%20%7C%20Windows-blue)
+
+</div>
 
 ---
 
-## 2. Yêu cầu môi trường build
+## Introduction
 
-### Trên macOS
-- Xcode Command Line Tools (`xcode-select --install`)
-- Rust toolchain (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`)
-- Node.js (tuỳ chọn nếu dùng `npm run dev` qua `@tauri-apps/cli`, hoặc cài trực tiếp `cargo install tauri-cli --version "^2"`)
+**MyMuse** is a lightweight desktop music app designed for uninterrupted, **ad-free** listening. Built on a native OS WebView (`WKWebView` on macOS, `WebView2` on Windows) paired with a Pure Rust audio engine, it streams and caches tracks cleanly across multiple music sources without Electron's memory overhead.
 
-### Trên Windows
-- Microsoft C++ Build Tools (Visual Studio Build Tools — workload *Desktop development with C++*)
-- WebView2 Runtime (có sẵn trên Windows 10/11)
-- Rust toolchain (`winget install Rustlang.Rustup` hoặc từ https://rustup.rs)
+### Highlights
 
----
-
-## 3. Chuẩn bị Sidecar (Khuyến nghị trước khi đóng gói phát hành)
-
-App có cơ chế tự tải `yt-dlp` & `ffmpeg` trong lần chạy đầu nếu có mạng. Tuy nhiên, để đóng gói bộ cài `.dmg` / `.msi` / `.exe` chạy ngay cả khi offline, hãy tải sẵn 3 binary sidecar vào `src-tauri/resources/bin/`:
-
-**macOS / Linux:**
-```bash
-cd MyMuseApp
-bash ./scripts/fetch-sidecars.sh
-```
-
-**Windows (PowerShell):**
-```powershell
-cd MyMuseApp
-powershell -ExecutionPolicy Bypass -File .\scripts\fetch-sidecars.ps1
-```
+- **Ad-Free Multi-Source Streaming**
+  - Pulls tracks seamlessly across **YouTube Music (InnerTube)**, **Audius**, **Internet Archive (lossless FLAC)**, **SoundCloud**, and **Bandcamp**, with automatic **`yt-dlp`** fallback when needed — completely free of ads.
+- **Instant Seeking & Offline Caching**
+  - Local authenticated HTTP Range server (`127.0.0.1:0`) with parallel HLS/byte-range streaming, background queue prefetching, and a Disk LRU cache for fast replays and smooth timeline scrubbing.
+- **One-Click MP3 Export**
+  - Save individual tracks, albums, or entire playlists as `128–320 kbps` MP3 files with embedded `544×544` cover art and ID3v2 tags straight to `Downloads/MyMuse`.
+- **Personalized Listening Space**
+  - Built-in Equalizer, Sound Check (volume normalization), live audio visualizer, customizable themes & accents, Lyrics & Up Next Radio, local library management (Favorites, Playlists, Saved Albums, Followed Artists, History) with JSON backup, and bilingual **English / Vietnamese** UI.
+- **Self-Updating Audio Engine**
+  - Bundles standalone `yt-dlp`, `ffmpeg`, and `deno` sidecars and automatically keeps `yt-dlp` up to date (with SHA-256 verification) so playback stays resilient.
 
 ---
 
-## 4. Chạy Development & Đóng gói Release
+## Architecture Overview
 
-### Cách 1: Dùng Cargo Tauri CLI (không cần `node_modules`)
-```bash
-cargo install tauri-cli --version "^2"
-cd MyMuseApp
-cargo tauri dev
-cargo tauri build
+```mermaid
+flowchart LR
+    UI["Frontend (HTML / CSS / JS)<br/>Native OS WebView"] -->|Tauri IPC| Core["Rust Backend (src-tauri)"]
+    UI -->|HTTP Range + Session Token| Server["Local Axum Range Server"]
+    Core --> Discovery["InnerTube & Multi-Source Resolver<br/>(YTM · Audius · Archive · SoundCloud · Bandcamp)"]
+    Core --> Pipeline["Streaming Pipeline & Disk LRU Cache"]
+    Core --> Exporter["MP3 Exporter (ID3v2 + Artwork)"]
+    Pipeline --> Server
+    Pipeline --> Sidecars["Self-Updating Sidecars<br/>yt-dlp · ffmpeg · deno"]
+    Exporter --> Sidecars
 ```
 
-### Cách 2: Dùng npm scripts
+| Layer | Role |
+| --- | --- |
+| **Shell & UI (`frontend/`)** | Lightweight vanilla HTML/CSS/JS interface running inside the OS native WebView |
+| **Rust Core (`src-tauri/src/`)** | Pure Rust Innertube & external source resolver, Axum range server, LRU cache, MP3 encoder |
+| **Sidecars (`scripts/`, `updater.rs`)** | Standalone `yt-dlp`, `ffmpeg`, and `deno` binaries staged locally with automatic background updates |
+
+---
+
+## Quick Start (Local Build)
+
 ```bash
-cd MyMuseApp
+# 1. Install CLI dependency
 npm install
-npm run dev
-npm run build
-```
 
-File cài đặt thành phẩm sẽ nằm tại:
-- **macOS**: `MyMuseApp/src-tauri/target/release/bundle/dmg/` và `.app`
-- **Windows**: `MyMuseApp/src-tauri/target/release/bundle/msi/` và `nsis/` (`.exe`)
+# 2. Fetch OS sidecar binaries (macOS / Linux or Windows)
+npm run sidecars:mac   # or: npm run sidecars:win
+
+# 3. Run in development or build desktop bundle
+npm run dev            # or: npm run build
+```

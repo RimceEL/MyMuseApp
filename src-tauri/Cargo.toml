@@ -1,6 +1,6 @@
 [package]
 name = "mymuse-app"
-version = "0.1.0"
+version = "1.0.0"
 description = "MyMuse Desktop — Hybrid Tauri + Rust streaming & MP3 app"
 authors = ["MyMuse"]
 edition = "2021"
