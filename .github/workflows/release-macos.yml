@@ -183,6 +183,14 @@ jobs:
           APPLE_API_KEY_PATH: ${{ secrets.APPLE_API_KEY_PATH }}
         run: |
           set -euo pipefail
+          for var in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+                     APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID \
+                     APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH; do
+            if [ -z "${!var:-}" ]; then
+              unset "$var"
+            fi
+          done
+
           BUILD_ARGS=(--target "${{ matrix.target }}")
           if [ "$BUNDLES" != "all" ]; then
             BUILD_ARGS+=(--bundles "$BUNDLES")
@@ -237,7 +245,9 @@ jobs:
             npx --no-install tauri build "${BUILD_ARGS[@]}" --config '{"bundle":{"macOS":{"signingIdentity":null,"hardenedRuntime":true}}}'
           else
             echo "No Apple Developer certificate configured; building with clean ad-hoc signing..."
-            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+                  APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID \
+                  APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH
             npx --no-install tauri build "${BUILD_ARGS[@]}"
           fi
 
