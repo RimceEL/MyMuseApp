@@ -91,6 +91,8 @@ export async function fetchExplore({
   likes = [],
   vibes = [],
   skippedIds = [],
+  recentShownIds = [],
+  refresh = false,
   cursor = '',
   signal,
 } = {}) {
@@ -99,10 +101,12 @@ export async function fetchExplore({
     headers: { 'Content-Type': 'application/json' },
     signal,
     body: JSON.stringify({
-      history: history.slice(0, 20),
-      likes: likes.slice(0, 20),
-      vibes: vibes.slice(0, 8),
-      skippedIds: skippedIds.slice(0, 40),
+      history: history.slice(0, 60),
+      likes: likes.slice(0, 60),
+      vibes: vibes.slice(0, 24),
+      skippedIds: skippedIds.slice(0, 80),
+      recentShownIds: recentShownIds.slice(0, 120),
+      refresh: Boolean(refresh),
       cursor,
     }),
   });
@@ -121,7 +125,10 @@ export async function fetchSmartRecommendations({
   customTopics = [],
   hiddenTopics = [],
   skippedIds = [],
+  recentShownIds = [],
   playStats = {},
+  refresh = false,
+  limit = 18,
 } = {}) {
   const compactTrack = (t) => ({
     id: t.id,
@@ -134,24 +141,95 @@ export async function fetchSmartRecommendations({
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      history: history.slice(0, 25).map(compactTrack),
-      likes: likes.slice(0, 25).map(compactTrack),
-      followedArtists: followedArtists.slice(0, 20).map((a) => ({ id: a.id || '', name: a.name || '' })),
-      vibes: vibes.slice(0, 8),
-      customTopics: customTopics.slice(0, 16),
-      hiddenTopics: hiddenTopics.slice(0, 32),
-      skippedIds: skippedIds.slice(0, 40),
+      history: history.slice(0, 80).map(compactTrack),
+      likes: likes.slice(0, 80).map(compactTrack),
+      followedArtists: followedArtists.slice(0, 80).map((a) => ({ id: a.id || '', name: a.name || '' })),
+      vibes: vibes.slice(0, 24),
+      customTopics: customTopics.slice(0, 48),
+      hiddenTopics: hiddenTopics.slice(0, 64),
+      skippedIds: skippedIds.slice(0, 80),
+      recentShownIds: recentShownIds.slice(0, 120),
+      refresh: Boolean(refresh),
+      limit,
     }),
   });
 }
 
-export async function fetchTopicTracks({ id = '', query = '', cursor = '', skippedIds = [], signal } = {}) {
+export async function fetchMoreRecommendations({ cursor = '', limit = 12, signal } = {}) {
+  if (!cursor) return { tracks: [], nextCursor: null, hasMore: false };
+  return requestJson('/api/recommendations/more', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal,
+    body: JSON.stringify({ cursor, limit }),
+  });
+}
+
+export async function fetchMoreHomeSections({ cursor = '', refresh = false, signal } = {}) {
+  const params = new URLSearchParams();
+  if (cursor) params.set('cursor', cursor);
+  if (refresh) params.set('refresh', '1');
+  return requestJson(`/api/home-sections?${params.toString()}`, { signal });
+}
+
+export async function fetchTopicsCatalog({ offset = 0, excludeIds = [], hiddenTopics = [], signal } = {}) {
+  const params = new URLSearchParams({ offset: String(offset) });
+  if (excludeIds.length > 0) params.set('exclude', excludeIds.slice(0, 100).join(','));
+  if (hiddenTopics.length > 0) params.set('hidden', hiddenTopics.slice(0, 100).join(','));
+  return requestJson(`/api/topics/catalog?${params.toString()}`, { signal });
+}
+
+export async function fetchTopicTracks({
+  id = '',
+  query = '',
+  params: browseParams = '',
+  cursor = '',
+  skippedIds = [],
+  refresh = false,
+  signal,
+} = {}) {
+  const qs = new URLSearchParams();
+  if (id) qs.set('id', id);
+  if (query) qs.set('q', query);
+  if (browseParams) qs.set('params', browseParams);
+  if (cursor) qs.set('cursor', cursor);
+  if (skippedIds.length > 0) qs.set('skipped', skippedIds.slice(0, 80).join(','));
+  if (refresh) qs.set('refresh', '1');
+  return requestJson(`/api/topic?${qs.toString()}`, { signal });
+}
+
+export async function fetchPlaylistPage({ id = '', cursor = '', signal } = {}) {
   const params = new URLSearchParams();
   if (id) params.set('id', id);
-  if (query) params.set('q', query);
   if (cursor) params.set('cursor', cursor);
-  if (skippedIds.length > 0) params.set('skipped', skippedIds.slice(0, 40).join(','));
-  return requestJson(`/api/topic?${params.toString()}`, { signal });
+  return requestJson(`/api/playlist?${params.toString()}`, { signal });
+}
+
+export async function fetchYouTubeStatus() {
+  if (isTauriDesktop()) {
+    return invokeTauri('get_youtube_auth_status');
+  }
+  return requestJson('/api/youtube/status');
+}
+
+export async function syncYouTubeData() {
+  return requestJson('/api/youtube/sync', { method: 'POST' });
+}
+
+export async function openYouTubeLoginNative() {
+  return invokeTauri('open_youtube_login');
+}
+
+export async function completeYouTubeLoginNative() {
+  return invokeTauri('complete_youtube_login');
+}
+
+export async function importYouTubeCookiesNative(rawCookies) {
+  return invokeTauri('import_youtube_cookies', { rawCookies });
+}
+
+export async function logoutYouTubeNative() {
+  return invokeTauri('logout_youtube');
 }
 
 export async function fetchMoreHits({ cursor = '', signal } = {}) {

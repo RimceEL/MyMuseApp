@@ -83,6 +83,21 @@ impl AppConfig {
     pub fn ffmpeg_target_path(&self) -> PathBuf {
         self.bin_dir.join(Self::ffmpeg_bin_name())
     }
+
+    pub fn local_data_dir(&self) -> PathBuf {
+        self.bin_dir
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| self.bin_dir.clone())
+    }
+
+    pub fn youtube_session_path(&self) -> PathBuf {
+        self.local_data_dir().join("youtube_session.json")
+    }
+
+    pub fn youtube_webview_dir(&self) -> PathBuf {
+        self.local_data_dir().join("yt-auth-webview")
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]

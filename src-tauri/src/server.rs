@@ -1,11 +1,12 @@
 use crate::cache::TTLCache;
-use crate::config::{is_allowed_artwork_url, ARTWORK_CACHE_TTL};
+use crate::config::{is_allowed_artwork_url, AppConfig, ARTWORK_CACHE_TTL};
 use crate::innertube::{
     is_valid_artist_id, InnertubeClient, SeedArtistInput, SeedTrackInput, TrackHint,
 };
 use crate::mp3::{normalize_bitrate, Mp3Pipeline, Mp3RequestParams};
 use crate::stream::{is_valid_video_id, PrefetchMode, StreamPipeline};
 use crate::updater::SidecarManager;
+use crate::youtube_auth::save_session_to_disk;
 use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -36,6 +37,7 @@ struct CachedArtwork {
 #[derive(Clone)]
 pub struct ServerState {
     pub token: String,
+    pub cfg: Arc<AppConfig>,
     pub sidecars: Arc<SidecarManager>,
     pub innertube: Arc<InnertubeClient>,
     pub stream: Arc<StreamPipeline>,
@@ -57,6 +59,7 @@ pub fn generate_session_token() -> String {
 }
 
 pub async fn start_local_server(
+    cfg: Arc<AppConfig>,
     sidecars: Arc<SidecarManager>,
     innertube: Arc<InnertubeClient>,
     stream: Arc<StreamPipeline>,
@@ -72,6 +75,7 @@ pub async fn start_local_server(
 
     let state = ServerState {
         token: token.clone(),
+        cfg,
         sidecars,
         innertube,
         stream,
@@ -125,9 +129,15 @@ pub async fn start_local_server(
         .route("/api/suggestions", get(suggestions_handler))
         .route("/api/explore", get(explore_handler).post(explore_post_handler))
         .route("/api/recommendations", post(recommendations_handler))
+        .route("/api/recommendations/more", post(recommendations_more_handler))
+        .route("/api/home-sections", get(home_sections_handler))
+        .route("/api/topics/catalog", get(topics_catalog_handler))
         .route("/api/topic", get(topic_handler))
         .route("/api/hits", get(hits_handler))
         .route("/api/artists-for-you", get(artists_for_you_handler))
+        .route("/api/playlist", get(playlist_handler))
+        .route("/api/youtube/status", get(youtube_status_handler))
+        .route("/api/youtube/sync", post(youtube_sync_handler))
         .route("/api/upnext/:video_id", get(upnext_handler))
         .route("/api/lyrics/:video_id", get(lyrics_handler))
         .route("/api/track/:video_id", get(track_info_handler))
@@ -442,6 +452,8 @@ struct ExploreBody {
     likes: Option<Vec<SeedTrackInput>>,
     vibes: Option<Vec<String>>,
     skipped_ids: Option<Vec<String>>,
+    recent_shown_ids: Option<Vec<String>>,
+    refresh: Option<bool>,
     cursor: Option<String>,
 }
 
@@ -460,28 +472,37 @@ async fn explore_post_handler(
     State(state): State<ServerState>,
     Json(body): Json<ExploreBody>,
 ) -> Response {
-    let history: Vec<SeedTrackInput> = body.history.unwrap_or_default().into_iter().take(25).collect();
-    let likes: Vec<SeedTrackInput> = body.likes.unwrap_or_default().into_iter().take(25).collect();
-    let vibes: Vec<String> = body
-        .vibes
-        .unwrap_or_default()
-        .into_iter()
-        .map(|s| s.trim().chars().take(60).collect::<String>())
-        .filter(|s| !s.is_empty())
-        .take(10)
-        .collect();
+    let history: Vec<SeedTrackInput> = body.history.unwrap_or_default().into_iter().take(60).collect();
+    let likes: Vec<SeedTrackInput> = body.likes.unwrap_or_default().into_iter().take(60).collect();
+    let vibes = sanitize_string_list(body.vibes, 60, 24);
     let skipped_ids: Vec<String> = body
         .skipped_ids
         .unwrap_or_default()
         .into_iter()
         .filter(|id| is_valid_video_id(id))
-        .take(50)
+        .take(80)
         .collect();
+    let recent_shown_ids: Vec<String> = body
+        .recent_shown_ids
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|id| is_valid_video_id(id))
+        .take(120)
+        .collect();
+    let refresh = body.refresh.unwrap_or(false);
     let cursor = read_str(body.cursor.as_ref(), 64);
 
     match state
         .innertube
-        .get_personalized_explore(&history, &likes, &vibes, &skipped_ids, &cursor)
+        .get_personalized_explore(
+            &history,
+            &likes,
+            &vibes,
+            &skipped_ids,
+            &recent_shown_ids,
+            refresh,
+            &cursor,
+        )
         .await
     {
         Ok(res) => Json(json!({
@@ -508,6 +529,9 @@ struct RecommendationsBody {
     custom_topics: Option<Vec<String>>,
     hidden_topics: Option<Vec<String>>,
     skipped_ids: Option<Vec<String>>,
+    recent_shown_ids: Option<Vec<String>>,
+    refresh: Option<bool>,
+    limit: Option<usize>,
 }
 
 fn sanitize_string_list(raw: Option<Vec<String>>, max_len: usize, max_items: usize) -> Vec<String> {
@@ -523,24 +547,33 @@ async fn recommendations_handler(
     State(state): State<ServerState>,
     Json(body): Json<RecommendationsBody>,
 ) -> impl IntoResponse {
-    let history: Vec<SeedTrackInput> = body.history.unwrap_or_default().into_iter().take(30).collect();
-    let likes: Vec<SeedTrackInput> = body.likes.unwrap_or_default().into_iter().take(30).collect();
+    let history: Vec<SeedTrackInput> = body.history.unwrap_or_default().into_iter().take(80).collect();
+    let likes: Vec<SeedTrackInput> = body.likes.unwrap_or_default().into_iter().take(80).collect();
     let followed_artists: Vec<SeedArtistInput> = body
         .followed_artists
         .unwrap_or_default()
         .into_iter()
-        .take(25)
+        .take(80)
         .collect();
-    let vibes = sanitize_string_list(body.vibes, 60, 10);
-    let custom_topics = sanitize_string_list(body.custom_topics, 40, 16);
-    let hidden_topics = sanitize_string_list(body.hidden_topics, 40, 32);
+    let vibes = sanitize_string_list(body.vibes, 60, 24);
+    let custom_topics = sanitize_string_list(body.custom_topics, 40, 48);
+    let hidden_topics = sanitize_string_list(body.hidden_topics, 40, 64);
     let skipped_ids: Vec<String> = body
         .skipped_ids
         .unwrap_or_default()
         .into_iter()
         .filter(|id| is_valid_video_id(id))
-        .take(50)
+        .take(80)
         .collect();
+    let recent_shown_ids: Vec<String> = body
+        .recent_shown_ids
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|id| is_valid_video_id(id))
+        .take(120)
+        .collect();
+    let refresh = body.refresh.unwrap_or(false);
+    let limit = body.limit.unwrap_or(18).clamp(8, 30);
 
     let recs = state
         .innertube
@@ -552,44 +585,185 @@ async fn recommendations_handler(
             &custom_topics,
             &hidden_topics,
             &skipped_ids,
-            18,
+            &recent_shown_ids,
+            refresh,
+            limit,
         )
         .await;
     Json(recs)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SmartMoreBody {
+    cursor: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn recommendations_more_handler(
+    State(state): State<ServerState>,
+    Json(body): Json<SmartMoreBody>,
+) -> Response {
+    let cursor = read_str(body.cursor.as_ref(), 64);
+    if cursor.is_empty() {
+        return Json(json!({ "tracks": [], "nextCursor": Value::Null, "hasMore": false }))
+            .into_response();
+    }
+    let limit = body.limit.unwrap_or(12).clamp(4, 24);
+    match state.innertube.continue_smart_recommendations(&cursor, limit).await {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Recommendations load failed: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct HomeSectionsQuery {
+    cursor: Option<String>,
+    refresh: Option<String>,
+}
+
+async fn home_sections_handler(
+    State(state): State<ServerState>,
+    Query(params): Query<HomeSectionsQuery>,
+) -> Response {
+    let cursor = read_str(params.cursor.as_ref(), 64);
+    let refresh = matches!(
+        params.refresh.as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    );
+    match state.innertube.get_home_sections_page(&cursor, refresh).await {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Home sections load failed: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct TopicsCatalogQuery {
+    offset: Option<usize>,
+    exclude: Option<String>,
+    hidden: Option<String>,
+}
+
+async fn topics_catalog_handler(
+    State(state): State<ServerState>,
+    Query(params): Query<TopicsCatalogQuery>,
+) -> impl IntoResponse {
+    let offset = params.offset.unwrap_or(0).min(200);
+    let split_clean = |opt: Option<&String>| -> Vec<String> {
+        opt.map(|s| {
+            s.split(',')
+                .map(|x| x.trim().chars().take(60).collect::<String>())
+                .filter(|x| !x.is_empty())
+                .take(100)
+                .collect()
+        })
+        .unwrap_or_default()
+    };
+    let exclude = split_clean(params.exclude.as_ref());
+    let hidden = split_clean(params.hidden.as_ref());
+    let page = state
+        .innertube
+        .get_topics_catalog_page(offset, &exclude, &hidden)
+        .await;
+    Json(page)
 }
 
 #[derive(Deserialize)]
 struct TopicQuery {
     id: Option<String>,
     q: Option<String>,
+    params: Option<String>,
     cursor: Option<String>,
     skipped: Option<String>,
+    refresh: Option<String>,
 }
 
 async fn topic_handler(
     State(state): State<ServerState>,
     Query(params): Query<TopicQuery>,
 ) -> Response {
-    let id = read_str(params.id.as_ref(), 40);
+    let id = read_str(params.id.as_ref(), 64);
     let query = read_str(params.q.as_ref(), 80);
+    let browse_params = read_str(params.params.as_ref(), 160);
     let cursor = read_str(params.cursor.as_ref(), 64);
-    if id.is_empty() && query.is_empty() && cursor.is_empty() {
+    if id.is_empty() && query.is_empty() && browse_params.is_empty() && cursor.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "Missing topic identifier" })),
         )
             .into_response();
     }
-    let skipped_ids = read_id_list(params.skipped.as_ref(), 50);
+    let skipped_ids = read_id_list(params.skipped.as_ref(), 80);
+    let refresh = matches!(
+        params.refresh.as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    );
     match state
         .innertube
-        .get_topic_tracks(&id, &query, &cursor, &skipped_ids)
+        .get_topic_tracks(&id, &query, &browse_params, &cursor, &skipped_ids, refresh)
         .await
     {
         Ok(page) => Json(page).into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("Topic load failed: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PlaylistQuery {
+    id: Option<String>,
+    cursor: Option<String>,
+}
+
+async fn playlist_handler(
+    State(state): State<ServerState>,
+    Query(params): Query<PlaylistQuery>,
+) -> Response {
+    let id = read_str(params.id.as_ref(), 100);
+    let cursor = read_str(params.cursor.as_ref(), 64);
+    if id.is_empty() && cursor.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Missing playlist ID" })),
+        )
+            .into_response();
+    }
+    match state.innertube.get_playlist_page(&id, &cursor).await {
+        Ok(page) => Json(page).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Playlist load failed: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn youtube_status_handler(State(state): State<ServerState>) -> impl IntoResponse {
+    Json(state.innertube.get_youtube_auth_status().await)
+}
+
+async fn youtube_sync_handler(State(state): State<ServerState>) -> Response {
+    match state.innertube.sync_youtube_library().await {
+        Ok(res) => {
+            if let Some(sess) = state.innertube.get_youtube_auth_session().await {
+                let _ = save_session_to_disk(&state.cfg.youtube_session_path(), &sess);
+            }
+            Json(res).into_response()
+        }
+        Err(err) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": err })),
         )
             .into_response(),
     }

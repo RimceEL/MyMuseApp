@@ -6,17 +6,24 @@ pub mod server;
 pub mod sources;
 pub mod stream;
 pub mod updater;
+pub mod youtube_auth;
 pub mod ytdlp;
 
 use crate::config::{AppConfig, RuntimeBinaries};
 use crate::innertube::InnertubeClient;
 use crate::mp3::{normalize_bitrate, Mp3Pipeline, Mp3RequestParams};
-use crate::server::{start_local_server};
+use crate::server::start_local_server;
 use crate::stream::StreamPipeline;
 use crate::updater::{SidecarManager, StartupProgress, UpdateCheckResult};
+use crate::youtube_auth::{
+    build_session_from_cookies, delete_session_from_disk, is_youtube_or_google_domain,
+    load_session_from_disk, parse_cookie_input, save_session_to_disk, YouTubeAuthStatusDto,
+};
 use crate::ytdlp::YtdlpRunner;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::RwLock;
@@ -169,6 +176,163 @@ async fn open_downloads_folder(state: tauri::State<'_, DesktopState>) -> Result<
     Ok(())
 }
 
+fn collect_webview_youtube_cookies(win: &tauri::WebviewWindow) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for raw_url in [
+        "https://music.youtube.com/",
+        "https://www.youtube.com/",
+        "https://accounts.google.com/",
+    ] {
+        if let Ok(parsed) = url::Url::parse(raw_url) {
+            if let Ok(cookies) = win.cookies_for_url(parsed) {
+                for c in cookies {
+                    map.insert(c.name().to_string(), c.value().to_string());
+                }
+            }
+        }
+    }
+    if let Ok(all) = win.cookies() {
+        for c in all {
+            let domain = c.domain().unwrap_or("");
+            if is_youtube_or_google_domain(domain) {
+                map.entry(c.name().to_string())
+                    .or_insert_with(|| c.value().to_string());
+            }
+        }
+    }
+    map
+}
+
+async fn activate_youtube_session_from_map(
+    app: &AppHandle,
+    state: &DesktopState,
+    cookie_map: HashMap<String, String>,
+) -> Result<YouTubeAuthStatusDto, String> {
+    let mut session = build_session_from_cookies(cookie_map)?;
+    state.innertube.verify_and_fetch_account(&mut session).await?;
+    save_session_to_disk(&state.cfg.youtube_session_path(), &session)?;
+    let dto = session.to_status_dto();
+    state.innertube.set_youtube_auth(Some(session)).await;
+    let _ = app.emit("youtube-auth-changed", &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+async fn get_youtube_auth_status(
+    state: tauri::State<'_, DesktopState>,
+) -> Result<YouTubeAuthStatusDto, String> {
+    Ok(state.innertube.get_youtube_auth_status().await)
+}
+
+#[tauri::command]
+async fn open_youtube_login(
+    app: AppHandle,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<YouTubeAuthStatusDto, String> {
+    if let Some(existing) = app.get_webview_window("yt-login") {
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(state.innertube.get_youtube_auth_status().await);
+    }
+
+    let login_url = url::Url::parse(
+        "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26next%3Dhttps%253A%252F%252Fmusic.youtube.com%252F",
+    )
+    .map_err(|e| format!("Invalid login URL: {e}"))?;
+
+    let app_handle = app.clone();
+    let finishing = Arc::new(AtomicBool::new(false));
+    let data_dir = state.cfg.youtube_webview_dir();
+
+    let win = tauri::WebviewWindowBuilder::new(
+        &app,
+        "yt-login",
+        tauri::WebviewUrl::External(login_url),
+    )
+    .title("Sign in to YouTube Music — MyMuse")
+    .inner_size(500.0, 720.0)
+    .center()
+    .data_directory(data_dir)
+    .on_page_load(move |webview_win, payload| {
+        if payload.event() != tauri::webview::PageLoadEvent::Finished {
+            return;
+        }
+        let host = payload.url().host_str().unwrap_or("").to_ascii_lowercase();
+        let on_youtube_music = host == "music.youtube.com" || host == "www.youtube.com";
+        if !on_youtube_music {
+            return;
+        }
+        if finishing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let app_clone = app_handle.clone();
+        let win_clone = webview_win.clone();
+        let finishing_clone = finishing.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+            let map = collect_webview_youtube_cookies(&win_clone);
+            let desktop = app_clone.state::<DesktopState>();
+            match activate_youtube_session_from_map(&app_clone, desktop.inner(), map).await {
+                Ok(_) => {
+                    let _ = win_clone.close();
+                }
+                Err(_) => {
+                    finishing_clone.store(false, Ordering::SeqCst);
+                }
+            }
+        });
+    })
+    .build()
+    .map_err(|e| format!("Could not open YouTube sign-in window: {e}"))?;
+
+    let _ = win.set_focus();
+    Ok(state.innertube.get_youtube_auth_status().await)
+}
+
+#[tauri::command]
+async fn complete_youtube_login(
+    app: AppHandle,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<YouTubeAuthStatusDto, String> {
+    let win = app
+        .get_webview_window("yt-login")
+        .ok_or_else(|| "Sign-in window is not open. Please click Sign in first.".to_string())?;
+    let map = collect_webview_youtube_cookies(&win);
+    let dto = activate_youtube_session_from_map(&app, state.inner(), map).await?;
+    let _ = win.close();
+    Ok(dto)
+}
+
+#[tauri::command]
+async fn import_youtube_cookies(
+    app: AppHandle,
+    state: tauri::State<'_, DesktopState>,
+    raw_cookies: String,
+) -> Result<YouTubeAuthStatusDto, String> {
+    let map = parse_cookie_input(&raw_cookies);
+    if map.is_empty() {
+        return Err("No valid YouTube cookies found in pasted text.".to_string());
+    }
+    activate_youtube_session_from_map(&app, state.inner(), map).await
+}
+
+#[tauri::command]
+async fn logout_youtube(
+    app: AppHandle,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<YouTubeAuthStatusDto, String> {
+    state.innertube.set_youtube_auth(None).await;
+    delete_session_from_disk(&state.cfg.youtube_session_path());
+    if let Some(win) = app.get_webview_window("yt-login") {
+        let _ = win.clear_all_browsing_data();
+        let _ = win.close();
+    }
+    let _ = std::fs::remove_dir_all(state.cfg.youtube_webview_dir());
+    let dto = YouTubeAuthStatusDto::default();
+    let _ = app.emit("youtube-auth-changed", &dto);
+    Ok(dto)
+}
+
 fn emit_progress(
     app: &AppHandle,
     status_lock: &StdRwLock<StartupProgress>,
@@ -224,6 +388,9 @@ pub fn run() {
             let cfg = Arc::new(resolve_app_config(&handle));
             let sidecars = Arc::new(SidecarManager::new(cfg.clone()));
             let innertube = Arc::new(InnertubeClient::new());
+            if let Some(saved_yt) = load_session_from_disk(&cfg.youtube_session_path()) {
+                tauri::async_runtime::block_on(innertube.set_youtube_auth(Some(saved_yt)));
+            }
             let ytdlp = Arc::new(YtdlpRunner::new(
                 sidecars.clone(),
                 cfg.ytdlp_cache_dir.clone(),
@@ -238,6 +405,7 @@ pub fn run() {
             let startup_status = Arc::new(StdRwLock::new(StartupProgress::initial()));
             let server_config = Arc::new(RwLock::new(None));
 
+            let state_cfg_for_server = cfg.clone();
             let state = DesktopState {
                 cfg,
                 sidecars: sidecars.clone(),
@@ -301,7 +469,13 @@ pub fn run() {
                 );
 
                 // 2. Open internal Axum HTTP Range host on 127.0.0.1:0 with per-session auth token
-                match start_local_server(sidecars.clone(), innertube.clone(), stream.clone(), mp3)
+                match start_local_server(
+                    state_cfg_for_server,
+                    sidecars.clone(),
+                    innertube.clone(),
+                    stream.clone(),
+                    mp3,
+                )
                     .await
                 {
                     Ok(started) => {
@@ -382,6 +556,11 @@ pub fn run() {
             save_mp3_to_downloads,
             save_text_file,
             open_downloads_folder,
+            get_youtube_auth_status,
+            open_youtube_login,
+            complete_youtube_login,
+            import_youtube_cookies,
+            logout_youtube,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MyMuse desktop application");

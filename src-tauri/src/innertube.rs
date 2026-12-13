@@ -3,9 +3,13 @@ use crate::config::{
     ARTIST_CACHE_TTL, CHARTS_CACHE_TTL, EXPLORE_CACHE_TTL, HOME_FEED_CACHE_TTL, LYRICS_CACHE_TTL,
     SEARCH_CACHE_TTL, SESSION_CACHE_TTL, SUGGESTIONS_CACHE_TTL, TOPIC_CACHE_TTL, UPNEXT_CACHE_TTL,
 };
+use crate::youtube_auth::{
+    build_sapisidhash_header, now_ms, now_secs, YouTubeAuthSession, YouTubeAuthStatusDto,
+};
 use crate::ytdlp::{AudioFormatInfo, ExtractedMedia};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rand::distributions::Alphanumeric;
+use rand::seq::SliceRandom;
 use rand::Rng;
 use regex::Regex;
 use reqwest::Client;
@@ -135,6 +139,8 @@ pub struct HomeSection {
     pub title: String,
     pub tracks: Vec<Track>,
     pub playlists: Vec<PlaylistSummary>,
+    #[serde(default)]
+    pub albums: Vec<AlbumSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +158,8 @@ pub struct TopicShelf {
     pub id: String,
     pub label: String,
     pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<String>,
     pub tracks: Vec<Track>,
     pub next_cursor: Option<String>,
     pub has_more: bool,
@@ -178,14 +186,70 @@ pub struct ArtistPageResult {
 #[serde(rename_all = "camelCase")]
 pub struct RecommendationsResult {
     pub for_you: Vec<Track>,
+    pub for_you_cursor: Option<String>,
+    pub for_you_has_more: bool,
     pub home_sections: Vec<HomeSection>,
+    pub home_sections_cursor: Option<String>,
+    pub home_sections_has_more: bool,
     pub todays_hits: Vec<Track>,
     pub todays_hits_cursor: Option<String>,
     pub todays_hits_has_more: bool,
     pub topics: Vec<TopicShelf>,
+    pub topics_has_more: bool,
     pub artists_for_you: Vec<ArtistCard>,
     pub artists_cursor: Option<String>,
     pub artists_has_more: bool,
+    pub youtube_signed_in: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartRecsMoreResult {
+    pub tracks: Vec<Track>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeSectionsPageResult {
+    pub sections: Vec<HomeSection>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicsCatalogPageResult {
+    pub topics: Vec<TopicShelf>,
+    pub next_offset: usize,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistPageResult {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub thumbnail: String,
+    pub tracks: Vec<Track>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YouTubeSyncResult {
+    pub account: YouTubeAuthStatusDto,
+    pub likes: Vec<Track>,
+    pub history: Vec<Track>,
+    pub followed_artists: Vec<ArtistCard>,
+    pub saved_albums: Vec<AlbumSummary>,
+    pub playlists: Vec<PlaylistSummary>,
+    pub home_sections: Vec<HomeSection>,
+    pub home_sections_cursor: Option<String>,
+    pub home_sections_has_more: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -375,6 +439,8 @@ struct ArtistCandidate {
 struct TopicSession {
     topic_id: String,
     search_query: String,
+    #[allow(dead_code)]
+    browse_params: Option<String>,
     search_cursor: Option<String>,
     buffered: Vec<Track>,
     seen_ids: HashSet<String>,
@@ -397,6 +463,40 @@ struct ArtistRecsSession {
     seen_names: HashSet<String>,
 }
 
+#[derive(Debug, Clone)]
+struct SmartRecsSession {
+    buffered: Vec<Track>,
+    remaining_seeds: VecDeque<String>,
+    artist_queries: VecDeque<String>,
+    artist_score: HashMap<String, f64>,
+    seen_ids: HashSet<String>,
+    skipped_ids: HashSet<String>,
+    page: u8,
+}
+
+#[derive(Debug, Clone)]
+struct CachedHomeFeed {
+    sections: Vec<HomeSection>,
+    continuation: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct HomeSectionsSession {
+    continuation: String,
+    page: u8,
+}
+
+#[derive(Debug, Clone)]
+struct PlaylistSession {
+    id: String,
+    title: String,
+    subtitle: String,
+    thumbnail: String,
+    continuation: Option<String>,
+    seen_ids: HashSet<String>,
+    page: u8,
+}
+
 struct ArtistSeedContext<'a> {
     history: &'a [SeedTrackInput],
     likes: &'a [SeedTrackInput],
@@ -407,6 +507,7 @@ struct ArtistSeedContext<'a> {
 pub struct InnertubeClient {
     http: Client,
     session: RwLock<SessionConfig>,
+    auth_session: RwLock<Option<YouTubeAuthSession>>,
     search_cache: TTLCache<CachedSearch>,
     search_session_cache: TTLCache<SearchSession>,
     suggestions_cache: TTLCache<Vec<String>>,
@@ -415,13 +516,17 @@ pub struct InnertubeClient {
     lyrics_cache: TTLCache<Option<LyricsResult>>,
     explore_cache: TTLCache<Vec<Track>>,
     explore_session_cache: TTLCache<ExploreSession>,
-    home_feed_cache: TTLCache<Vec<HomeSection>>,
+    home_feed_cache: TTLCache<CachedHomeFeed>,
+    home_sections_session_cache: TTLCache<HomeSectionsSession>,
     charts_cache: TTLCache<ChartsSnapshot>,
     topic_cache: TTLCache<(Vec<Track>, Option<String>)>,
     topic_session_cache: TTLCache<TopicSession>,
+    moods_cache: TTLCache<Vec<TopicShelf>>,
     hits_session_cache: TTLCache<HitsSession>,
     artist_recs_session_cache: TTLCache<ArtistRecsSession>,
+    smart_recs_session_cache: TTLCache<SmartRecsSession>,
     playlist_tracks_cache: TTLCache<Vec<Track>>,
+    playlist_session_cache: TTLCache<PlaylistSession>,
     artist_cache: TTLCache<CachedArtist>,
     artist_summary_cache: TTLCache<ArtistCard>,
     artist_session_cache: TTLCache<ArtistSession>,
@@ -436,7 +541,7 @@ pub struct InnertubeClient {
     inflight_search: StdMutex<HashMap<String, broadcast::Sender<Result<SearchResult, String>>>>,
     inflight_upnext: InflightTrackMap,
     inflight_explore: StdMutex<Option<broadcast::Sender<Result<Vec<Track>, String>>>>,
-    inflight_home: StdMutex<Option<broadcast::Sender<Result<Vec<HomeSection>, String>>>>,
+    inflight_home: StdMutex<Option<broadcast::Sender<Result<CachedHomeFeed, String>>>>,
     inflight_charts: StdMutex<Option<broadcast::Sender<Result<ChartsSnapshot, String>>>>,
     inflight_topic: StdMutex<HashMap<String, broadcast::Sender<Result<(Vec<Track>, Option<String>), String>>>>,
 }
@@ -461,6 +566,7 @@ impl InnertubeClient {
         Self {
             http,
             session: RwLock::new(initial_session),
+            auth_session: RwLock::new(None),
             search_cache: TTLCache::new(200, SEARCH_CACHE_TTL),
             search_session_cache: TTLCache::new(80, SESSION_CACHE_TTL),
             suggestions_cache: TTLCache::new(300, SUGGESTIONS_CACHE_TTL),
@@ -470,12 +576,16 @@ impl InnertubeClient {
             explore_cache: TTLCache::new(10, EXPLORE_CACHE_TTL),
             explore_session_cache: TTLCache::new(40, SESSION_CACHE_TTL),
             home_feed_cache: TTLCache::new(5, HOME_FEED_CACHE_TTL),
+            home_sections_session_cache: TTLCache::new(24, SESSION_CACHE_TTL),
             charts_cache: TTLCache::new(4, CHARTS_CACHE_TTL),
-            topic_cache: TTLCache::new(32, TOPIC_CACHE_TTL),
+            topic_cache: TTLCache::new(48, TOPIC_CACHE_TTL),
             topic_session_cache: TTLCache::new(60, SESSION_CACHE_TTL),
+            moods_cache: TTLCache::new(4, EXPLORE_CACHE_TTL),
             hits_session_cache: TTLCache::new(20, SESSION_CACHE_TTL),
             artist_recs_session_cache: TTLCache::new(20, SESSION_CACHE_TTL),
-            playlist_tracks_cache: TTLCache::new(16, CHARTS_CACHE_TTL),
+            smart_recs_session_cache: TTLCache::new(24, SESSION_CACHE_TTL),
+            playlist_tracks_cache: TTLCache::new(24, CHARTS_CACHE_TTL),
+            playlist_session_cache: TTLCache::new(40, SESSION_CACHE_TTL),
             artist_cache: TTLCache::new(100, ARTIST_CACHE_TTL),
             artist_summary_cache: TTLCache::new(160, Duration::from_secs(60 * 60)),
             artist_session_cache: TTLCache::new(60, SESSION_CACHE_TTL),
@@ -580,12 +690,16 @@ impl InnertubeClient {
         self.explore_cache.clear();
         self.explore_session_cache.clear();
         self.home_feed_cache.clear();
+        self.home_sections_session_cache.clear();
         self.charts_cache.clear();
         self.topic_cache.clear();
         self.topic_session_cache.clear();
+        self.moods_cache.clear();
         self.hits_session_cache.clear();
         self.artist_recs_session_cache.clear();
+        self.smart_recs_session_cache.clear();
         self.playlist_tracks_cache.clear();
+        self.playlist_session_cache.clear();
         self.artist_cache.clear();
         self.artist_summary_cache.clear();
         self.artist_session_cache.clear();
@@ -596,12 +710,112 @@ impl InnertubeClient {
         self.android_health.record_success();
     }
 
-    async fn post_innertube(
+    pub fn clear_personalized_caches(&self) {
+        self.upnext_cache.clear();
+        self.related_cache.clear();
+        self.explore_cache.clear();
+        self.explore_session_cache.clear();
+        self.home_feed_cache.clear();
+        self.home_sections_session_cache.clear();
+        self.charts_cache.clear();
+        self.topic_cache.clear();
+        self.topic_session_cache.clear();
+        self.moods_cache.clear();
+        self.hits_session_cache.clear();
+        self.artist_recs_session_cache.clear();
+        self.smart_recs_session_cache.clear();
+        self.playlist_tracks_cache.clear();
+        self.playlist_session_cache.clear();
+    }
+
+    pub async fn set_youtube_auth(&self, session: Option<YouTubeAuthSession>) {
+        *self.auth_session.write().await = session;
+        self.clear_personalized_caches();
+    }
+
+    pub async fn get_youtube_auth_session(&self) -> Option<YouTubeAuthSession> {
+        self.auth_session.read().await.clone()
+    }
+
+    pub async fn get_youtube_auth_status(&self) -> YouTubeAuthStatusDto {
+        self.auth_session
+            .read()
+            .await
+            .as_ref()
+            .map(YouTubeAuthSession::to_status_dto)
+            .unwrap_or_default()
+    }
+
+    pub async fn verify_and_fetch_account(
+        &self,
+        session: &mut YouTubeAuthSession,
+    ) -> Result<(), String> {
+        let res = self
+            .post_innertube_raw_with_auth(true, "/account/account_menu", json!({}), Some(session))
+            .await?;
+        let json: Value = res
+            .json()
+            .await
+            .map_err(|e| format!("Invalid account menu JSON: {e}"))?;
+
+        let hdr = find_first_key(&json, "activeAccountHeaderRenderer").ok_or_else(|| {
+            "YouTube account session is not signed in or has expired.".to_string()
+        })?;
+
+        let name = extract_text(hdr.get("accountName"));
+        let handle = {
+            let h = extract_text(hdr.get("channelHandle"));
+            if !h.is_empty() {
+                h
+            } else {
+                extract_text(hdr.get("email"))
+            }
+        };
+        let avatar = hdr
+            .pointer("/accountPhoto/thumbnails")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .filter_map(|t| {
+                        let u = t.get("url").and_then(|v| v.as_str())?;
+                        let w = t.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
+                        Some((w, u.to_string()))
+                    })
+                    .max_by_key(|(w, _)| *w)
+                    .map(|(_, u)| upgrade_thumbnail_url(&u, 226))
+            })
+            .unwrap_or_default();
+
+        if !name.is_empty() {
+            session.account_name = name;
+        }
+        if !handle.is_empty() {
+            session.account_handle = handle;
+        }
+        if !avatar.is_empty() {
+            session.account_avatar = avatar;
+        }
+        Ok(())
+    }
+
+    async fn post_innertube_raw(
+        &self,
+        use_ytmusic: bool,
+        endpoint: &str,
+        payload: Value,
+    ) -> Result<reqwest::Response, String> {
+        let auth = self.auth_session.read().await.clone();
+        self.post_innertube_raw_with_auth(use_ytmusic, endpoint, payload, auth.as_ref())
+            .await
+    }
+
+    async fn post_innertube_raw_with_auth(
         &self,
         use_ytmusic: bool,
         endpoint: &str,
         mut payload: Value,
-    ) -> Result<Value, String> {
+        auth_opt: Option<&YouTubeAuthSession>,
+    ) -> Result<reqwest::Response, String> {
         let sess = self.session.read().await.clone();
         let (base_url, origin, client_name, client_version, client_id) = if use_ytmusic {
             (
@@ -651,7 +865,7 @@ impl InnertubeClient {
             obj.insert("context".to_string(), context);
         }
 
-        let res = self
+        let mut req = self
             .http
             .post(&url)
             .header("Accept", "*/*")
@@ -662,7 +876,19 @@ impl InnertubeClient {
             .header("X-Origin", origin)
             .header("X-Goog-Visitor-Id", &sess.visitor_data)
             .header("X-Youtube-Client-Name", client_id)
-            .header("X-Youtube-Client-Version", &client_version)
+            .header("X-Youtube-Client-Version", &client_version);
+
+        if let Some(auth) = auth_opt {
+            if !auth.cookie_header.is_empty() && !auth.sapisid.is_empty() {
+                let sapisidhash = build_sapisidhash_header(auth, origin, now_secs());
+                req = req
+                    .header("Cookie", &auth.cookie_header)
+                    .header("Authorization", sapisidhash)
+                    .header("X-Goog-AuthUser", &auth.authuser);
+            }
+        }
+
+        let res = req
             .json(&payload)
             .send()
             .await
@@ -673,8 +899,29 @@ impl InnertubeClient {
             let body = res.text().await.unwrap_or_default();
             return Err(format!("Innertube HTTP {status}: {}", &body[..body.len().min(200)]));
         }
+        Ok(res)
+    }
 
+    async fn post_innertube(
+        &self,
+        use_ytmusic: bool,
+        endpoint: &str,
+        payload: Value,
+    ) -> Result<Value, String> {
+        let res = self.post_innertube_raw(use_ytmusic, endpoint, payload).await?;
         res.json::<Value>()
+            .await
+            .map_err(|e| format!("Invalid Innertube JSON: {e}"))
+    }
+
+    async fn post_innertube_typed<T: serde::de::DeserializeOwned>(
+        &self,
+        use_ytmusic: bool,
+        endpoint: &str,
+        payload: Value,
+    ) -> Result<T, String> {
+        let res = self.post_innertube_raw(use_ytmusic, endpoint, payload).await?;
+        res.json::<T>()
             .await
             .map_err(|e| format!("Invalid Innertube JSON: {e}"))
     }
@@ -1810,8 +2057,10 @@ impl InnertubeClient {
         Ok(collected)
     }
 
-    pub async fn get_home_feed_sections(&self) -> Result<Vec<HomeSection>, String> {
-        if let Some(cached) = self.home_feed_cache.get("home") {
+    async fn get_home_feed_cached_or_fetch(&self, force_refresh: bool) -> Result<CachedHomeFeed, String> {
+        if force_refresh {
+            self.home_feed_cache.delete("home");
+        } else if let Some(cached) = self.home_feed_cache.get("home") {
             return Ok(cached);
         }
 
@@ -1844,62 +2093,102 @@ impl InnertubeClient {
         res
     }
 
-    async fn fetch_home_feed_uncached(&self) -> Result<Vec<HomeSection>, String> {
+    pub async fn get_home_feed_sections(&self) -> Result<Vec<HomeSection>, String> {
+        Ok(self.get_home_feed_cached_or_fetch(false).await?.sections)
+    }
+
+    async fn fetch_home_feed_uncached(&self) -> Result<CachedHomeFeed, String> {
         let json = self
             .post_innertube(true, "/browse", json!({ "browseId": "FEmusic_home" }))
             .await?;
 
-        let mut sections = Vec::new();
-        if let Some(sec_list) = json
-            .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
-            .and_then(|v| v.as_array())
-        {
-            for sec in sec_list {
-                let Some(carousel) = sec.get("musicCarouselShelfRenderer") else {
-                    continue;
-                };
-                let title = extract_text(
-                    carousel.pointer("/header/musicCarouselShelfBasicHeaderRenderer/title"),
-                );
-                let mut tracks = Vec::new();
-                let mut playlists = Vec::new();
-                let mut seen_t = HashSet::new();
-                let mut seen_p = HashSet::new();
+        let section_list = json
+            .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer");
+        let sec_arr = section_list
+            .and_then(|sl| sl.get("contents"))
+            .and_then(|v| v.as_array());
+        let sections = parse_home_sections_array(sec_arr);
+        let continuation = section_list.and_then(extract_continuation_token);
 
-                if let Some(items) = carousel.get("contents").and_then(|v| v.as_array()) {
-                    for item in items {
-                        if let Some(track) = normalize_track(item, "song") {
-                            if seen_t.insert(track.id.clone()) {
-                                tracks.push(track);
-                            }
-                            continue;
-                        }
-                        if let Some(pl) = normalize_playlist_item(item) {
-                            if seen_p.insert(pl.id.clone()) {
-                                playlists.push(pl);
-                            }
-                        }
-                    }
-                }
+        let result = CachedHomeFeed {
+            sections,
+            continuation,
+        };
+        if !result.sections.is_empty() {
+            self.home_feed_cache.set("home".to_string(), result.clone());
+        }
+        Ok(result)
+    }
 
-                if !tracks.is_empty() || !playlists.is_empty() {
-                    sections.push(HomeSection {
-                        title: if title.is_empty() {
-                            "Recommended for You".to_string()
-                        } else {
-                            title
-                        },
-                        tracks,
-                        playlists,
-                    });
-                }
+    pub async fn get_home_sections_page(
+        &self,
+        cursor: &str,
+        force_refresh: bool,
+    ) -> Result<HomeSectionsPageResult, String> {
+        if !cursor.is_empty() {
+            let Some(mut sess) = self.home_sections_session_cache.get(cursor) else {
+                return Ok(HomeSectionsPageResult {
+                    sections: vec![],
+                    next_cursor: None,
+                    has_more: false,
+                });
+            };
+            if sess.page >= 8 {
+                return Ok(HomeSectionsPageResult {
+                    sections: vec![],
+                    next_cursor: None,
+                    has_more: false,
+                });
             }
+            sess.page += 1;
+            let json = self
+                .post_innertube(true, "/browse", json!({ "continuation": sess.continuation }))
+                .await?;
+            let sl_cont = json.pointer("/continuationContents/sectionListContinuation");
+            let sec_arr = sl_cont
+                .and_then(|sl| sl.get("contents"))
+                .and_then(|v| v.as_array());
+            let sections = parse_home_sections_array(sec_arr);
+            let next_cont = sl_cont.and_then(extract_continuation_token);
+            let has_more = next_cont.is_some() && !sections.is_empty() && sess.page < 8;
+            let next_cursor = if let (true, Some(tok)) = (has_more, next_cont) {
+                let cur = create_cursor_id("hs");
+                self.home_sections_session_cache.set(
+                    cur.clone(),
+                    HomeSectionsSession {
+                        continuation: tok,
+                        page: sess.page,
+                    },
+                );
+                Some(cur)
+            } else {
+                None
+            };
+            return Ok(HomeSectionsPageResult {
+                sections,
+                next_cursor,
+                has_more,
+            });
         }
 
-        if !sections.is_empty() {
-            self.home_feed_cache.set("home".to_string(), sections.clone());
-        }
-        Ok(sections)
+        let feed = self.get_home_feed_cached_or_fetch(force_refresh).await?;
+        let next_cursor = feed.continuation.map(|tok| {
+            let cur = create_cursor_id("hs");
+            self.home_sections_session_cache.set(
+                cur.clone(),
+                HomeSectionsSession {
+                    continuation: tok,
+                    page: 1,
+                },
+            );
+            cur
+        });
+        let has_more = next_cursor.is_some();
+        Ok(HomeSectionsPageResult {
+            sections: feed.sections,
+            next_cursor,
+            has_more,
+        })
     }
 
     async fn get_playlist_tracks(&self, playlist_id: &str, limit: usize) -> Vec<Track> {
@@ -1912,7 +2201,9 @@ impl InnertubeClient {
             return cached.into_iter().take(limit).collect();
         }
 
-        let browse_id = if clean.starts_with("VL") {
+        let browse_id = if clean == "LM" || clean == "VLLM" {
+            "FEmusic_liked_videos".to_string()
+        } else if clean.starts_with("VL") || clean.starts_with("FE") {
             clean.to_string()
         } else {
             format!("VL{clean}")
@@ -1951,8 +2242,652 @@ impl InnertubeClient {
         tracks.into_iter().take(limit).collect()
     }
 
-    async fn get_charts_snapshot(&self) -> ChartsSnapshot {
-        if let Some(cached) = self.charts_cache.get("charts") {
+    /// Lazy-loads paginated tracks for any YouTube / YouTube Music playlist ID or continuation cursor.
+    pub async fn get_playlist_page(
+        &self,
+        playlist_id: &str,
+        cursor: &str,
+    ) -> Result<PlaylistPageResult, String> {
+        if !cursor.is_empty() {
+            let Some(mut session) = self.playlist_session_cache.get(cursor) else {
+                return Ok(PlaylistPageResult {
+                    id: playlist_id.to_string(),
+                    title: String::new(),
+                    subtitle: String::new(),
+                    thumbnail: String::new(),
+                    tracks: vec![],
+                    next_cursor: None,
+                    has_more: false,
+                });
+            };
+            if session.page >= 16 {
+                return Ok(PlaylistPageResult {
+                    id: session.id,
+                    title: session.title,
+                    subtitle: session.subtitle,
+                    thumbnail: session.thumbnail,
+                    tracks: vec![],
+                    next_cursor: None,
+                    has_more: false,
+                });
+            }
+            let Some(tok) = session.continuation.take() else {
+                return Ok(PlaylistPageResult {
+                    id: session.id,
+                    title: session.title,
+                    subtitle: session.subtitle,
+                    thumbnail: session.thumbnail,
+                    tracks: vec![],
+                    next_cursor: None,
+                    has_more: false,
+                });
+            };
+            session.page += 1;
+            let res = self
+                .post_innertube(true, "/browse", json!({ "continuation": tok }))
+                .await?;
+            let shelf = res
+                .pointer("/continuationContents/musicPlaylistShelfContinuation")
+                .or_else(|| res.pointer("/continuationContents/musicShelfContinuation"))
+                .or_else(|| find_first_key(&res, "musicPlaylistShelfContinuation"))
+                .or_else(|| find_first_key(&res, "musicShelfContinuation"));
+            let mut tracks = Vec::new();
+            if let Some(items) = shelf.and_then(|s| s.get("contents")).and_then(|v| v.as_array()) {
+                for item in items {
+                    if let Some(t) = normalize_track(item, "song") {
+                        if session.seen_ids.insert(t.id.clone()) {
+                            tracks.push(t);
+                        }
+                    }
+                }
+            }
+            let next_cont = shelf
+                .and_then(extract_continuation_token)
+                .or_else(|| find_nested_continuation(&res));
+            let has_more = next_cont.is_some() && !tracks.is_empty() && session.page < 16;
+            let next_cursor = if has_more {
+                session.continuation = next_cont;
+                let cur = create_cursor_id("pl");
+                self.playlist_session_cache.set(cur.clone(), session.clone());
+                Some(cur)
+            } else {
+                None
+            };
+            return Ok(PlaylistPageResult {
+                id: session.id,
+                title: session.title,
+                subtitle: session.subtitle,
+                thumbnail: session.thumbnail,
+                tracks,
+                next_cursor,
+                has_more,
+            });
+        }
+
+        let clean = playlist_id.trim();
+        if clean.is_empty() {
+            return Err("Missing playlist ID".to_string());
+        }
+        let browse_id = if clean == "LM" || clean == "VLLM" {
+            "FEmusic_liked_videos".to_string()
+        } else if clean.starts_with("VL") || clean.starts_with("FE") {
+            clean.to_string()
+        } else {
+            format!("VL{clean}")
+        };
+        let page = self
+            .post_innertube(true, "/browse", json!({ "browseId": browse_id }))
+            .await?;
+
+        let hdr = page
+            .pointer("/header/musicDetailHeaderRenderer")
+            .or_else(|| page.pointer("/header/musicResponsiveHeaderRenderer"))
+            .or_else(|| find_first_key(&page, "musicResponsiveHeaderRenderer"))
+            .or_else(|| find_first_key(&page, "musicDetailHeaderRenderer"));
+        let title = hdr
+            .map(|h| extract_text(h.get("title")))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Playlist".to_string());
+        let subtitle = hdr
+            .map(|h| {
+                let s = extract_text(h.get("subtitle"));
+                if !s.is_empty() {
+                    s
+                } else {
+                    extract_text(h.get("straplineTextOne"))
+                }
+            })
+            .unwrap_or_default();
+        let mut thumbnail = hdr
+            .map(|h| {
+                let (t1, t2) = extract_thumbnails(h, "");
+                if t2.is_empty() { t1 } else { t2 }
+            })
+            .unwrap_or_default();
+
+        let shelf = page
+            .pointer("/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/contents/0/musicPlaylistShelfRenderer")
+            .or_else(|| page.pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicPlaylistShelfRenderer"))
+            .or_else(|| find_first_key(&page, "musicPlaylistShelfRenderer"))
+            .or_else(|| find_first_key(&page, "musicShelfRenderer"));
+
+        let mut tracks = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(items) = shelf.and_then(|s| s.get("contents")).and_then(|v| v.as_array()) {
+            for item in items {
+                if let Some(t) = normalize_track(item, "song") {
+                    if seen.insert(t.id.clone()) {
+                        tracks.push(t);
+                    }
+                }
+            }
+        }
+        if thumbnail.is_empty() {
+            if let Some(first) = tracks.first() {
+                thumbnail = if first.high_res_thumbnail.is_empty() {
+                    first.thumbnail.clone()
+                } else {
+                    first.high_res_thumbnail.clone()
+                };
+            }
+        }
+
+        let cont = shelf
+            .and_then(extract_continuation_token)
+            .or_else(|| find_nested_continuation(&page));
+        let has_more = cont.is_some() && !tracks.is_empty();
+        let next_cursor = if let (true, Some(tok)) = (has_more, cont) {
+            let cur = create_cursor_id("pl");
+            self.playlist_session_cache.set(
+                cur.clone(),
+                PlaylistSession {
+                    id: clean.to_string(),
+                    title: title.clone(),
+                    subtitle: subtitle.clone(),
+                    thumbnail: thumbnail.clone(),
+                    continuation: Some(tok),
+                    seen_ids: seen,
+                    page: 1,
+                },
+            );
+            Some(cur)
+        } else {
+            None
+        };
+
+        Ok(PlaylistPageResult {
+            id: clean.to_string(),
+            title,
+            subtitle,
+            thumbnail,
+            tracks,
+            next_cursor,
+            has_more,
+        })
+    }
+
+    pub async fn sync_youtube_library(&self) -> Result<YouTubeSyncResult, String> {
+        let mut auth = self
+            .auth_session
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| "Not signed in to a YouTube account.".to_string())?;
+
+        self.verify_and_fetch_account(&mut auth).await?;
+        self.clear_personalized_caches();
+
+        let likes_fut = self.fetch_youtube_liked_tracks();
+        let history_fut = self.fetch_youtube_history_tracks();
+        let playlists_fut = self.fetch_youtube_library_playlists();
+        let artists_fut = self.fetch_youtube_library_artists();
+        let albums_fut = self.fetch_youtube_library_albums();
+        let home_fut = self.get_home_sections_page("", true);
+
+        let (likes, history, playlists, followed_artists, saved_albums, home_res) = tokio::join!(
+            likes_fut,
+            history_fut,
+            playlists_fut,
+            artists_fut,
+            albums_fut,
+            home_fut
+        );
+
+        auth.last_synced_at_ms = now_ms();
+        *self.auth_session.write().await = Some(auth.clone());
+
+        let home_page = home_res.unwrap_or(HomeSectionsPageResult {
+            sections: vec![],
+            next_cursor: None,
+            has_more: false,
+        });
+
+        Ok(YouTubeSyncResult {
+            account: auth.to_status_dto(),
+            likes,
+            history,
+            followed_artists,
+            saved_albums,
+            playlists,
+            home_sections: home_page.sections,
+            home_sections_cursor: home_page.next_cursor,
+            home_sections_has_more: home_page.has_more,
+        })
+    }
+
+    async fn fetch_youtube_liked_tracks(&self) -> Vec<Track> {
+        let Ok(page) = self
+            .post_innertube(true, "/browse", json!({ "browseId": "FEmusic_liked_videos" }))
+            .await
+        else {
+            return vec![];
+        };
+
+        let shelf = page
+            .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicPlaylistShelfRenderer")
+            .or_else(|| find_first_key(&page, "musicPlaylistShelfRenderer"))
+            .or_else(|| find_first_key(&page, "musicShelfRenderer"));
+
+        let mut tracks = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(items) = shelf.and_then(|s| s.get("contents")).and_then(|v| v.as_array()) {
+            for item in items {
+                if let Some(t) = normalize_track(item, "song") {
+                    if seen.insert(t.id.clone()) {
+                        tracks.push(t);
+                    }
+                }
+            }
+        }
+
+        let mut cont = shelf
+            .and_then(extract_continuation_token)
+            .or_else(|| find_nested_continuation(&page));
+        for _ in 0..2 {
+            if tracks.len() >= 120 {
+                break;
+            }
+            let Some(tok) = cont.take() else {
+                break;
+            };
+            let Ok(next_page) = self
+                .post_innertube(true, "/browse", json!({ "continuation": tok }))
+                .await
+            else {
+                break;
+            };
+            let next_shelf = next_page
+                .pointer("/continuationContents/musicPlaylistShelfContinuation")
+                .or_else(|| next_page.pointer("/continuationContents/musicShelfContinuation"))
+                .or_else(|| find_first_key(&next_page, "musicPlaylistShelfContinuation"));
+            if let Some(items) = next_shelf.and_then(|s| s.get("contents")).and_then(|v| v.as_array()) {
+                for item in items {
+                    if let Some(t) = normalize_track(item, "song") {
+                        if seen.insert(t.id.clone()) {
+                            tracks.push(t);
+                        }
+                    }
+                }
+            }
+            cont = next_shelf
+                .and_then(extract_continuation_token)
+                .or_else(|| find_nested_continuation(&next_page));
+        }
+
+        tracks.truncate(120);
+        tracks
+    }
+
+    async fn fetch_youtube_history_tracks(&self) -> Vec<Track> {
+        let Ok(page) = self
+            .post_innertube(true, "/browse", json!({ "browseId": "FEmusic_history" }))
+            .await
+        else {
+            return vec![];
+        };
+
+        let mut tracks = Vec::new();
+        let mut seen = HashSet::new();
+        let sections = page
+            .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        for sec in sections {
+            let shelf = sec
+                .get("musicShelfRenderer")
+                .or_else(|| sec.get("musicCarouselShelfRenderer"));
+            if let Some(items) = shelf.and_then(|s| s.get("contents")).and_then(|v| v.as_array()) {
+                for item in items {
+                    if let Some(t) = normalize_track(item, "song") {
+                        if seen.insert(t.id.clone()) {
+                            tracks.push(t);
+                            if tracks.len() >= 100 {
+                                return tracks;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        tracks
+    }
+
+    async fn fetch_youtube_library_playlists(&self) -> Vec<PlaylistSummary> {
+        let Ok(page) = self
+            .post_innertube(true, "/browse", json!({ "browseId": "FEmusic_liked_playlists" }))
+            .await
+        else {
+            return vec![];
+        };
+
+        let mut playlists = Vec::new();
+        let mut seen = HashSet::new();
+        let push_from_items = |items: &[Value], out: &mut Vec<PlaylistSummary>, seen: &mut HashSet<String>| {
+            for item in items {
+                if let Some(pl) = normalize_playlist_item(item) {
+                    if pl.id == "LM" || pl.id == "SE" || pl.id.starts_with("SE") {
+                        continue;
+                    }
+                    if seen.insert(pl.id.clone()) {
+                        out.push(pl);
+                    }
+                }
+            }
+        };
+
+        if let Some(sections) = page
+            .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+            .and_then(|v| v.as_array())
+        {
+            for sec in sections {
+                if let Some(items) = sec.pointer("/gridRenderer/items").and_then(|v| v.as_array()) {
+                    push_from_items(items, &mut playlists, &mut seen);
+                }
+                if let Some(items) = sec
+                    .pointer("/itemSectionRenderer/contents/0/gridRenderer/items")
+                    .and_then(|v| v.as_array())
+                {
+                    push_from_items(items, &mut playlists, &mut seen);
+                }
+                if let Some(items) = sec
+                    .pointer("/musicShelfRenderer/contents")
+                    .and_then(|v| v.as_array())
+                {
+                    push_from_items(items, &mut playlists, &mut seen);
+                }
+            }
+        }
+        if playlists.is_empty() {
+            if let Some(grid) = find_first_key(&page, "gridRenderer") {
+                if let Some(items) = grid.get("items").and_then(|v| v.as_array()) {
+                    push_from_items(items, &mut playlists, &mut seen);
+                }
+            }
+        }
+        playlists.truncate(80);
+        playlists
+    }
+
+    async fn fetch_youtube_library_artists(&self) -> Vec<ArtistCard> {
+        let (sub_res, track_ar_res) = tokio::join!(
+            self.post_innertube(
+                true,
+                "/browse",
+                json!({ "browseId": "FEmusic_library_corpus_artists" }),
+            ),
+            self.post_innertube(
+                true,
+                "/browse",
+                json!({ "browseId": "FEmusic_library_corpus_track_artists" }),
+            )
+        );
+
+        let mut artists = Vec::new();
+        let mut seen = HashSet::new();
+        let mut collect_page = |page: &Value| {
+            let mut items: Vec<&Value> = Vec::new();
+            if let Some(sections) = page
+                .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+                .and_then(|v| v.as_array())
+            {
+                for sec in sections {
+                    if let Some(arr) = sec.pointer("/musicShelfRenderer/contents").and_then(|v| v.as_array()) {
+                        items.extend(arr.iter());
+                    }
+                    if let Some(arr) = sec.pointer("/gridRenderer/items").and_then(|v| v.as_array()) {
+                        items.extend(arr.iter());
+                    }
+                }
+            }
+            if items.is_empty() {
+                if let Some(shelf) = find_first_key(page, "musicShelfRenderer") {
+                    if let Some(arr) = shelf.get("contents").and_then(|v| v.as_array()) {
+                        items.extend(arr.iter());
+                    }
+                }
+            }
+            for item in items {
+                if let Some(ar) = normalize_library_artist_item(item) {
+                    let key = ar.name.to_lowercase();
+                    if seen.insert(key) {
+                        artists.push(ar);
+                    }
+                }
+            }
+        };
+
+        if let Ok(ref page) = sub_res {
+            collect_page(page);
+        }
+        if let Ok(ref page) = track_ar_res {
+            collect_page(page);
+        }
+
+        artists.truncate(150);
+        artists
+    }
+
+    async fn fetch_youtube_library_albums(&self) -> Vec<AlbumSummary> {
+        let (liked_res, corpus_res) = tokio::join!(
+            self.post_innertube(true, "/browse", json!({ "browseId": "FEmusic_liked_albums" })),
+            self.post_innertube(
+                true,
+                "/browse",
+                json!({ "browseId": "FEmusic_library_corpus_albums" }),
+            )
+        );
+
+        let mut albums = Vec::new();
+        let mut seen = HashSet::new();
+        let mut collect_page = |page: &Value| {
+            let mut items: Vec<&Value> = Vec::new();
+            if let Some(sections) = page
+                .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+                .and_then(|v| v.as_array())
+            {
+                for sec in sections {
+                    if let Some(arr) = sec.pointer("/gridRenderer/items").and_then(|v| v.as_array()) {
+                        items.extend(arr.iter());
+                    }
+                    if let Some(arr) = sec
+                        .pointer("/itemSectionRenderer/contents/0/gridRenderer/items")
+                        .and_then(|v| v.as_array())
+                    {
+                        items.extend(arr.iter());
+                    }
+                    if let Some(arr) = sec.pointer("/musicShelfRenderer/contents").and_then(|v| v.as_array()) {
+                        items.extend(arr.iter());
+                    }
+                }
+            }
+            if items.is_empty() {
+                if let Some(grid) = find_first_key(page, "gridRenderer") {
+                    if let Some(arr) = grid.get("items").and_then(|v| v.as_array()) {
+                        items.extend(arr.iter());
+                    }
+                }
+            }
+            for item in items {
+                if let Some(al) = normalize_album_item(item) {
+                    if seen.insert(al.id.clone()) {
+                        albums.push(al);
+                    }
+                }
+            }
+        };
+
+        if let Ok(ref page) = liked_res {
+            collect_page(page);
+        }
+        if let Ok(ref page) = corpus_res {
+            collect_page(page);
+        }
+        albums.truncate(120);
+        albums
+    }
+
+    pub async fn get_moods_and_genres(&self) -> Vec<TopicShelf> {
+        if let Some(cached) = self.moods_cache.get("moods") {
+            return cached;
+        }
+        let Ok(page) = self
+            .post_innertube(
+                true,
+                "/browse",
+                json!({ "browseId": "FEmusic_moods_and_genres" }),
+            )
+            .await
+        else {
+            return vec![];
+        };
+
+        let mut moods = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(sections) = page
+            .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+            .and_then(|v| v.as_array())
+        {
+            for sec in sections {
+                let items = sec
+                    .pointer("/gridRenderer/items")
+                    .or_else(|| sec.pointer("/musicCarouselShelfRenderer/contents"))
+                    .and_then(|v| v.as_array());
+                let Some(items) = items else {
+                    continue;
+                };
+                for item in items {
+                    let Some(btn) = item.get("musicNavigationButtonRenderer") else {
+                        continue;
+                    };
+                    let label = extract_text(btn.get("buttonText"));
+                    if label.is_empty() || !seen.insert(label.to_lowercase()) {
+                        continue;
+                    }
+                    let params = btn
+                        .pointer("/clickCommand/browseEndpoint/params")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .filter(|s| !s.is_empty());
+                    let slug: String = label
+                        .to_lowercase()
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                        .collect();
+                    let id = format!("ytmood_{}", slug.trim_matches('_'));
+                    moods.push(TopicShelf {
+                        id,
+                        label: label.clone(),
+                        query: format!("{label} music songs"),
+                        params,
+                        tracks: vec![],
+                        next_cursor: None,
+                        has_more: false,
+                    });
+                }
+            }
+        }
+        if !moods.is_empty() {
+            self.moods_cache.set("moods".to_string(), moods.clone());
+        }
+        moods
+    }
+
+    pub async fn get_topics_catalog_page(
+        &self,
+        offset: usize,
+        exclude_ids: &[String],
+        hidden_topics: &[String],
+    ) -> TopicsCatalogPageResult {
+        let hidden_set: HashSet<String> = hidden_topics
+            .iter()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let exclude_set: HashSet<String> = exclude_ids
+            .iter()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let moods = self.get_moods_and_genres().await;
+        let mut full_catalog: Vec<TopicShelf> = Vec::new();
+        let mut seen_labels: HashSet<String> = HashSet::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+
+        for def in TOPIC_CATALOG {
+            let l_key = def.label.to_lowercase();
+            if hidden_set.contains(def.id)
+                || hidden_set.contains(&l_key)
+                || exclude_set.contains(def.id)
+                || exclude_set.contains(&l_key)
+            {
+                continue;
+            }
+            if seen_ids.insert(def.id.to_string()) && seen_labels.insert(l_key) {
+                full_catalog.push(TopicShelf {
+                    id: def.id.to_string(),
+                    label: def.label.to_string(),
+                    query: def.query.to_string(),
+                    params: None,
+                    tracks: vec![],
+                    next_cursor: None,
+                    has_more: false,
+                });
+            }
+        }
+
+        for m in moods {
+            let l_key = m.label.to_lowercase();
+            let id_key = m.id.to_lowercase();
+            if hidden_set.contains(&id_key)
+                || hidden_set.contains(&l_key)
+                || exclude_set.contains(&id_key)
+                || exclude_set.contains(&l_key)
+            {
+                continue;
+            }
+            if seen_ids.insert(id_key) && seen_labels.insert(l_key) {
+                full_catalog.push(m);
+            }
+        }
+
+        let page_size = 10usize;
+        let start = offset.min(full_catalog.len());
+        let end = (start + page_size).min(full_catalog.len());
+        let has_more = end < full_catalog.len();
+        TopicsCatalogPageResult {
+            topics: full_catalog[start..end].to_vec(),
+            next_offset: end,
+            has_more,
+        }
+    }
+
+    async fn get_charts_snapshot(&self, force_refresh: bool) -> ChartsSnapshot {
+        if force_refresh {
+            self.charts_cache.delete("charts");
+        } else if let Some(cached) = self.charts_cache.get("charts") {
             return cached;
         }
 
@@ -2083,8 +3018,8 @@ impl InnertubeClient {
             }
         }
 
-        hit_tracks.truncate(20);
-        top_artists.truncate(12);
+        hit_tracks.truncate(24);
+        top_artists.truncate(18);
         let snap = ChartsSnapshot {
             hit_tracks,
             top_artists,
@@ -2099,8 +3034,10 @@ impl InnertubeClient {
         &self,
         topic_id: &str,
         custom_query: &str,
+        browse_params: &str,
         cursor: &str,
         skipped_ids: &[String],
+        force_refresh: bool,
     ) -> Result<TopicPageResult, String> {
         if !cursor.is_empty() {
             let Some(mut session) = self.topic_session_cache.get(cursor) else {
@@ -2115,7 +3052,8 @@ impl InnertubeClient {
         }
 
         let (cache_key, search_query) = resolve_topic_query(topic_id, custom_query);
-        if search_query.is_empty() {
+        let clean_params = browse_params.trim().to_string();
+        if search_query.is_empty() && clean_params.is_empty() {
             return Ok(TopicPageResult {
                 id: topic_id.to_string(),
                 tracks: vec![],
@@ -2127,7 +3065,11 @@ impl InnertubeClient {
         let skipped_set: HashSet<&str> = skipped_ids.iter().map(|s| s.as_str()).collect();
         let allow_long = matches!(cache_key.as_str(), "lofi" | "jazz");
 
-        let (raw_tracks, search_cursor) = if let Some(cached) = self.topic_cache.get(&cache_key) {
+        if force_refresh {
+            self.topic_cache.delete(&cache_key);
+        }
+
+        let (mut raw_tracks, search_cursor) = if let Some(cached) = self.topic_cache.get(&cache_key) {
             cached
         } else {
             let mut rx_opt = None;
@@ -2154,29 +3096,96 @@ impl InnertubeClient {
                     done: false,
                 };
                 let res = async {
-                    let search_res = self.search_music(&search_query, "songs", "").await?;
-                    let mut cleaned: Vec<Track> = search_res
-                        .tracks
+                    let mut collected = Vec::new();
+                    let mut seen_c = HashSet::new();
+
+                    if !clean_params.is_empty() {
+                        if let Ok(genre_page) = self
+                            .post_innertube(
+                                true,
+                                "/browse",
+                                json!({
+                                    "browseId": "FEmusic_mood_and_genre_detail",
+                                    "params": clean_params
+                                }),
+                            )
+                            .await
+                        {
+                            let secs = genre_page
+                                .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+                                .and_then(|v| v.as_array());
+                            let parsed_secs = parse_home_sections_array(secs);
+                            let mut pl_ids = Vec::new();
+                            for sec in parsed_secs {
+                                for t in sec.tracks {
+                                    if is_clean_music_track(&t, allow_long) && seen_c.insert(t.id.clone()) {
+                                        collected.push(t);
+                                    }
+                                }
+                                for pl in sec.playlists {
+                                    pl_ids.push(pl.id);
+                                }
+                            }
+                            for pid in pl_ids.into_iter().take(2) {
+                                if collected.len() >= 20 {
+                                    break;
+                                }
+                                for t in self.get_playlist_tracks(&pid, 12).await {
+                                    if is_clean_music_track(&t, allow_long) && seen_c.insert(t.id.clone()) {
+                                        collected.push(t);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let mut next_cur = None;
+                    if collected.len() < 14 && !search_query.is_empty() {
+                        let effective_query = if force_refresh {
+                            pick_topic_search_variant(&search_query)
+                        } else {
+                            search_query.clone()
+                        };
+                        if let Ok(search_res) = self.search_music(&effective_query, "songs", "").await {
+                            next_cur = search_res.next_cursor;
+                            for t in search_res.tracks {
+                                if is_clean_music_track(&t, allow_long) && seen_c.insert(t.id.clone()) {
+                                    collected.push(t);
+                                }
+                            }
+                        }
+                    }
+
+                    // Re-rank by topic script/artist match + subtle stochastic jitter for YouTube-like freshness
+                    let mut rng = rand::thread_rng();
+                    let mut scored: Vec<(Track, f64)> = collected
                         .into_iter()
-                        .filter(|t| is_clean_music_track(t, allow_long))
+                        .map(|t| {
+                            let base = score_track_for_topic(&t, &cache_key, &search_query);
+                            let jitter = rng.gen_range(-1.35..=1.35);
+                            (t, base + jitter)
+                        })
                         .collect();
-                    // Re-rank by topic script/artist match so J-Pop stays J-Pop, K-Pop stays K-Pop
-                    cleaned.sort_by(|a, b| {
-                        let sa = score_track_for_topic(a, &cache_key, &search_query);
-                        let sb = score_track_for_topic(b, &cache_key, &search_query);
-                        sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
-                    });
+                    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                    let cleaned: Vec<Track> = scored.into_iter().map(|(t, _)| t).collect();
+
                     if !cleaned.is_empty() {
                         self.topic_cache
-                            .set(cache_key.clone(), (cleaned.clone(), search_res.next_cursor.clone()));
+                            .set(cache_key.clone(), (cleaned.clone(), next_cur.clone()));
                     }
-                    Ok::<(Vec<Track>, Option<String>), String>((cleaned, search_res.next_cursor))
+                    Ok::<(Vec<Track>, Option<String>), String>((cleaned, next_cur))
                 }
                 .await;
                 guard.complete(&res);
                 res?
             }
         };
+
+        if force_refresh && raw_tracks.len() > 4 {
+            let mut rng = rand::thread_rng();
+            let top_keep = (raw_tracks.len() / 2).max(4);
+            raw_tracks[..top_keep].shuffle(&mut rng);
+        }
 
         let (page_tracks, remaining) = partition_topic_tracks(raw_tracks, &skipped_set, 12);
         let seen_ids: HashSet<String> = page_tracks.iter().map(|t| t.id.clone()).collect();
@@ -2188,6 +3197,7 @@ impl InnertubeClient {
                 TopicSession {
                     topic_id: cache_key.clone(),
                     search_query,
+                    browse_params: if clean_params.is_empty() { None } else { Some(clean_params) },
                     search_cursor,
                     buffered: remaining,
                     seen_ids,
@@ -2238,7 +3248,7 @@ impl InnertubeClient {
             if let Some(scur) = session.search_cursor.take() {
                 if let Ok(res) = self.search_music("", "songs", &scur).await {
                     session.search_cursor = res.next_cursor;
-                    let mut fetched: Vec<Track> = res
+                    let fetched: Vec<Track> = res
                         .tracks
                         .into_iter()
                         .filter(|t| {
@@ -2247,12 +3257,17 @@ impl InnertubeClient {
                                 && session.seen_ids.insert(t.id.clone())
                         })
                         .collect();
-                    fetched.sort_by(|a, b| {
-                        let sa = score_track_for_topic(a, &session.topic_id, &session.search_query);
-                        let sb = score_track_for_topic(b, &session.topic_id, &session.search_query);
-                        sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
-                    });
-                    for t in fetched {
+                    let mut rng = rand::thread_rng();
+                    let mut scored: Vec<(Track, f64)> = fetched
+                        .into_iter()
+                        .map(|t| {
+                            let base = score_track_for_topic(&t, &session.topic_id, &session.search_query);
+                            let jitter: f64 = rng.gen_range(-0.65..=0.65);
+                            (t, base + jitter)
+                        })
+                        .collect();
+                    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                    for (t, _) in scored {
                         if batch.len() < 12 {
                             batch.push(t);
                         } else {
@@ -2610,13 +3625,28 @@ impl InnertubeClient {
             }
         }
 
-        let mut ranked: Vec<ArtistCandidate> = map.into_values().collect();
-        ranked.sort_by(|a, b| {
-            let sa = if a.is_followed { a.score * 0.35 } else { a.score };
-            let sb = if b.is_followed { b.score * 0.35 } else { b.score };
-            sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        ranked.truncate(24);
+        let mut ranked: Vec<ArtistCandidate> = {
+            let mut rng = rand::thread_rng();
+            let mut jittered: Vec<(ArtistCandidate, f64)> = map
+                .into_values()
+                .map(|cand| {
+                    let base = if cand.is_followed {
+                        cand.score * 0.35
+                    } else {
+                        cand.score
+                    };
+                    let jitter: f64 = if cand.is_followed {
+                        rng.gen_range(-0.25..=0.25)
+                    } else {
+                        rng.gen_range(-0.85..=0.85)
+                    };
+                    (cand, base + jitter)
+                })
+                .collect();
+            jittered.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            jittered.truncate(48);
+            jittered.into_iter().map(|(c, _)| c).collect()
+        };
 
         let split_at = ranked.len().min(8);
         let remaining: Vec<ArtistCandidate> = ranked.split_off(split_at);
@@ -2658,6 +3688,8 @@ impl InnertubeClient {
         custom_topics: &[String],
         hidden_topics: &[String],
         skipped_ids: &[String],
+        recent_shown_ids: &[String],
+        refresh: bool,
         limit: usize,
     ) -> RecommendationsResult {
         let skipped_set: HashSet<&str> = skipped_ids.iter().map(|s| s.as_str()).collect();
@@ -2666,66 +3698,155 @@ impl InnertubeClient {
             .take(6)
             .filter_map(|t| t.id.as_deref())
             .collect();
+        let recent_shown_set: HashSet<&str> = recent_shown_ids
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.as_str())
+            .collect();
         let like_ids: HashSet<&str> = likes.iter().filter_map(|t| t.id.as_deref()).collect();
 
         let mut artist_score: HashMap<String, f64> = HashMap::new();
+        let mut artist_display: HashMap<String, String> = HashMap::new();
         for a in followed_artists {
             if let Some(name) = &a.name {
-                let key = name.trim().to_lowercase();
+                let clean = name.trim();
+                let key = clean.to_lowercase();
                 if !key.is_empty() {
-                    *artist_score.entry(key).or_insert(0.0) += 4.0;
+                    *artist_score.entry(key.clone()).or_insert(0.0) += 4.2;
+                    artist_display.entry(key).or_insert_with(|| clean.to_string());
                 }
             }
         }
         for t in likes {
             if let Some(a) = &t.artist {
-                let key = a.to_lowercase();
+                let clean = a.trim();
+                let key = clean.to_lowercase();
                 if !key.is_empty() {
-                    *artist_score.entry(key).or_insert(0.0) += 3.0;
+                    *artist_score.entry(key.clone()).or_insert(0.0) += 3.0;
+                    artist_display.entry(key).or_insert_with(|| clean.to_string());
                 }
             }
         }
-        for t in history.iter().take(25) {
+        for t in history.iter().take(40) {
             if let Some(a) = &t.artist {
-                let key = a.to_lowercase();
+                let clean = a.trim();
+                let key = clean.to_lowercase();
                 if !key.is_empty() {
                     let count_boost = (t.play_count.unwrap_or(1).clamp(1, 16) as f64).sqrt();
-                    *artist_score.entry(key).or_insert(0.0) += 1.5 * count_boost;
+                    *artist_score.entry(key.clone()).or_insert(0.0) += 1.5 * count_boost;
+                    artist_display.entry(key).or_insert_with(|| clean.to_string());
                 }
             }
         }
 
-        let mut seeds: Vec<String> = Vec::new();
-        let mut seed_artists: HashSet<String> = HashSet::new();
-        for t in likes.iter().take(6).chain(history.iter().take(12)) {
+        // Collect unique candidate seed IDs with engagement weights for stochastic YouTube-style sampling
+        let mut seed_pool: Vec<(String, String, f64)> = Vec::new();
+        let mut seen_seed_ids: HashSet<String> = HashSet::new();
+        for (idx, t) in likes.iter().take(24).enumerate() {
             let Some(id) = t.id.as_deref() else {
                 continue;
             };
-            if id.is_empty() || skipped_set.contains(id) {
-                continue;
-            }
-            if seeds.iter().any(|s| s == id) {
+            if id.is_empty() || skipped_set.contains(id) || !seen_seed_ids.insert(id.to_string()) {
                 continue;
             }
             let artist_key = t.artist.as_deref().unwrap_or("").to_lowercase();
-            if seed_artists.contains(&artist_key) && seeds.len() < 3 {
+            let decay = (1.6 - (idx as f64) * 0.05).max(0.5);
+            let shown_pen = if recent_shown_set.contains(id) { 0.45 } else { 1.0 };
+            seed_pool.push((id.to_string(), artist_key, (3.2 + decay) * shown_pen));
+        }
+        for (idx, t) in history.iter().take(40).enumerate() {
+            let Some(id) = t.id.as_deref() else {
+                continue;
+            };
+            if id.is_empty() || skipped_set.contains(id) || !seen_seed_ids.insert(id.to_string()) {
                 continue;
             }
-            seed_artists.insert(artist_key);
-            seeds.push(id.to_string());
-            if seeds.len() >= 3 {
-                break;
-            }
+            let artist_key = t.artist.as_deref().unwrap_or("").to_lowercase();
+            let count_boost = (t.play_count.unwrap_or(1).clamp(1, 16) as f64).sqrt();
+            let recency = (1.5 - (idx as f64) * 0.03).max(0.4);
+            let shown_pen = if recent_shown_set.contains(id) { 0.45 } else { 1.0 };
+            seed_pool.push((
+                id.to_string(),
+                artist_key,
+                (1.6 * count_boost + recency) * shown_pen,
+            ));
         }
 
-        let mut topics = detect_user_topics(
-            history,
-            likes,
-            followed_artists,
-            vibes,
-            custom_topics,
-            hidden_topics,
-        );
+        let (seeds, remaining_seeds, sampled_followed_query, topics, artist_queries_init) = {
+            let mut rng = rand::thread_rng();
+            let weights: Vec<f64> = seed_pool.iter().map(|(_, _, w)| *w).collect();
+            let picked_indices = weighted_sample_indices(&weights, 12, &mut rng);
+
+            let mut primary_seeds: Vec<String> = Vec::new();
+            let mut tail_seeds: VecDeque<String> = VecDeque::new();
+            let mut primary_artists: HashSet<String> = HashSet::new();
+
+            for &idx in &picked_indices {
+                let (ref id, ref artist_key, _) = seed_pool[idx];
+                if primary_seeds.len() < 3
+                    && (!primary_artists.contains(artist_key) || seed_pool.len() <= 3)
+                {
+                    primary_artists.insert(artist_key.clone());
+                    primary_seeds.push(id.clone());
+                } else {
+                    tail_seeds.push_back(id.clone());
+                }
+            }
+            for &idx in &picked_indices {
+                let id = &seed_pool[idx].0;
+                if primary_seeds.len() >= 3 {
+                    break;
+                }
+                if !primary_seeds.contains(id) {
+                    primary_seeds.push(id.clone());
+                }
+            }
+
+            let mut followed_names: Vec<String> = followed_artists
+                .iter()
+                .filter_map(|a| a.name.as_ref().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect();
+            followed_names.shuffle(&mut rng);
+            let followed_q = followed_names.into_iter().next();
+
+            let mut ranked_artists: Vec<(String, f64)> = artist_score
+                .iter()
+                .filter_map(|(k, &sc)| artist_display.get(k).map(|d| (d.clone(), sc)))
+                .collect();
+            for (_, sc) in &mut ranked_artists {
+                *sc += rng.gen_range(-1.2..=1.2);
+            }
+            ranked_artists.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let mut aq: VecDeque<String> = ranked_artists
+                .into_iter()
+                .take(8)
+                .map(|(n, _)| n)
+                .collect();
+            for v in vibes.iter().take(6) {
+                let clean = v.trim();
+                if !clean.is_empty() && !aq.iter().any(|x| x.eq_ignore_ascii_case(clean)) {
+                    aq.push_back(clean.to_string());
+                }
+            }
+
+            let mut det_topics = detect_user_topics(
+                history,
+                likes,
+                followed_artists,
+                vibes,
+                custom_topics,
+                hidden_topics,
+            );
+            if refresh && det_topics.len() > 2 {
+                let tail_len = det_topics.len() - 1;
+                det_topics[1..=tail_len].shuffle(&mut rng);
+            }
+
+            (primary_seeds, tail_seeds, followed_q, det_topics, aq)
+        };
+
+        let mut topics = topics;
         let top_topic_id = topics.first().map(|t| t.id.clone()).unwrap_or_default();
         let top_topic_query = topics.first().map(|t| t.query.clone()).unwrap_or_default();
 
@@ -2741,13 +3862,13 @@ impl InnertubeClient {
             vec![("pop".to_string(), "Today's Biggest Hits".to_string())]
         };
 
-        let home_fut = self.get_home_feed_sections();
-        let charts_fut = self.get_charts_snapshot();
+        let home_fut = self.get_home_sections_page("", refresh);
+        let charts_fut = self.get_charts_snapshot(refresh);
         let topic_fut = async {
             if top_topic_id.is_empty() {
                 None
             } else {
-                self.get_topic_tracks(&top_topic_id, &top_topic_query, "", skipped_ids)
+                self.get_topic_tracks(&top_topic_id, &top_topic_query, "", "", skipped_ids, refresh)
                     .await
                     .ok()
             }
@@ -2764,16 +3885,82 @@ impl InnertubeClient {
             let rel = self.related_cache.get(seed_id).unwrap_or_default();
             (up, rel)
         }));
+        let followed_search_fut = async {
+            if let Some(ref artist_name) = sampled_followed_query {
+                self.search_music(artist_name, "songs", "").await.ok()
+            } else {
+                None
+            }
+        };
 
-        let (home_res, charts, top_topic_page, hit_search_results, seed_results) =
-            tokio::join!(home_fut, charts_fut, topic_fut, hits_futs, seed_futs);
-        let home_sections = home_res.unwrap_or_default();
+        let (home_res, charts, top_topic_page, hit_search_results, seed_results, followed_search_res) =
+            tokio::join!(
+                home_fut,
+                charts_fut,
+                topic_fut,
+                hits_futs,
+                seed_futs,
+                followed_search_fut
+            );
+        let home_page = home_res.unwrap_or(HomeSectionsPageResult {
+            sections: vec![],
+            next_cursor: None,
+            has_more: false,
+        });
+        let home_sections = home_page.sections;
 
         if let (Some(first_topic), Some(page)) = (topics.first_mut(), top_topic_page) {
             first_topic.tracks = page.tracks;
             first_topic.next_cursor = page.next_cursor;
             first_topic.has_more = page.has_more;
         }
+
+        // Sample up to 2 playlists from personalized YouTube home mixes + 1 two-hop pivot track
+        let (sampled_home_pl_ids, pivot_seed_id): (Vec<String>, Option<String>) = {
+            let mut rng = rand::thread_rng();
+            let mut all_pl_ids: Vec<String> = home_sections
+                .iter()
+                .flat_map(|sec| sec.playlists.iter().map(|pl| pl.id.clone()))
+                .collect();
+            all_pl_ids.shuffle(&mut rng);
+            let picked_pls: Vec<String> = all_pl_ids.into_iter().take(2).collect();
+
+            let mut pivot_pool: Vec<String> = seed_results
+                .iter()
+                .flat_map(|(up, rel)| up.iter().chain(rel.iter()))
+                .filter(|t| {
+                    !skipped_set.contains(t.id.as_str())
+                        && !seeds.iter().any(|s| s == &t.id)
+                        && !recent_shown_set.contains(t.id.as_str())
+                        && is_clean_music_track(t, false)
+                })
+                .take(18)
+                .map(|t| t.id.clone())
+                .collect();
+            pivot_pool.shuffle(&mut rng);
+            (picked_pls, pivot_pool.into_iter().next())
+        };
+
+        let sampled_pls_fut = futures::future::join_all(sampled_home_pl_ids.iter().map(|pid| async move {
+            tokio::time::timeout(Duration::from_millis(1600), self.get_playlist_tracks(pid, 12))
+                .await
+                .unwrap_or_default()
+        }));
+        let pivot_fut = async {
+            if let Some(ref pid) = pivot_seed_id {
+                tokio::time::timeout(
+                    Duration::from_millis(1600),
+                    self.get_up_next_queue(pid, &[], skipped_ids, 10),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default()
+            } else {
+                vec![]
+            }
+        };
+        let (sampled_pl_tracks, pivot_tracks) = tokio::join!(sampled_pls_fut, pivot_fut);
 
         // Build personalized Today's Hits matching user's music taste (clean songs, no mashup/mix spam)
         let mut hit_candidates: HashMap<String, (Track, f64)> = HashMap::new();
@@ -2814,7 +4001,7 @@ impl InnertubeClient {
 
         if let Some(pl_id) = hits_pl_id {
             if let Ok(pl_tracks) =
-                tokio::time::timeout(Duration::from_millis(1800), self.get_playlist_tracks(&pl_id, 15))
+                tokio::time::timeout(Duration::from_millis(1600), self.get_playlist_tracks(&pl_id, 15))
                     .await
             {
                 let pl_weight = if has_taste { 2.5 } else { 5.0 };
@@ -2839,28 +4026,36 @@ impl InnertubeClient {
                 if matches_taste {
                     chart_weight += 3.5;
                 } else {
-                    // Demote untargeted regional noise below taste-aligned hits
                     chart_weight -= 3.5;
                 }
             }
             push_hit_cand(t.clone(), chart_weight + (1.4 - (pos as f64) * 0.08).max(0.0));
         }
 
-        let mut ranked_hits: Vec<(Track, f64)> = hit_candidates
-            .into_values()
-            .map(|(t, mut score)| {
-                let a_key = t.artist.to_lowercase();
-                score += artist_score.get(&a_key).copied().unwrap_or(0.0).min(4.5);
-                if t.kind == "song" {
-                    score += 1.5;
-                }
-                if recent_ids.contains(t.id.as_str()) {
-                    score -= 3.0;
-                }
-                (t, score)
-            })
-            .collect();
-        ranked_hits.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let ranked_hits: Vec<(Track, f64)> = {
+            let mut rng = rand::thread_rng();
+            let hit_jitter_amp = if refresh { 1.4 } else { 0.65 };
+            let mut list: Vec<(Track, f64)> = hit_candidates
+                .into_values()
+                .map(|(t, mut score)| {
+                    let a_key = t.artist.to_lowercase();
+                    score += artist_score.get(&a_key).copied().unwrap_or(0.0).min(4.5);
+                    if t.kind == "song" {
+                        score += 1.5;
+                    }
+                    if recent_ids.contains(t.id.as_str()) {
+                        score -= 3.0;
+                    }
+                    if recent_shown_set.contains(t.id.as_str()) {
+                        score -= 4.5;
+                    }
+                    score += rng.gen_range(-hit_jitter_amp..=hit_jitter_amp);
+                    (t, score)
+                })
+                .collect();
+            list.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            list
+        };
 
         let mut todays_hits = Vec::new();
         let mut buffered_hits = Vec::new();
@@ -2914,7 +4109,7 @@ impl InnertubeClient {
             .await;
 
         let mut candidates: HashMap<String, (Track, f64)> = HashMap::new();
-        let mut add_candidate = |track: Track, weight: f64| {
+        let add_candidate = |candidates: &mut HashMap<String, (Track, f64)>, track: Track, weight: f64| {
             if skipped_set.contains(track.id.as_str()) {
                 return;
             }
@@ -2927,36 +4122,66 @@ impl InnertubeClient {
         for (seed_idx, (up, rel)) in seed_results.into_iter().enumerate() {
             let seed_weight = if seed_idx == 0 { 5.0 } else { 3.5 };
             for (idx, t) in up.into_iter().enumerate() {
-                add_candidate(t, seed_weight + (3.0 - (idx as f64) * 0.2).max(0.5));
+                add_candidate(&mut candidates, t, seed_weight + (3.0 - (idx as f64) * 0.2).max(0.5));
             }
             for (idx, t) in rel.into_iter().enumerate() {
-                add_candidate(t, seed_weight + (2.5 - (idx as f64) * 0.15).max(0.5));
+                add_candidate(&mut candidates, t, seed_weight + (2.5 - (idx as f64) * 0.15).max(0.5));
             }
         }
 
+        // Two-hop pivot discovery candidates (YouTube-style explore step)
+        for (idx, t) in pivot_tracks.into_iter().enumerate() {
+            add_candidate(&mut candidates, t, 2.8 + (1.8 - (idx as f64) * 0.15).max(0.3));
+        }
+
+        // Personalized Home Feed tracks & sampled mixes
         for sec in &home_sections {
             for (idx, t) in sec.tracks.iter().enumerate() {
-                add_candidate(t.clone(), 2.5 + (2.0 - (idx as f64) * 0.1).max(0.2));
+                add_candidate(&mut candidates, t.clone(), 2.6 + (2.0 - (idx as f64) * 0.1).max(0.2));
+            }
+        }
+        for pl_tracks in sampled_pl_tracks {
+            for (idx, t) in pl_tracks.into_iter().enumerate() {
+                add_candidate(&mut candidates, t, 2.5 + (1.8 - (idx as f64) * 0.1).max(0.2));
+            }
+        }
+        if let Some(res) = followed_search_res {
+            for (idx, t) in res.tracks.into_iter().take(12).enumerate() {
+                add_candidate(&mut candidates, t, 2.6 + (1.6 - (idx as f64) * 0.1).max(0.2));
+            }
+        }
+        // Fallback fill from Today's Hits if cold-start user has few seeds
+        if candidates.len() < limit + 6 {
+            for (idx, t) in todays_hits.iter().enumerate() {
+                add_candidate(&mut candidates, t.clone(), 1.8 - (idx as f64) * 0.08);
             }
         }
 
-        let mut ranked: Vec<(Track, f64)> = candidates
-            .into_values()
-            .map(|(track, score)| {
-                let mut total = score;
-                let a_key = track.artist.to_lowercase();
-                total += artist_score.get(&a_key).copied().unwrap_or(0.0).min(6.0);
-                if recent_ids.contains(track.id.as_str()) {
-                    total -= 6.0;
-                }
-                if like_ids.contains(track.id.as_str()) {
-                    total -= 2.0;
-                }
-                (track, total)
-            })
-            .collect();
-
-        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let ranked: Vec<(Track, f64)> = {
+            let mut rng = rand::thread_rng();
+            let jitter_amp = if refresh { 2.1 } else { 1.15 };
+            let mut list: Vec<(Track, f64)> = candidates
+                .into_values()
+                .map(|(track, score)| {
+                    let mut total = score;
+                    let a_key = track.artist.to_lowercase();
+                    total += artist_score.get(&a_key).copied().unwrap_or(0.0).min(6.0);
+                    if recent_ids.contains(track.id.as_str()) {
+                        total -= 6.0;
+                    }
+                    if recent_shown_set.contains(track.id.as_str()) {
+                        total -= 7.0;
+                    }
+                    if like_ids.contains(track.id.as_str()) {
+                        total -= 2.0;
+                    }
+                    total += rng.gen_range(-jitter_amp..=jitter_amp);
+                    (track, total)
+                })
+                .collect();
+            list.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            list
+        };
 
         let mut final_tracks = Vec::new();
         let mut overflow_tracks = Vec::new();
@@ -2964,36 +4189,202 @@ impl InnertubeClient {
         for (track, _) in ranked {
             let key = track.artist.to_lowercase();
             let count = artist_count.entry(key).or_insert(0);
-            if *count >= 2 {
+            if final_tracks.len() < limit && *count < 2 {
+                *count += 1;
+                final_tracks.push(track);
+            } else {
                 overflow_tracks.push(track);
-                continue;
-            }
-            *count += 1;
-            final_tracks.push(track);
-            if final_tracks.len() >= limit {
-                break;
             }
         }
-        if final_tracks.len() < limit {
-            for track in overflow_tracks {
+        let mut buffered_for_you = Vec::new();
+        for track in overflow_tracks {
+            if final_tracks.len() < limit {
                 final_tracks.push(track);
-                if final_tracks.len() >= limit {
-                    break;
-                }
+            } else if buffered_for_you.len() < 72 {
+                buffered_for_you.push(track);
             }
         }
 
+        let mut smart_seen: HashSet<String> = final_tracks.iter().map(|t| t.id.clone()).collect();
+        for t in &buffered_for_you {
+            smart_seen.insert(t.id.clone());
+        }
+        let mut all_remaining_seeds = remaining_seeds;
+        for t in final_tracks.iter().take(4) {
+            if all_remaining_seeds.len() < 18 && !all_remaining_seeds.contains(&t.id) {
+                all_remaining_seeds.push_back(t.id.clone());
+            }
+        }
+
+        let for_you_has_more =
+            !buffered_for_you.is_empty() || !all_remaining_seeds.is_empty() || !artist_queries_init.is_empty();
+        let for_you_cursor = if for_you_has_more {
+            let cur = create_cursor_id("fy");
+            self.smart_recs_session_cache.set(
+                cur.clone(),
+                SmartRecsSession {
+                    buffered: buffered_for_you,
+                    remaining_seeds: all_remaining_seeds,
+                    artist_queries: artist_queries_init,
+                    artist_score,
+                    seen_ids: smart_seen,
+                    skipped_ids: skipped_ids.iter().cloned().collect(),
+                    page: 1,
+                },
+            );
+            Some(cur)
+        } else {
+            None
+        };
+
+        let youtube_signed_in = self.auth_session.read().await.is_some();
+
         RecommendationsResult {
             for_you: final_tracks,
-            home_sections: home_sections.into_iter().take(4).collect(),
+            for_you_cursor,
+            for_you_has_more,
+            home_sections,
+            home_sections_cursor: home_page.next_cursor,
+            home_sections_has_more: home_page.has_more,
             todays_hits,
             todays_hits_cursor,
             todays_hits_has_more,
             topics,
+            topics_has_more: true,
             artists_for_you,
             artists_cursor,
             artists_has_more,
+            youtube_signed_in,
         }
+    }
+
+    pub async fn continue_smart_recommendations(
+        &self,
+        cursor: &str,
+        limit: usize,
+    ) -> Result<SmartRecsMoreResult, String> {
+        let Some(mut session) = self.smart_recs_session_cache.get(cursor) else {
+            return Ok(SmartRecsMoreResult {
+                tracks: vec![],
+                next_cursor: None,
+                has_more: false,
+            });
+        };
+        if session.page >= 12 {
+            return Ok(SmartRecsMoreResult {
+                tracks: vec![],
+                next_cursor: None,
+                has_more: false,
+            });
+        }
+        session.page += 1;
+
+        let target = limit.clamp(4, 24);
+        let mut batch = Vec::new();
+        let mut leftover = Vec::new();
+        let mut artist_counts: HashMap<String, usize> = HashMap::new();
+
+        for t in std::mem::take(&mut session.buffered) {
+            if session.skipped_ids.contains(&t.id) {
+                continue;
+            }
+            let a_key = t.artist.to_lowercase();
+            let cnt = artist_counts.entry(a_key).or_insert(0);
+            if batch.len() < target && *cnt < 2 {
+                *cnt += 1;
+                session.seen_ids.insert(t.id.clone());
+                batch.push(t);
+            } else {
+                leftover.push(t);
+            }
+        }
+        session.buffered = leftover;
+
+        let skipped_vec: Vec<String> = session.skipped_ids.iter().take(50).cloned().collect();
+        let exclude_vec: Vec<String> = session.seen_ids.iter().take(70).cloned().collect();
+
+        for _ in 0..2 {
+            if batch.len() >= target {
+                break;
+            }
+            let mut fetched: Vec<Track> = Vec::new();
+            if let Some(seed_id) = session.remaining_seeds.pop_front() {
+                if let Ok(up) = self
+                    .get_up_next_queue(&seed_id, &exclude_vec, &skipped_vec, 18)
+                    .await
+                {
+                    fetched.extend(up);
+                }
+                if let Some(rel) = self.related_cache.get(&seed_id) {
+                    fetched.extend(rel);
+                }
+            } else if let Some(query) = session.artist_queries.pop_front() {
+                if let Ok(res) = self.search_music(&query, "songs", "").await {
+                    fetched.extend(res.tracks);
+                }
+            } else {
+                break;
+            }
+
+            let scored: Vec<(Track, f64)> = {
+                let mut rng = rand::thread_rng();
+                let mut list: Vec<(Track, f64)> = fetched
+                    .into_iter()
+                    .filter(|t| {
+                        !session.skipped_ids.contains(&t.id) && is_clean_music_track(t, false)
+                    })
+                    .map(|t| {
+                        let base = session
+                            .artist_score
+                            .get(&t.artist.to_lowercase())
+                            .copied()
+                            .unwrap_or(0.0)
+                            .min(5.0);
+                        let jitter: f64 = rng.gen_range(-0.9..=0.9);
+                        (t, base + jitter)
+                    })
+                    .collect();
+                list.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                list
+            };
+
+            for (t, _) in scored {
+                if !session.seen_ids.insert(t.id.clone()) {
+                    continue;
+                }
+                let a_key = t.artist.to_lowercase();
+                let cnt = artist_counts.entry(a_key).or_insert(0);
+                if batch.len() < target && *cnt < 2 {
+                    *cnt += 1;
+                    if session.remaining_seeds.len() < 18 && !session.remaining_seeds.contains(&t.id)
+                    {
+                        session.remaining_seeds.push_back(t.id.clone());
+                    }
+                    batch.push(t);
+                } else if session.buffered.len() < 60 {
+                    session.buffered.push(t);
+                }
+            }
+        }
+
+        let has_more = !batch.is_empty()
+            && session.page < 12
+            && (!session.buffered.is_empty()
+                || !session.remaining_seeds.is_empty()
+                || !session.artist_queries.is_empty());
+        let next_cursor = if has_more {
+            let cur = create_cursor_id("fy");
+            self.smart_recs_session_cache.set(cur.clone(), session);
+            Some(cur)
+        } else {
+            None
+        };
+
+        Ok(SmartRecsMoreResult {
+            tracks: batch,
+            next_cursor,
+            has_more,
+        })
     }
 
     pub async fn get_lyrics(&self, video_id: &str) -> LyricsResult {
@@ -3069,7 +4460,13 @@ impl InnertubeClient {
     }
 
     pub async fn get_explore_feed(&self) -> Result<Vec<Track>, String> {
-        if let Some(cached) = self.explore_cache.get("explore") {
+        self.get_explore_feed_with_refresh(false).await
+    }
+
+    pub async fn get_explore_feed_with_refresh(&self, force_refresh: bool) -> Result<Vec<Track>, String> {
+        if force_refresh {
+            self.explore_cache.delete("explore");
+        } else if let Some(cached) = self.explore_cache.get("explore") {
             return Ok(cached);
         }
 
@@ -3168,7 +4565,7 @@ impl InnertubeClient {
             }
         }
 
-        trending.truncate(24);
+        trending.truncate(36);
         if !trending.is_empty() {
             self.explore_cache.set("explore".to_string(), trending.clone());
         }
@@ -3181,6 +4578,8 @@ impl InnertubeClient {
         likes: &[SeedTrackInput],
         vibes: &[String],
         skipped_ids: &[String],
+        recent_shown_ids: &[String],
+        refresh: bool,
         cursor: &str,
     ) -> Result<SearchResult, String> {
         if !cursor.is_empty() {
@@ -3206,6 +4605,11 @@ impl InnertubeClient {
             .filter(|id| !id.is_empty())
             .cloned()
             .collect();
+        let recent_shown_set: HashSet<String> = recent_shown_ids
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect();
 
         let mut artist_scores: HashMap<String, f64> = HashMap::new();
         let mut artist_display: HashMap<String, String> = HashMap::new();
@@ -3221,12 +4625,13 @@ impl InnertubeClient {
                 }
             }
         }
-        for t in history.iter().take(25) {
+        for t in history.iter().take(35) {
             if let Some(a) = &t.artist {
                 let clean = a.trim();
                 let key = clean.to_lowercase();
                 if !key.is_empty() && key != "unknown artist" {
-                    *artist_scores.entry(key.clone()).or_insert(0.0) += 1.5;
+                    let count_boost = (t.play_count.unwrap_or(1).clamp(1, 16) as f64).sqrt();
+                    *artist_scores.entry(key.clone()).or_insert(0.0) += 1.5 * count_boost;
                     artist_display
                         .entry(key)
                         .or_insert_with(|| clean.to_string());
@@ -3234,51 +4639,95 @@ impl InnertubeClient {
             }
         }
 
-        let mut all_seeds: Vec<String> = Vec::new();
-        let mut seed_artists: HashSet<String> = HashSet::new();
-        for t in likes.iter().take(12).chain(history.iter().take(20)) {
+        let mut seed_pool: Vec<(String, String, f64)> = Vec::new();
+        let mut seen_pool: HashSet<String> = HashSet::new();
+        for (idx, t) in likes.iter().take(24).enumerate() {
             let Some(id) = t.id.as_deref() else {
                 continue;
             };
-            if id.is_empty() || skipped_set.contains(id) || all_seeds.iter().any(|s| s == id) {
+            if id.is_empty() || skipped_set.contains(id) || !seen_pool.insert(id.to_string()) {
                 continue;
             }
             let artist_key = t.artist.as_deref().unwrap_or("").to_lowercase();
-            if seed_artists.contains(&artist_key) && all_seeds.len() < 4 {
+            let w = (3.2 + (1.4 - (idx as f64) * 0.05).max(0.4))
+                * if recent_shown_set.contains(id) { 0.45 } else { 1.0 };
+            seed_pool.push((id.to_string(), artist_key, w));
+        }
+        for (idx, t) in history.iter().take(35).enumerate() {
+            let Some(id) = t.id.as_deref() else {
+                continue;
+            };
+            if id.is_empty() || skipped_set.contains(id) || !seen_pool.insert(id.to_string()) {
                 continue;
             }
-            seed_artists.insert(artist_key);
-            all_seeds.push(id.to_string());
-            if all_seeds.len() >= 10 {
-                break;
-            }
+            let artist_key = t.artist.as_deref().unwrap_or("").to_lowercase();
+            let count_boost = (t.play_count.unwrap_or(1).clamp(1, 16) as f64).sqrt();
+            let w = (1.6 * count_boost + (1.4 - (idx as f64) * 0.03).max(0.4))
+                * if recent_shown_set.contains(id) { 0.45 } else { 1.0 };
+            seed_pool.push((id.to_string(), artist_key, w));
         }
 
-        let mut ranked_artists: Vec<(String, f64)> = artist_scores
-            .iter()
-            .filter_map(|(k, &score)| artist_display.get(k).map(|disp| (disp.clone(), score)))
-            .collect();
-        ranked_artists.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let (initial_seeds, mut candidate_seeds, mut artist_queries) = {
+            let mut rng = rand::thread_rng();
+            let weights: Vec<f64> = seed_pool.iter().map(|(_, _, w)| *w).collect();
+            let picked = weighted_sample_indices(&weights, 14, &mut rng);
 
-        let mut artist_queries: VecDeque<String> = VecDeque::new();
-        let mut query_seen: HashSet<String> = HashSet::new();
-        for (artist_name, _) in ranked_artists.into_iter().take(6) {
-            if query_seen.insert(artist_name.to_lowercase()) {
-                artist_queries.push_back(artist_name);
+            let mut init = Vec::new();
+            let mut rest = VecDeque::new();
+            let mut seed_artists = HashSet::new();
+            for &idx in &picked {
+                let (ref id, ref artist_key, _) = seed_pool[idx];
+                if init.len() < 3 && (!seed_artists.contains(artist_key) || seed_pool.len() <= 3) {
+                    seed_artists.insert(artist_key.clone());
+                    init.push(id.clone());
+                } else {
+                    rest.push_back(id.clone());
+                }
             }
-        }
-        for v in vibes.iter().take(8) {
-            let clean = v.trim();
-            if !clean.is_empty() && query_seen.insert(clean.to_lowercase()) {
-                artist_queries.push_back(clean.to_string());
+            for &idx in &picked {
+                if init.len() >= 3 {
+                    break;
+                }
+                let id = &seed_pool[idx].0;
+                if !init.contains(id) {
+                    init.push(id.clone());
+                }
             }
-        }
 
+            let mut ranked_artists: Vec<(String, f64)> = artist_scores
+                .iter()
+                .filter_map(|(k, &score)| {
+                    artist_display
+                        .get(k)
+                        .map(|disp| (disp.clone(), score + rng.gen_range(-1.2..=1.2)))
+                })
+                .collect();
+            ranked_artists.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+            let mut aq_vec: Vec<String> = Vec::new();
+            let mut query_seen: HashSet<String> = HashSet::new();
+            for (artist_name, _) in ranked_artists.into_iter().take(8) {
+                if query_seen.insert(artist_name.to_lowercase()) {
+                    aq_vec.push(artist_name);
+                }
+            }
+            let mut vibe_list: Vec<String> = vibes
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            vibe_list.shuffle(&mut rng);
+            for clean in vibe_list.into_iter().take(8) {
+                if query_seen.insert(clean.to_lowercase()) {
+                    aq_vec.push(clean);
+                }
+            }
+            if refresh && aq_vec.len() > 1 {
+                aq_vec.shuffle(&mut rng);
+            }
+            (init, rest, VecDeque::from(aq_vec))
+        };
         let mut candidates: HashMap<String, (Track, f64)> = HashMap::new();
-        let initial_seed_count = all_seeds.len().min(3);
-        let initial_seeds: Vec<String> = all_seeds.iter().take(initial_seed_count).cloned().collect();
-        let mut candidate_seeds: VecDeque<String> =
-            all_seeds.into_iter().skip(initial_seed_count).collect();
         let mut search_cursor: Option<String> = None;
 
         if !initial_seeds.is_empty() {
@@ -3339,7 +4788,7 @@ impl InnertubeClient {
         }
 
         if candidates.is_empty() {
-            if let Ok(feed) = self.get_explore_feed().await {
+            if let Ok(feed) = self.get_explore_feed_with_refresh(refresh).await {
                 for (idx, t) in feed.into_iter().enumerate() {
                     if !skipped_set.contains(&t.id) {
                         let w = 2.0 - (idx as f64) * 0.05;
@@ -3349,19 +4798,28 @@ impl InnertubeClient {
             }
         }
 
-        let mut ranked: Vec<(Track, f64)> = candidates
-            .into_values()
-            .map(|(track, score)| {
-                let mut total = score;
-                let a_key = track.artist.to_lowercase();
-                total += artist_scores.get(&a_key).copied().unwrap_or(0.0).min(6.0);
-                if recent_ids.contains(&track.id) {
-                    total -= 5.0;
-                }
-                (track, total)
-            })
-            .collect();
-        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let ranked: Vec<(Track, f64)> = {
+            let mut rng = rand::thread_rng();
+            let jitter_amp = if refresh { 2.2 } else { 1.2 };
+            let mut list: Vec<(Track, f64)> = candidates
+                .into_values()
+                .map(|(track, score)| {
+                    let mut total = score;
+                    let a_key = track.artist.to_lowercase();
+                    total += artist_scores.get(&a_key).copied().unwrap_or(0.0).min(6.0);
+                    if recent_ids.contains(&track.id) {
+                        total -= 5.0;
+                    }
+                    if recent_shown_set.contains(&track.id) {
+                        total -= 7.0;
+                    }
+                    total += rng.gen_range(-jitter_amp..=jitter_amp);
+                    (track, total)
+                })
+                .collect();
+            list.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            list
+        };
 
         let mut batch = Vec::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
@@ -3461,19 +4919,23 @@ impl InnertubeClient {
                 break;
             }
 
-            fetched.sort_by(|a, b| {
-                let sa = session
-                    .artist_scores
-                    .get(&a.artist.to_lowercase())
-                    .copied()
-                    .unwrap_or(0.0);
-                let sb = session
-                    .artist_scores
-                    .get(&b.artist.to_lowercase())
-                    .copied()
-                    .unwrap_or(0.0);
-                sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
-            });
+            let fetched = {
+                let mut rng = rand::thread_rng();
+                let mut scored: Vec<(Track, f64)> = fetched
+                    .into_iter()
+                    .map(|t| {
+                        let base = session
+                            .artist_scores
+                            .get(&t.artist.to_lowercase())
+                            .copied()
+                            .unwrap_or(0.0);
+                        let jitter: f64 = rng.gen_range(-0.8..=0.8);
+                        (t, base + jitter)
+                    })
+                    .collect();
+                scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                scored.into_iter().map(|(t, _)| t).collect::<Vec<_>>()
+            };
 
             for t in fetched {
                 if session.skipped_ids.contains(&t.id) || session.seen_ids.contains(&t.id) {
@@ -3523,22 +4985,40 @@ impl InnertubeClient {
         original_id: &str,
         query: &str,
     ) -> Vec<Track> {
+        let mut candidates = self.search_ytmusic_fallback_candidates(original_id, query).await;
+        if let Ok((items, _)) = self.ytweb_search_videos(query).await {
+            let mut seen: HashSet<String> = candidates.iter().map(|t| t.id.clone()).collect();
+            seen.insert(original_id.to_string());
+            for t in items {
+                if seen.insert(t.id.clone()) {
+                    candidates.push(t);
+                }
+            }
+        }
+        candidates
+    }
+
+    /// Searches YouTube Music Songs + Videos shelves in parallel without parsing heavy desktop YT web search JSON.
+    pub async fn search_ytmusic_fallback_candidates(
+        &self,
+        original_id: &str,
+        query: &str,
+    ) -> Vec<Track> {
         let q = query.trim();
         if q.is_empty() {
             return vec![];
         }
 
-        let (song_res, ytm_res, yt_res) = tokio::join!(
+        let (song_res, ytm_res) = tokio::join!(
             self.ytmusic_search_shelf(q, PARAM_MUSIC_SONG, "song"),
-            self.ytmusic_search_shelf(q, PARAM_MUSIC_VIDEO, "video"),
-            self.ytweb_search_videos(q)
+            self.ytmusic_search_shelf(q, PARAM_MUSIC_VIDEO, "video")
         );
 
         let mut candidates = Vec::new();
         let mut seen = HashSet::new();
         seen.insert(original_id.to_string());
 
-        for res in [song_res, ytm_res, yt_res] {
+        for res in [song_res, ytm_res] {
             if let Ok((items, _)) = res {
                 for t in items {
                     if seen.insert(t.id.clone()) {
@@ -3580,26 +5060,20 @@ impl InnertubeClient {
 
     pub async fn get_track_metadata(&self, video_id: &str) -> Option<TrackHint> {
         for use_ytmusic in [true, false] {
-            if let Ok(json) = self
-                .post_innertube(
+            if let Ok(parsed) = self
+                .post_innertube_typed::<PlayerApiResponse>(
                     use_ytmusic,
                     "/player",
                     json!({ "videoId": video_id, "racyCheckOk": true, "contentCheckOk": true }),
                 )
                 .await
             {
-                if let Some(vd) = json.get("videoDetails") {
-                    let title = vd.get("title").and_then(|v| v.as_str()).map(str::to_string);
-                    let artist = vd.get("author").and_then(|v| v.as_str()).map(str::to_string);
-                    let duration_seconds = vd
-                        .get("lengthSeconds")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| s.parse::<u64>().ok());
-                    if title.as_ref().is_some_and(|t| !t.is_empty()) {
+                if let Some(vd) = parsed.video_details {
+                    if vd.title.as_ref().is_some_and(|t| !t.is_empty()) {
                         return Some(TrackHint {
-                            title,
-                            artist,
-                            duration_seconds,
+                            title: vd.title,
+                            artist: vd.author,
+                            duration_seconds: vd.length_seconds,
                         });
                     }
                 }
@@ -3819,7 +5293,7 @@ impl InnertubeClient {
         client_kind: PlayerClientKind,
         video_id: &str,
         now_ms: u64,
-    ) -> Option<Value> {
+    ) -> Option<PlayerApiResponse> {
         let sess = self.session.read().await.clone();
         let (client_json, client_id, client_ver, ua, health, send_origin) = match client_kind {
             PlayerClientKind::VisionOs => (
@@ -3939,10 +5413,11 @@ impl InnertubeClient {
             return None;
         }
 
-        let json: Value = res.json().await.ok()?;
-        let status = json
-            .pointer("/playabilityStatus/status")
-            .and_then(|v| v.as_str())
+        let parsed: PlayerApiResponse = res.json().await.ok()?;
+        let status = parsed
+            .playability_status
+            .as_ref()
+            .and_then(|s| s.status.as_deref())
             .unwrap_or("");
         if status != "OK" {
             // Do not penalize client health for per-video restrictions (age/region/login)
@@ -3950,7 +5425,7 @@ impl InnertubeClient {
         }
 
         health.record_success();
-        Some(json)
+        Some(parsed)
     }
 
     async fn try_direct_player_client(
@@ -3960,14 +5435,14 @@ impl InnertubeClient {
         client_kind: PlayerClientKind,
         now_ms: u64,
     ) -> Option<ExtractedMedia> {
-        let json = self.post_player_request(client_kind, video_id, now_ms).await?;
+        let resp = self.post_player_request(client_kind, video_id, now_ms).await?;
         let (ua, client_label) = match client_kind {
             PlayerClientKind::VisionOs => (VISIONOS_UA, "visionos"),
             PlayerClientKind::AndroidVr => (ANDROID_VR_UA, "android_vr"),
             PlayerClientKind::Ios => (IOS_UA, "ios"),
             PlayerClientKind::Android => (ANDROID_UA, "android"),
         };
-        let mut media = parse_player_adaptive_formats(&json, video_id, ua)?;
+        let mut media = parse_player_adaptive_formats_typed(&resp, video_id, ua)?;
         media.client_used = client_label.to_string();
         if has_preferred_audio_codec(&media.audio_formats, preferred_codec) {
             Some(media)
@@ -3982,11 +5457,11 @@ impl InnertubeClient {
         preferred_codec: &str,
         now_ms: u64,
     ) -> Option<ExtractedMedia> {
-        let json = self
+        let resp = self
             .post_player_request(PlayerClientKind::VisionOs, video_id, now_ms)
             .await?;
 
-        if let Some(mut media) = parse_player_adaptive_formats(&json, video_id, VISIONOS_UA) {
+        if let Some(mut media) = parse_player_adaptive_formats_typed(&resp, video_id, VISIONOS_UA) {
             media.client_used = "visionos".to_string();
             if has_preferred_audio_codec(&media.audio_formats, preferred_codec) {
                 return Some(media);
@@ -3997,12 +5472,13 @@ impl InnertubeClient {
             return None;
         }
 
-        let master_hls = json
-            .pointer("/streamingData/hlsManifestUrl")
-            .and_then(|v| v.as_str())
+        let master_hls = resp
+            .streaming_data
+            .as_ref()
+            .and_then(|s| s.hls_manifest_url.as_deref())
             .filter(|s| !s.is_empty())?;
         self.extract_hls_media(
-            &json,
+            &resp,
             video_id,
             master_hls,
             VISIONOS_UA,
@@ -4037,11 +5513,11 @@ impl InnertubeClient {
         preferred_codec: &str,
         now_ms: u64,
     ) -> Option<ExtractedMedia> {
-        let json = self
+        let resp = self
             .post_player_request(PlayerClientKind::Ios, video_id, now_ms)
             .await?;
 
-        let mut media = parse_player_adaptive_formats(&json, video_id, IOS_UA);
+        let mut media = parse_player_adaptive_formats_typed(&resp, video_id, IOS_UA);
 
         // Prefer direct AAC/Opus adaptive formats for fastest (~450-600ms) MSE startup
         if let Some(ref mut m) = media {
@@ -4056,12 +5532,13 @@ impl InnertubeClient {
             return None;
         }
 
-        let master_hls = json
-            .pointer("/streamingData/hlsManifestUrl")
-            .and_then(|v| v.as_str())
+        let master_hls = resp
+            .streaming_data
+            .as_ref()
+            .and_then(|s| s.hls_manifest_url.as_deref())
             .filter(|s| !s.is_empty())?;
         self.extract_hls_media(
-            &json,
+            &resp,
             video_id,
             master_hls,
             IOS_UA,
@@ -4082,15 +5559,16 @@ impl InnertubeClient {
         if self.ios_health.is_cooled_down(now_ms) {
             return None;
         }
-        let json = self
+        let resp = self
             .post_player_request(PlayerClientKind::Ios, video_id, now_ms)
             .await?;
-        let master_hls = json
-            .pointer("/streamingData/hlsManifestUrl")
-            .and_then(|v| v.as_str())
+        let master_hls = resp
+            .streaming_data
+            .as_ref()
+            .and_then(|s| s.hls_manifest_url.as_deref())
             .filter(|s| !s.is_empty())?;
         self.extract_hls_media(
-            &json,
+            &resp,
             video_id,
             master_hls,
             IOS_UA,
@@ -4104,7 +5582,7 @@ impl InnertubeClient {
     #[allow(clippy::too_many_arguments)]
     async fn extract_hls_media(
         &self,
-        json: &Value,
+        resp: &PlayerApiResponse,
         video_id: &str,
         master_hls: &str,
         ua: &str,
@@ -4167,7 +5645,7 @@ impl InnertubeClient {
             hls_is_fmp4: parsed.is_fmp4,
         };
 
-        let (title, artist, duration, thumbnail) = extract_player_video_details(json, video_id);
+        let (title, artist, duration, thumbnail) = extract_player_video_details_typed(resp, video_id);
         Some(ExtractedMedia {
             id: video_id.to_string(),
             title,
@@ -4179,6 +5657,94 @@ impl InnertubeClient {
             client_used: client_label.to_string(),
         })
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayerApiResponse {
+    playability_status: Option<PlayerPlayabilityStatus>,
+    video_details: Option<PlayerVideoDetails>,
+    streaming_data: Option<PlayerStreamingData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PlayerPlayabilityStatus {
+    status: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayerVideoDetails {
+    title: Option<String>,
+    author: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_flex")]
+    length_seconds: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayerStreamingData {
+    #[serde(default)]
+    adaptive_formats: Vec<PlayerAdaptiveFormat>,
+    hls_manifest_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayerAudioTrack {
+    id: Option<String>,
+    audio_is_default: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayerAdaptiveFormat {
+    itag: Option<u64>,
+    url: Option<String>,
+    mime_type: Option<String>,
+    average_bitrate: Option<f64>,
+    bitrate: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_flex")]
+    audio_sample_rate: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_flex")]
+    content_length: Option<u64>,
+    is_drc: Option<bool>,
+    audio_track: Option<PlayerAudioTrack>,
+}
+
+fn deserialize_opt_u64_flex<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptU64Visitor;
+    impl<'de> serde::de::Visitor<'de> for OptU64Visitor {
+        type Value = Option<u64>;
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("an integer or numeric string")
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2>(self, d: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            d.deserialize_any(self)
+        }
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(u64::try_from(v).ok())
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(v.trim().parse::<u64>().ok())
+        }
+    }
+    deserializer.deserialize_option(OptU64Visitor)
 }
 
 const VISIONOS_UA: &str =
@@ -4205,6 +5771,127 @@ fn has_preferred_audio_codec(formats: &[AudioFormatInfo], preferred_codec: &str)
         } else {
             f.ext == "m4a" || f.acodec.contains("mp4a") || f.acodec.contains("aac")
         }
+    })
+}
+
+fn extract_player_video_details_typed(
+    resp: &PlayerApiResponse,
+    video_id: &str,
+) -> (String, String, u64, String) {
+    let vd = resp.video_details.as_ref();
+    let title = vd.and_then(|d| d.title.clone()).unwrap_or_default();
+    let artist = vd.and_then(|d| d.author.clone()).unwrap_or_default();
+    let duration = vd.and_then(|d| d.length_seconds).unwrap_or(0);
+    let thumbnail = format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg");
+    (title, artist, duration, thumbnail)
+}
+
+fn parse_player_adaptive_formats_typed(
+    resp: &PlayerApiResponse,
+    video_id: &str,
+    user_agent: &str,
+) -> Option<ExtractedMedia> {
+    let adaptive = &resp.streaming_data.as_ref()?.adaptive_formats;
+    if adaptive.is_empty() {
+        return None;
+    }
+
+    let mut headers = HashMap::new();
+    if !user_agent.is_empty() {
+        headers.insert("User-Agent".to_string(), user_agent.to_string());
+    }
+
+    let has_default_track_marker = adaptive.iter().any(|f| {
+        f.audio_track
+            .as_ref()
+            .and_then(|t| t.audio_is_default)
+            == Some(true)
+    });
+
+    let mut audio_formats = Vec::new();
+    for fmt in adaptive {
+        let Some(url) = fmt.url.as_deref().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let mime_type = fmt.mime_type.as_deref().unwrap_or("");
+        if !mime_type.starts_with("audio/") {
+            continue;
+        }
+        if has_default_track_marker {
+            if let Some(ref track_obj) = fmt.audio_track {
+                if track_obj.audio_is_default == Some(false) {
+                    continue;
+                }
+            }
+        }
+
+        let itag = fmt.itag.map(|n| n.to_string()).unwrap_or_default();
+        let ext = if mime_type.contains("audio/mp4") {
+            "m4a".to_string()
+        } else if mime_type.contains("audio/webm") {
+            "webm".to_string()
+        } else {
+            continue;
+        };
+
+        let acodec = extract_codecs_param(mime_type).unwrap_or_else(|| {
+            if ext == "webm" {
+                "opus".to_string()
+            } else {
+                "mp4a.40.2".to_string()
+            }
+        });
+
+        let bitrate_bps = fmt.average_bitrate.or(fmt.bitrate).unwrap_or(0.0);
+        let abr = if bitrate_bps > 0.0 {
+            bitrate_bps / 1000.0
+        } else {
+            128.0
+        };
+
+        let asr = fmt.audio_sample_rate.map(|n| n as u32).unwrap_or(48000);
+        let filesize = fmt.content_length.unwrap_or(0);
+        let is_drc = fmt.is_drc.unwrap_or(false)
+            || fmt
+                .audio_track
+                .as_ref()
+                .and_then(|t| t.id.as_deref())
+                .is_some_and(|s| s.to_ascii_lowercase().contains("drc"));
+
+        audio_formats.push(AudioFormatInfo {
+            format_id: itag,
+            ext,
+            acodec,
+            abr,
+            asr,
+            filesize,
+            filesize_approx: filesize,
+            protocol: "https".to_string(),
+            url: url.to_string(),
+            available_at: 0,
+            http_headers: headers.clone(),
+            is_drc,
+            hls_segments: Vec::new(),
+            hls_seg_durations: Vec::new(),
+            hls_init_url: None,
+            hls_is_fmp4: false,
+        });
+    }
+
+    if audio_formats.is_empty() {
+        return None;
+    }
+
+    let (title, artist, duration, thumbnail) = extract_player_video_details_typed(resp, video_id);
+    Some(ExtractedMedia {
+        id: video_id.to_string(),
+        title,
+        artist,
+        album: String::new(),
+        duration,
+        thumbnail,
+        audio_formats,
+        client_used: String::new(),
     })
 }
 
@@ -5509,11 +7196,12 @@ fn detect_user_topics(
 
     let mut out: Vec<TopicShelf> = ranked
         .into_iter()
-        .take(5)
+        .take(8)
         .map(|(def, _)| TopicShelf {
             id: def.id.to_string(),
             label: def.label.to_string(),
             query: def.query.to_string(),
+            params: None,
             tracks: vec![],
             next_cursor: None,
             has_more: false,
@@ -5521,7 +7209,7 @@ fn detect_user_topics(
         .collect();
 
     // Append user-added custom tags (or restore catalog matches if user re-added them)
-    for raw in custom_topics.iter().take(16) {
+    for raw in custom_topics.iter() {
         let clean = raw.trim();
         if clean.is_empty() {
             continue;
@@ -5537,6 +7225,7 @@ fn detect_user_topics(
                     id: def.id.to_string(),
                     label: def.label.to_string(),
                     query: def.query.to_string(),
+                    params: None,
                     tracks: vec![],
                     next_cursor: None,
                     has_more: false,
@@ -5556,6 +7245,7 @@ fn detect_user_topics(
                 id,
                 label: clean.to_string(),
                 query: format!("{clean} songs"),
+                params: None,
                 tracks: vec![],
                 next_cursor: None,
                 has_more: false,
@@ -5563,8 +7253,8 @@ fn detect_user_topics(
         }
     }
 
-    for default_id in ["pop", "kpop", "jpop", "lofi"] {
-        if out.len() >= 4 {
+    for default_id in ["pop", "kpop", "jpop", "lofi", "rnb", "indie"] {
+        if out.len() >= 6 {
             break;
         }
         if out.iter().any(|t| t.id == default_id) {
@@ -5576,6 +7266,7 @@ fn detect_user_topics(
                     id: def.id.to_string(),
                     label: def.label.to_string(),
                     query: def.query.to_string(),
+                    params: None,
                     tracks: vec![],
                     next_cursor: None,
                     has_more: false,
@@ -5664,6 +7355,263 @@ fn find_first_key<'a>(val: &'a Value, target: &str) -> Option<&'a Value> {
         }
         _ => None,
     }
+}
+
+fn find_nested_continuation(val: &Value) -> Option<String> {
+    if let Some(tok) = val
+        .get("nextContinuationData")
+        .or_else(|| val.get("reloadContinuationData"))
+        .and_then(|d| d.get("continuation"))
+        .and_then(|v| v.as_str())
+    {
+        if !tok.is_empty() {
+            return Some(tok.to_string());
+        }
+    }
+    if let Some(tok) = val
+        .pointer("/continuationEndpoint/continuationCommand/token")
+        .and_then(|v| v.as_str())
+    {
+        if !tok.is_empty() {
+            return Some(tok.to_string());
+        }
+    }
+    match val {
+        Value::Object(map) => {
+            for child in map.values() {
+                if let Some(tok) = find_nested_continuation(child) {
+                    return Some(tok);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                if let Some(tok) = find_nested_continuation(child) {
+                    return Some(tok);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn normalize_album_item(raw: &Value) -> Option<AlbumSummary> {
+    let item = raw
+        .get("musicTwoRowItemRenderer")
+        .or_else(|| raw.get("musicResponsiveListItemRenderer"))
+        .unwrap_or(raw);
+
+    let browse_id = item
+        .pointer("/navigationEndpoint/browseEndpoint/browseId")
+        .or_else(|| {
+            item.pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/navigationEndpoint/browseEndpoint/browseId")
+        })
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let page_type = item
+        .pointer("/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    if !is_valid_album_id(browse_id) && page_type != "MUSIC_PAGE_TYPE_ALBUM" {
+        return None;
+    }
+
+    let title = {
+        let t = extract_text(item.get("title"));
+        if !t.is_empty() {
+            t
+        } else {
+            extract_text(item.pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text"))
+        }
+    };
+    if title.is_empty() {
+        return None;
+    }
+
+    let subtitle = {
+        let s = extract_text(item.get("subtitle"));
+        if !s.is_empty() {
+            s
+        } else {
+            extract_text(item.pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text"))
+        }
+    };
+    let (thumb, hi_thumb) = extract_thumbnails(item, "");
+    Some(AlbumSummary {
+        id: browse_id.to_string(),
+        title,
+        subtitle,
+        thumbnail: if hi_thumb.is_empty() { thumb } else { hi_thumb },
+    })
+}
+
+fn normalize_library_artist_item(raw: &Value) -> Option<ArtistCard> {
+    let item = raw
+        .get("musicResponsiveListItemRenderer")
+        .or_else(|| raw.get("musicTwoRowItemRenderer"))
+        .unwrap_or(raw);
+
+    let raw_browse_id = item
+        .pointer("/navigationEndpoint/browseEndpoint/browseId")
+        .or_else(|| {
+            item.pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/navigationEndpoint/browseEndpoint/browseId")
+        })
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+
+    // YouTube Music library corpus artist IDs often arrive prefixed with "MPLA" (e.g. "MPLAUC...")
+    let browse_id = raw_browse_id
+        .strip_prefix("MPLA")
+        .filter(|rest| rest.starts_with("UC"))
+        .unwrap_or(raw_browse_id);
+
+    let page_type = item
+        .pointer("/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+        .or_else(|| {
+            item.pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+        })
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    if !is_valid_artist_id(browse_id)
+        && page_type != "MUSIC_PAGE_TYPE_ARTIST"
+        && page_type != "MUSIC_PAGE_TYPE_LIBRARY_ARTIST"
+    {
+        return None;
+    }
+
+    let name = {
+        let t = extract_text(item.get("title"));
+        if !t.is_empty() {
+            t
+        } else {
+            extract_text(item.pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text"))
+        }
+    };
+    if !is_valid_artist_name(&name) {
+        return None;
+    }
+
+    let raw_sub = {
+        let s = extract_text(item.get("subtitle"));
+        if !s.is_empty() {
+            s
+        } else {
+            extract_text(item.pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text"))
+        }
+    };
+    let subscribers = clean_artist_subtitle(&raw_sub);
+    let (thumb, hi_thumb) = extract_thumbnails(item, "");
+    Some(ArtistCard {
+        id: browse_id.to_string(),
+        name,
+        thumbnail: if hi_thumb.is_empty() { thumb } else { hi_thumb },
+        subscribers,
+    })
+}
+
+fn parse_home_sections_array(sec_arr: Option<&Vec<Value>>) -> Vec<HomeSection> {
+    let mut out = Vec::new();
+    let Some(secs) = sec_arr else {
+        return out;
+    };
+    for sec in secs {
+        let carousel = sec.get("musicCarouselShelfRenderer");
+        let shelf = sec.get("musicShelfRenderer");
+        let grid = sec
+            .get("gridRenderer")
+            .or_else(|| sec.pointer("/itemSectionRenderer/contents/0/gridRenderer"));
+
+        let (title, contents_opt) = if let Some(c) = carousel {
+            let t = extract_text(c.pointer("/header/musicCarouselShelfBasicHeaderRenderer/title"));
+            (t, c.get("contents").and_then(|v| v.as_array()))
+        } else if let Some(s) = shelf {
+            let t = extract_text(s.get("title"));
+            (t, s.get("contents").and_then(|v| v.as_array()))
+        } else if let Some(g) = grid {
+            let t = extract_text(g.pointer("/header/gridHeaderRenderer/title"));
+            (t, g.get("items").and_then(|v| v.as_array()))
+        } else {
+            continue;
+        };
+
+        let Some(items) = contents_opt else {
+            continue;
+        };
+        let mut tracks = Vec::new();
+        let mut playlists = Vec::new();
+        let mut albums = Vec::new();
+        let mut seen_tracks = HashSet::new();
+        let mut seen_pls = HashSet::new();
+        let mut seen_albs = HashSet::new();
+
+        for item in items {
+            if let Some(t) = normalize_track(item, "song") {
+                if seen_tracks.insert(t.id.clone()) {
+                    tracks.push(t);
+                }
+            } else if let Some(pl) = normalize_playlist_item(item) {
+                if seen_pls.insert(pl.id.clone()) {
+                    playlists.push(pl);
+                }
+            } else if let Some(al) = normalize_album_item(item) {
+                if seen_albs.insert(al.id.clone()) {
+                    albums.push(al);
+                }
+            }
+        }
+
+        if tracks.is_empty() && playlists.is_empty() && albums.is_empty() {
+            continue;
+        }
+        out.push(HomeSection {
+            title: if title.is_empty() {
+                "Mixes & Picks".to_string()
+            } else {
+                title
+            },
+            tracks,
+            playlists,
+            albums,
+        });
+    }
+    out
+}
+
+fn pick_topic_search_variant(base_query: &str) -> String {
+    let variants = ["", "top songs", "popular tracks", "essential hits"];
+    let mut rng = rand::thread_rng();
+    let suffix = variants.choose(&mut rng).copied().unwrap_or("");
+    let trimmed = base_query.trim();
+    if suffix.is_empty() || trimmed.to_lowercase().contains("hits") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed} {suffix}")
+    }
+}
+
+fn weighted_sample_indices(weights: &[f64], count: usize, rng: &mut impl Rng) -> Vec<usize> {
+    if weights.is_empty() || count == 0 {
+        return Vec::new();
+    }
+    let mut scored: Vec<(usize, f64)> = weights
+        .iter()
+        .enumerate()
+        .map(|(idx, &w)| {
+            let safe_w = w.max(0.05);
+            // Efraimidis-Spirakis weighted sampling without replacement: u^(1/w)
+            let u: f64 = rng.gen_range(1e-6_f64..1.0_f64);
+            let key = u.ln() / safe_w;
+            (idx, key)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    scored.into_iter().take(count).map(|(idx, _)| idx).collect()
 }
 
 #[cfg(test)]
@@ -5922,5 +7870,161 @@ seg/1.ts
         );
         assert!((parsed.segment_durations[0] - 5.012).abs() < 1e-6);
         assert!((parsed.segment_durations[1] - 4.988).abs() < 1e-6);
+    }
+
+    #[test]
+    fn weighted_sample_indices_respects_bounds_and_weights() {
+        let mut rng = rand::thread_rng();
+        let empty: Vec<f64> = vec![];
+        assert!(weighted_sample_indices(&empty, 3, &mut rng).is_empty());
+        assert!(weighted_sample_indices(&[1.0, 2.0], 0, &mut rng).is_empty());
+
+        let weights = vec![0.1, 100.0, 0.1, 0.1];
+        let mut heavy_hits = 0usize;
+        for _ in 0..40 {
+            let picked = weighted_sample_indices(&weights, 2, &mut rng);
+            assert_eq!(picked.len(), 2);
+            assert_ne!(picked[0], picked[1]);
+            assert!(picked.iter().all(|&i| i < weights.len()));
+            if picked[0] == 1 {
+                heavy_hits += 1;
+            }
+        }
+        assert!(heavy_hits >= 30, "expected heavy weight index 1 to dominate: {heavy_hits}");
+    }
+
+    #[test]
+    fn normalizes_library_artist_strips_mpla_prefix() {
+        let raw = json!({
+            "musicResponsiveListItemRenderer": {
+                "navigationEndpoint": {
+                    "browseEndpoint": {
+                        "browseId": "MPLAUC_abc123456",
+                        "browseEndpointContextSupportedConfigs": {
+                            "browseEndpointContextMusicConfig": {
+                                "pageType": "MUSIC_PAGE_TYPE_LIBRARY_ARTIST"
+                            }
+                        }
+                    }
+                },
+                "flexColumns": [
+                    {
+                        "musicResponsiveListItemFlexColumnRenderer": {
+                            "text": { "runs": [{ "text": "YOASOBI" }] }
+                        }
+                    },
+                    {
+                        "musicResponsiveListItemFlexColumnRenderer": {
+                            "text": { "runs": [{ "text": "12 songs in library" }] }
+                        }
+                    }
+                ],
+                "thumbnail": {
+                    "musicThumbnailRenderer": {
+                        "thumbnail": {
+                            "thumbnails": [{ "url": "https://lh3.googleusercontent.com/art=w120-h120", "width": 120, "height": 120 }]
+                        }
+                    }
+                }
+            }
+        });
+        let card = normalize_library_artist_item(&raw).expect("artist card");
+        assert_eq!(card.id, "UC_abc123456");
+        assert_eq!(card.name, "YOASOBI");
+        assert!(card.thumbnail.contains("=w544-h544"));
+    }
+
+    #[test]
+    fn normalizes_album_item_from_library_grid() {
+        let raw = json!({
+            "musicTwoRowItemRenderer": {
+                "navigationEndpoint": {
+                    "browseEndpoint": {
+                        "browseId": "MPREb_xyz9876",
+                        "browseEndpointContextSupportedConfigs": {
+                            "browseEndpointContextMusicConfig": {
+                                "pageType": "MUSIC_PAGE_TYPE_ALBUM"
+                            }
+                        }
+                    }
+                },
+                "title": { "runs": [{ "text": "THE BOOK" }] },
+                "subtitle": { "runs": [{ "text": "Album • YOASOBI • 2021" }] },
+                "thumbnailRenderer": {
+                    "musicThumbnailRenderer": {
+                        "thumbnail": {
+                            "thumbnails": [{ "url": "https://lh3.googleusercontent.com/alb=w226-h226", "width": 226, "height": 226 }]
+                        }
+                    }
+                }
+            }
+        });
+        let alb = normalize_album_item(&raw).expect("album summary");
+        assert_eq!(alb.id, "MPREb_xyz9876");
+        assert_eq!(alb.title, "THE BOOK");
+        assert_eq!(alb.subtitle, "Album • YOASOBI • 2021");
+        assert!(alb.thumbnail.contains("=w544-h544"));
+    }
+
+    #[test]
+    fn parses_home_sections_array_tracks_playlists_and_albums() {
+        let raw_sections = json!([
+            {
+                "musicCarouselShelfRenderer": {
+                    "header": {
+                        "musicCarouselShelfBasicHeaderRenderer": {
+                            "title": { "runs": [{ "text": "Mixed for you" }] }
+                        }
+                    },
+                    "contents": [
+                        {
+                            "musicTwoRowItemRenderer": {
+                                "navigationEndpoint": {
+                                    "browseEndpoint": {
+                                        "browseId": "VLRDCLAK5uy_mix123"
+                                    }
+                                },
+                                "title": { "runs": [{ "text": "My Supermix 1" }] },
+                                "subtitle": { "runs": [{ "text": "Playlist • YouTube Music" }] },
+                                "thumbnailRenderer": {
+                                    "musicThumbnailRenderer": {
+                                        "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/abc/hqdefault.jpg" }] }
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            "musicTwoRowItemRenderer": {
+                                "navigationEndpoint": {
+                                    "browseEndpoint": {
+                                        "browseId": "MPREb_alb1234",
+                                        "browseEndpointContextSupportedConfigs": {
+                                            "browseEndpointContextMusicConfig": {
+                                                "pageType": "MUSIC_PAGE_TYPE_ALBUM"
+                                            }
+                                        }
+                                    }
+                                },
+                                "title": { "runs": [{ "text": "New LP" }] },
+                                "subtitle": { "runs": [{ "text": "Album • Artist" }] },
+                                "thumbnailRenderer": {
+                                    "musicThumbnailRenderer": {
+                                        "thumbnail": { "thumbnails": [{ "url": "https://lh3.googleusercontent.com/x=w120-h120" }] }
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        ]);
+        let arr = raw_sections.as_array();
+        let sections = parse_home_sections_array(arr);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].title, "Mixed for you");
+        assert_eq!(sections[0].playlists.len(), 1);
+        assert_eq!(sections[0].playlists[0].id, "RDCLAK5uy_mix123");
+        assert_eq!(sections[0].albums.len(), 1);
+        assert_eq!(sections[0].albums[0].id, "MPREb_alb1234");
     }
 }

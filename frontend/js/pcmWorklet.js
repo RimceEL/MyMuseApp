@@ -100,7 +100,7 @@ class PcmStreamProcessor extends AudioWorkletProcessor {
   }
 
   _postStatus(force = false) {
-    if (!force && this.quantaSinceReport < 36) return;
+    if (!force && this.quantaSinceReport < 64) return;
     this.quantaSinceReport = 0;
     this.port.postMessage({
       type: 'status',

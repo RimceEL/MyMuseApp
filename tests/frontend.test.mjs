@@ -33,6 +33,10 @@ const {
   recordHistory,
   recordSkip,
   getListenAgainTracks,
+  setYouTubeAccountStatus,
+  mergeYouTubeSyncData,
+  clearYouTubeSyncDataOnLogout,
+  persistState,
   importPersonalData,
   exportPersonalData,
 } = await import('../frontend/js/state.js');
@@ -66,22 +70,35 @@ test('MyMuseApp frontend HTML IDs and i18n keys match cleanly across vi and en',
   assert.equal(tr('heroTitle', { name: 'Alex' }), "Alex's Music Space");
 });
 
-test('UI copy and defaults avoid YouTube/yt-dlp/ad-free slogans and use English/AAC/sans/light defaults', () => {
+test('UI copy and defaults avoid yt-dlp/ad-free terms and keep branding independent of YouTube outside explicit account sync controls', () => {
   const html = fs.readFileSync(path.join(frontendDir, 'index.html'), 'utf8');
+  const htmlWithoutYtSync = html
+    .replace(/<button id="yt-account-btn"[\s\S]*?<\/button>/i, '')
+    .replace(/<div class="setting-group">\s*<h4 data-i18n="secYtAccount">[\s\S]*?(?=<div class="setting-group">\s*<h4 data-i18n="secTheme">)/i, '');
   const visibleText = html
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
     .replace(/<[^>]+>/g, ' ');
-  const attrText = [...html.matchAll(/(?:title|placeholder|aria-label)="([^"]*)"/g)]
+  const visibleBrandingText = htmlWithoutYtSync
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ');
+  const attrText = [...htmlWithoutYtSync.matchAll(/(?:title|placeholder|aria-label)="([^"]*)"/g)]
     .map((m) => m[1])
     .join(' ');
-  const forbiddenRe = /youtube|yt-dlp|ytdlp|ytlp|ad-free|quảng cáo/i;
+  const engineForbiddenRe = /yt-dlp|ytdlp|ytlp|ad-free|quảng cáo/i;
+  const youtubeRe = /youtube/i;
 
-  assert.equal(forbiddenRe.test(visibleText), false, 'index.html visible text must not contain YouTube/yt-dlp/ad-free terms');
-  assert.equal(forbiddenRe.test(attrText), false, 'index.html attributes must not contain YouTube/yt-dlp/ad-free terms');
+  assert.equal(engineForbiddenRe.test(visibleText), false, 'index.html visible text must not contain yt-dlp/ad-free terms');
+  assert.equal(youtubeRe.test(visibleBrandingText), false, 'index.html branding outside YouTube account sync controls must not mention YouTube');
+  assert.equal(engineForbiddenRe.test(attrText) || youtubeRe.test(attrText), false, 'non-sync HTML attributes must not contain YouTube/yt-dlp/ad-free terms');
   for (const [lang, dict] of Object.entries(TRANSLATIONS)) {
     for (const [k, val] of Object.entries(dict)) {
-      assert.equal(forbiddenRe.test(val), false, `i18n ${lang}.${k} contains forbidden term: ${val}`);
+      assert.equal(engineForbiddenRe.test(val), false, `i18n ${lang}.${k} contains forbidden term: ${val}`);
+      const isYtSyncKey = k.startsWith('yt') || k.startsWith('toastYt') || k === 'secYtAccount';
+      if (!isYtSyncKey) {
+        assert.equal(youtubeRe.test(val), false, `i18n ${lang}.${k} outside account sync mentions YouTube: ${val}`);
+      }
     }
   }
 
@@ -1905,4 +1922,120 @@ test('AudioEngine skips WebAudio/PCM for default AppleWebKit MSE and PcmStreamPr
       Object.defineProperty(globalThis, 'navigator', prevNavDesc);
     }
   }
+});
+
+test('single unified MyMuse refresh, YouTube account sync UI, and lazy loading controls are wired cleanly', () => {
+  const html = fs.readFileSync(path.join(frontendDir, 'index.html'), 'utf8');
+  const appJs = fs.readFileSync(path.join(frontendDir, 'js/app.js'), 'utf8');
+  const apiJs = fs.readFileSync(path.join(frontendDir, 'js/api.js'), 'utf8');
+
+  // Single unified refresh on MyMuse icon (#brand-btn); old #refresh-smart-btn must be removed
+  assert.equal(html.includes('id="refresh-smart-btn"'), false, 'Separate #refresh-smart-btn should be removed from Made for You');
+  assert.equal(html.includes('id="brand-btn"'), true);
+  assert.match(appJs, /els\.brandBtn\.addEventListener\('click',\s*refreshAllCategories\)/);
+
+  // Lazy-load sentinels and dynamic sections in Home view + YouTube sync UI controls
+  for (const id of [
+    'yt-account-btn',
+    'yt-signin-btn',
+    'yt-complete-login-btn',
+    'yt-sync-now-btn',
+    'yt-signout-btn',
+    'yt-cookie-input',
+    'yt-import-cookie-btn',
+    'home-smart-more-wrap',
+    'home-smart-more-btn',
+    'home-smart-sentinel',
+    'home-dynamic-sections',
+    'home-dynamic-sentinel-wrap',
+    'home-dynamic-sentinel',
+    'home-recent-more-wrap',
+    'home-recent-sentinel',
+    'home-favorites-more-wrap',
+    'home-favorites-sentinel',
+  ]) {
+    assert.equal(html.includes(`id="${id}"`), true, `Missing HTML id: ${id}`);
+  }
+
+  for (const fnName of [
+    'fetchMoreRecommendations',
+    'fetchMoreHomeSections',
+    'fetchTopicsCatalog',
+    'fetchPlaylistPage',
+    'fetchYouTubeStatus',
+    'syncYouTubeData',
+    'openYouTubeLoginNative',
+    'importYouTubeCookiesNative',
+    'logoutYouTubeNative',
+  ]) {
+    assert.equal(apiJs.includes(`function ${fnName}`), true, `Missing api.js helper: ${fnName}`);
+  }
+});
+
+test('state.js merges YouTube sync data lazily, preserves local items on signout, and supports randomized Listen Again', () => {
+  store.likes = [{ id: 'loc_like_1', title: 'Local Like', artist: 'Local Artist' }];
+  store.history = [{ id: 'loc_hist_1', title: 'Local Hist', artist: 'Local Artist' }];
+  store.followedArtists = [{ id: 'UC_local_1', name: 'Local Band' }];
+  store.savedAlbums = [{ id: 'MPREb_local_1', title: 'Local LP', artist: 'Local Band' }];
+  store.playlists = [{ id: 'pl_local_1', name: 'Road Trip', tracks: [{ id: 'loc_like_1', title: 'Local Like', artist: 'Local Artist' }] }];
+  store.playStats = {};
+  store.skippedIds = [];
+
+  const summary = mergeYouTubeSyncData({
+    account: {
+      signedIn: true,
+      accountName: 'Rim',
+      accountHandle: '@rim',
+      accountAvatar: 'https://lh3.googleusercontent.com/avatar',
+      connectedAtMs: 1700000000000,
+      lastSyncedAtMs: 1700000005000,
+    },
+    likes: [
+      { id: 'yt_like_1', title: 'YT Favorite', artist: 'YOASOBI' },
+      { id: 'loc_like_1', title: 'Local Like', artist: 'Local Artist' },
+    ],
+    history: [
+      { id: 'yt_hist_1', title: 'YT History Track', artist: 'Vaundy' },
+    ],
+    followedArtists: [
+      { id: 'UC_yoasobi', name: 'YOASOBI', thumbnail: 'https://lh3.googleusercontent.com/y', subscribers: '9M' },
+    ],
+    savedAlbums: [
+      { id: 'MPREb_yt_1', title: 'THE BOOK', subtitle: 'Album • YOASOBI', thumbnail: 'https://lh3.googleusercontent.com/b' },
+    ],
+    playlists: [
+      { id: 'PL_yt_mix_1', title: 'My Mixes', subtitle: '40 songs', thumbnail: 'https://lh3.googleusercontent.com/p' },
+    ],
+  });
+
+  assert.equal(store.ytAccount.signedIn, true);
+  assert.equal(store.ytAccount.accountName, 'Rim');
+  assert.equal(summary.playlistsCount, 1);
+  assert.equal(store.likes.some((t) => t.id === 'yt_like_1'), true);
+  assert.equal(store.likes.filter((t) => t.id === 'loc_like_1').length, 1);
+
+  // Synced playlist stores empty tracks lazily and keeps localStorage compact
+  const remotePl = store.playlists.find((p) => p.remoteId === 'PL_yt_mix_1');
+  assert.ok(remotePl);
+  assert.equal(remotePl.source, 'youtube');
+  assert.equal(remotePl.tracks.length, 0);
+
+  remotePl.tracks = [{ id: 'yt_like_1', title: 'YT Favorite', artist: 'YOASOBI' }];
+  persistState(true);
+  const persisted = JSON.parse(storageMap.get('mymuse_v2_state'));
+  const savedRemotePl = persisted.playlists.find((p) => p.remoteId === 'PL_yt_mix_1');
+  assert.equal(savedRemotePl.tracks.length, 0, 'Synced YouTube playlist tracks must not bloat localStorage');
+
+  // Weighted randomized Listen Again respects limits & excludes skipped tracks
+  store.skippedIds = ['yt_hist_1'];
+  const sampled = getListenAgainTracks(5, { randomize: true });
+  assert.ok(sampled.every((t) => t.id !== 'yt_hist_1'));
+
+  // Logout removes synced YouTube items while preserving local library items
+  clearYouTubeSyncDataOnLogout();
+  assert.equal(store.ytAccount.signedIn, false);
+  assert.equal(store.playlists.some((p) => p.id === 'pl_local_1'), true);
+  assert.equal(store.playlists.some((p) => p.remoteId === 'PL_yt_mix_1'), false);
+  assert.equal(store.likes.some((t) => t.id === 'loc_like_1'), true);
+  assert.equal(store.likes.some((t) => t.id === 'yt_like_1'), false);
 });

@@ -44,7 +44,7 @@ function sanitizeSlogan(raw) {
   return trimmed;
 }
 
-function sanitizeTagList(rawList, fallback = [], maxItems = 16) {
+function sanitizeTagList(rawList, fallback = [], maxItems = 32) {
   if (!Array.isArray(rawList)) return [...fallback];
   const seen = new Set();
   const out = [];
@@ -83,9 +83,9 @@ function sanitizePrefs(raw) {
     autoplay: p.autoplay !== undefined ? Boolean(p.autoplay) : DEFAULT_PREFS.autoplay,
     volume: Number.isFinite(vol) ? Math.max(0, Math.min(1, vol)) : DEFAULT_PREFS.volume,
     muted: Boolean(p.muted),
-    vibes: sanitizeTagList(p.vibes, DEFAULT_PREFS.vibes, 16),
-    customTopics: sanitizeTagList(p.customTopics, [], 16),
-    hiddenTopics: sanitizeTagList(p.hiddenTopics, [], 32),
+    vibes: sanitizeTagList(p.vibes, DEFAULT_PREFS.vibes, 32),
+    customTopics: sanitizeTagList(p.customTopics, [], 32),
+    hiddenTopics: sanitizeTagList(p.hiddenTopics, [], 64),
   };
 }
 
@@ -103,7 +103,7 @@ export function sanitizeTrack(track) {
         }))
     : [{ name: artistName, id: typeof track.artistId === 'string' ? track.artistId.trim() : '' }];
 
-  return {
+  const out = {
     id: track.id.trim(),
     title: String(track.title || 'Untitled'),
     artist: artistName,
@@ -117,19 +117,23 @@ export function sanitizeTrack(track) {
     highResThumbnail: String(track.highResThumbnail || track.thumbnail || ''),
     type: String(track.type || 'song'),
   };
+  if (track.ytSynced) out.ytSynced = true;
+  return out;
 }
 
 export function sanitizeAlbum(album) {
   if (!album || typeof album !== 'object' || typeof album.id !== 'string' || !album.id.trim()) {
     return null;
   }
-  return {
+  const out = {
     id: album.id.trim(),
     title: String(album.title || 'Album').trim().slice(0, 120),
     artist: String(album.artist || '').trim().slice(0, 120),
     subtitle: String(album.subtitle || '').trim().slice(0, 120),
     thumbnail: String(album.thumbnail || '').trim(),
   };
+  if (album.ytSynced) out.ytSynced = true;
+  return out;
 }
 
 export function sanitizeArtist(artist) {
@@ -137,12 +141,14 @@ export function sanitizeArtist(artist) {
   const name = String(artist.name || '').trim().slice(0, 120);
   const id = typeof artist.id === 'string' ? artist.id.trim().slice(0, 64) : '';
   if (!name && !id) return null;
-  return {
+  const out = {
     id,
     name: name || 'Artist',
     thumbnail: String(artist.thumbnail || '').trim(),
     subscribers: String(artist.subscribers || '').trim().slice(0, 80),
   };
+  if (artist.ytSynced) out.ytSynced = true;
+  return out;
 }
 
 function sanitizePlayStats(raw) {
@@ -157,21 +163,46 @@ function sanitizePlayStats(raw) {
     entries.push([track.id, { track, count, lastPlayedAt }]);
   }
   entries.sort((a, b) => (b[1].count - a[1].count) || (b[1].lastPlayedAt - a[1].lastPlayedAt));
-  return Object.fromEntries(entries.slice(0, 80));
+  return Object.fromEntries(entries.slice(0, 400));
 }
 
 function sanitizePlaylist(pl) {
   if (!pl || typeof pl !== 'object' || typeof pl.name !== 'string') return null;
+  const isRemote = pl.source === 'youtube' && typeof pl.remoteId === 'string' && pl.remoteId.trim();
   const tracks = Array.isArray(pl.tracks) ? pl.tracks.map(sanitizeTrack).filter(Boolean) : [];
-  return {
+  const out = {
     id: typeof pl.id === 'string' && pl.id.trim() ? pl.id.trim() : `pl_${Date.now()}`,
     name: pl.name.trim().slice(0, 80) || 'Playlist',
     tracks,
+  };
+  if (isRemote) {
+    out.source = 'youtube';
+    out.remoteId = pl.remoteId.trim().slice(0, 128);
+    if (typeof pl.subtitle === 'string' && pl.subtitle.trim()) {
+      out.subtitle = pl.subtitle.trim().slice(0, 120);
+    }
+    if (typeof pl.thumbnail === 'string' && pl.thumbnail.trim()) {
+      out.thumbnail = pl.thumbnail.trim();
+    }
+  }
+  return out;
+}
+
+function sanitizeYtAccount(raw) {
+  const a = raw && typeof raw === 'object' ? raw : {};
+  return {
+    signedIn: Boolean(a.signedIn),
+    accountName: typeof a.accountName === 'string' ? a.accountName.trim().slice(0, 80) : '',
+    accountHandle: typeof a.accountHandle === 'string' ? a.accountHandle.trim().slice(0, 80) : '',
+    accountAvatar: typeof a.accountAvatar === 'string' ? a.accountAvatar.trim() : '',
+    connectedAtMs: Number(a.connectedAtMs) || 0,
+    lastSyncedAtMs: Number(a.lastSyncedAtMs) || 0,
   };
 }
 
 const defaultState = () => ({
   prefs: { ...DEFAULT_PREFS },
+  ytAccount: sanitizeYtAccount(null),
   likes: [],
   savedAlbums: [],
   followedArtists: [],
@@ -217,6 +248,7 @@ function loadPersisted() {
     return {
       ...base,
       prefs: migrateLegacyPrefs(parsed.prefs),
+      ytAccount: sanitizeYtAccount(parsed.ytAccount),
       likes: Array.isArray(parsed.likes) ? parsed.likes.map(sanitizeTrack).filter(Boolean) : [],
       savedAlbums: Array.isArray(parsed.savedAlbums) ? parsed.savedAlbums.map(sanitizeAlbum).filter(Boolean) : [],
       followedArtists: Array.isArray(parsed.followedArtists) ? parsed.followedArtists.map(sanitizeArtist).filter(Boolean) : [],
@@ -241,15 +273,30 @@ let saveTimer = null;
 export function persistState(immediate = false) {
   const write = () => {
     try {
+      const compactPlaylists = store.playlists.slice(0, 200).map((pl) => {
+        if (pl?.source === 'youtube' && pl.remoteId) {
+          return {
+            id: pl.id,
+            remoteId: pl.remoteId,
+            source: 'youtube',
+            name: pl.name,
+            subtitle: pl.subtitle || '',
+            thumbnail: pl.thumbnail || '',
+            tracks: [],
+          };
+        }
+        return pl;
+      });
       const payload = {
         prefs: store.prefs,
-        likes: store.likes.slice(0, 300),
-        savedAlbums: store.savedAlbums.slice(0, 100),
-        followedArtists: store.followedArtists.slice(0, 100),
-        playlists: store.playlists.slice(0, 50),
-        history: store.history.slice(0, 100),
+        ytAccount: store.ytAccount,
+        likes: store.likes.slice(0, 1000),
+        savedAlbums: store.savedAlbums.slice(0, 400),
+        followedArtists: store.followedArtists.slice(0, 400),
+        playlists: compactPlaylists,
+        history: store.history.slice(0, 500),
         playStats: sanitizePlayStats(store.playStats),
-        skippedIds: store.skippedIds.slice(0, 40),
+        skippedIds: store.skippedIds.slice(0, 100),
         queue: store.queue.slice(0, 80),
         currentIndex: store.currentIndex,
         shuffle: store.shuffle,
@@ -368,11 +415,35 @@ export function syncFollowedArtistMeta(artist) {
   }
 }
 
-export function getListenAgainTracks(limit = 10) {
+export function getListenAgainTracks(limit = 10, { randomize = false } = {}) {
   const skipped = new Set(store.skippedIds || []);
   const stats = Object.values(store.playStats || {})
-    .filter((e) => e?.track?.id && !skipped.has(e.track.id))
-    .sort((a, b) => (b.count - a.count) || (b.lastPlayedAt - a.lastPlayedAt));
+    .filter((e) => e?.track?.id && !skipped.has(e.track.id));
+
+  if (randomize && stats.length > 0) {
+    const now = Date.now();
+    const weighted = stats
+      .map((e) => {
+        const ageHours = Math.max(0, (now - (e.lastPlayedAt || 0)) / 3_600_000);
+        const recencyBoost = 1 + Math.max(0, 1 - ageHours / 336); // mild recency weight over 14 days
+        const countFactor = Math.max(1, e.count >= 2 ? e.count : 0.75);
+        const w = countFactor * recencyBoost;
+        const key = Math.log(Math.max(1e-6, Math.random())) / w;
+        return { entry: e, key };
+      })
+      .sort((a, b) => b.key - a.key);
+    const out = [];
+    const seen = new Set();
+    for (const { entry } of weighted) {
+      if (seen.has(entry.track.id)) continue;
+      seen.add(entry.track.id);
+      out.push({ ...entry.track, _playCount: entry.count });
+      if (out.length >= limit) return out;
+    }
+    if (out.length >= Math.min(limit, 6)) return out;
+  }
+
+  stats.sort((a, b) => (b.count - a.count) || (b.lastPlayedAt - a.lastPlayedAt));
 
   const replayed = stats.filter((e) => e.count >= 2);
   const out = [];
@@ -418,10 +489,151 @@ export function getListenAgainTracks(limit = 10) {
   return out;
 }
 
+export function setYouTubeAccountStatus(status) {
+  store.ytAccount = sanitizeYtAccount(status);
+  persistState(true);
+  return store.ytAccount;
+}
+
+export function mergeYouTubeSyncData(syncResult) {
+  if (!syncResult || typeof syncResult !== 'object') {
+    return { likesCount: 0, historyCount: 0, artistsCount: 0, albumsCount: 0, playlistsCount: 0 };
+  }
+  if (syncResult.account) {
+    store.ytAccount = sanitizeYtAccount(syncResult.account);
+  }
+
+  // Merge liked tracks
+  const existingLikeIds = new Set(store.likes.map((t) => t.id));
+  const incomingLikes = (Array.isArray(syncResult.likes) ? syncResult.likes : [])
+    .map((t) => sanitizeTrack({ ...t, ytSynced: true }))
+    .filter(Boolean);
+  let mergedLikes = 0;
+  for (const t of incomingLikes.reverse()) {
+    if (!existingLikeIds.has(t.id)) {
+      existingLikeIds.add(t.id);
+      store.likes.unshift(t);
+      mergedLikes += 1;
+    }
+  }
+  store.likes = store.likes.slice(0, 1000);
+
+  // Merge listening history + seed lightweight playStats so Listen Again works cleanly
+  const existingHistIds = new Set(store.history.map((t) => t.id));
+  const incomingHist = (Array.isArray(syncResult.history) ? syncResult.history : [])
+    .map((t) => sanitizeTrack({ ...t, ytSynced: true }))
+    .filter(Boolean);
+  if (!store.playStats || typeof store.playStats !== 'object') {
+    store.playStats = {};
+  }
+  let mergedHistory = 0;
+  const now = Date.now();
+  const remoteHistTail = [];
+  for (const [idx, t] of incomingHist.entries()) {
+    if (!store.playStats[t.id]) {
+      store.playStats[t.id] = {
+        track: t,
+        count: idx < 12 ? 2 : 1,
+        lastPlayedAt: now - idx * 60_000,
+      };
+    }
+    if (!existingHistIds.has(t.id)) {
+      existingHistIds.add(t.id);
+      remoteHistTail.push(t);
+      mergedHistory += 1;
+    }
+  }
+  store.history = [...store.history, ...remoteHistTail].slice(0, 500);
+
+  // Merge followed / library artists
+  let mergedArtists = 0;
+  for (const rawArtist of Array.isArray(syncResult.followedArtists) ? syncResult.followedArtists : []) {
+    const clean = sanitizeArtist({ ...rawArtist, ytSynced: true });
+    if (!clean) continue;
+    const idx = findFollowedArtistIndex(clean.id, clean.name);
+    if (idx >= 0) {
+      const cur = store.followedArtists[idx];
+      store.followedArtists[idx] = {
+        ...cur,
+        id: clean.id || cur.id,
+        thumbnail: clean.thumbnail || cur.thumbnail,
+        subscribers: clean.subscribers || cur.subscribers,
+      };
+    } else {
+      store.followedArtists.push(clean);
+      mergedArtists += 1;
+    }
+  }
+  store.followedArtists = store.followedArtists.slice(0, 400);
+
+  // Merge saved albums
+  const existingAlbumIds = new Set(store.savedAlbums.map((a) => a.id));
+  let mergedAlbums = 0;
+  for (const rawAlb of Array.isArray(syncResult.savedAlbums) ? syncResult.savedAlbums : []) {
+    const clean = sanitizeAlbum({ ...rawAlb, ytSynced: true });
+    if (!clean || existingAlbumIds.has(clean.id)) continue;
+    existingAlbumIds.add(clean.id);
+    store.savedAlbums.push(clean);
+    mergedAlbums += 1;
+  }
+  store.savedAlbums = store.savedAlbums.slice(0, 400);
+
+  // Merge remote library playlists lazily (tracks fetched only when opened or played)
+  const localPlaylists = store.playlists.filter((p) => p?.source !== 'youtube');
+  const prevRemoteByRemoteId = new Map(
+    store.playlists
+      .filter((p) => p?.source === 'youtube' && p.remoteId)
+      .map((p) => [p.remoteId, p])
+  );
+  const remotePlaylists = [];
+  const seenPlIds = new Set();
+  for (const pl of Array.isArray(syncResult.playlists) ? syncResult.playlists : []) {
+    const remoteId = String(pl?.id || '').trim();
+    const title = String(pl?.title || pl?.name || '').trim();
+    if (!remoteId || !title || seenPlIds.has(remoteId)) continue;
+    seenPlIds.add(remoteId);
+    const prev = prevRemoteByRemoteId.get(remoteId);
+    remotePlaylists.push({
+      id: `ytpl_${remoteId}`,
+      remoteId,
+      source: 'youtube',
+      name: title.slice(0, 80),
+      subtitle: String(pl?.subtitle || '').trim().slice(0, 120),
+      thumbnail: String(pl?.highResThumbnail || pl?.thumbnail || '').trim(),
+      tracks: Array.isArray(prev?.tracks) ? prev.tracks : [],
+    });
+  }
+  store.playlists = [...localPlaylists, ...remotePlaylists].slice(0, 200);
+
+  persistState(true);
+  return {
+    likesCount: mergedLikes || incomingLikes.length,
+    historyCount: mergedHistory || incomingHist.length,
+    artistsCount: mergedArtists,
+    albumsCount: mergedAlbums,
+    playlistsCount: remotePlaylists.length,
+  };
+}
+
+export function clearYouTubeSyncDataOnLogout() {
+  store.ytAccount = sanitizeYtAccount(null);
+  store.playlists = store.playlists.filter((pl) => pl?.source !== 'youtube');
+  store.likes = store.likes.filter((t) => !t?.ytSynced);
+  store.history = store.history.filter((t) => !t?.ytSynced);
+  store.savedAlbums = store.savedAlbums.filter((a) => !a?.ytSynced);
+  store.followedArtists = store.followedArtists.filter((a) => !a?.ytSynced);
+  for (const [id, entry] of Object.entries(store.playStats || {})) {
+    if (entry?.track?.ytSynced) {
+      delete store.playStats[id];
+    }
+  }
+  persistState(true);
+}
+
 export function recordHistory(track) {
   const clean = sanitizeTrack(track);
   if (!clean) return;
-  store.history = [clean, ...store.history.filter((t) => t.id !== clean.id)].slice(0, 80);
+  store.history = [clean, ...store.history.filter((t) => t.id !== clean.id)].slice(0, 500);
   if (!store.playStats || typeof store.playStats !== 'object') {
     store.playStats = {};
   }
@@ -437,7 +649,7 @@ export function recordHistory(track) {
 
 export function recordSkip(videoId) {
   if (!videoId) return;
-  store.skippedIds = [videoId, ...store.skippedIds.filter((id) => id !== videoId)].slice(0, 40);
+  store.skippedIds = [videoId, ...store.skippedIds.filter((id) => id !== videoId)].slice(0, 100);
   const stat = store.playStats?.[videoId];
   if (stat && Date.now() - (stat.lastPlayedAt || 0) < 25000) {
     if (stat.count > 1) {
@@ -476,19 +688,19 @@ export function importPersonalData(jsonText) {
     store.prefs = sanitizePrefs(parsed.prefs);
   }
   if (Array.isArray(parsed.likes)) {
-    store.likes = parsed.likes.map(sanitizeTrack).filter(Boolean).slice(0, 300);
+    store.likes = parsed.likes.map(sanitizeTrack).filter(Boolean).slice(0, 1000);
   }
   if (Array.isArray(parsed.savedAlbums)) {
-    store.savedAlbums = parsed.savedAlbums.map(sanitizeAlbum).filter(Boolean).slice(0, 100);
+    store.savedAlbums = parsed.savedAlbums.map(sanitizeAlbum).filter(Boolean).slice(0, 400);
   }
   if (Array.isArray(parsed.followedArtists)) {
-    store.followedArtists = parsed.followedArtists.map(sanitizeArtist).filter(Boolean).slice(0, 100);
+    store.followedArtists = parsed.followedArtists.map(sanitizeArtist).filter(Boolean).slice(0, 400);
   }
   if (Array.isArray(parsed.playlists)) {
-    store.playlists = parsed.playlists.map(sanitizePlaylist).filter(Boolean).slice(0, 50);
+    store.playlists = parsed.playlists.map(sanitizePlaylist).filter(Boolean).slice(0, 200);
   }
   if (Array.isArray(parsed.history)) {
-    store.history = parsed.history.map(sanitizeTrack).filter(Boolean).slice(0, 100);
+    store.history = parsed.history.map(sanitizeTrack).filter(Boolean).slice(0, 500);
   }
   if (parsed.playStats && typeof parsed.playStats === 'object') {
     store.playStats = sanitizePlayStats(parsed.playStats);

@@ -243,7 +243,7 @@ impl YtdlpRunner {
             return Err(ExtractError { kind, message: msg });
         }
 
-        let info: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|e| {
+        let info: YtdlpRawInfo = serde_json::from_slice(&output.stdout).map_err(|e| {
             ExtractError {
                 kind: ExtractErrorKind::Other,
                 message: format!("Invalid yt-dlp JSON output: {e}"),
@@ -257,164 +257,156 @@ impl YtdlpRunner {
     }
 }
 
-fn parse_ytdlp_info(video_id: &str, info: &serde_json::Value) -> Option<ExtractedMedia> {
-    if !info.is_object() {
-        return None;
-    }
+#[derive(Debug, Deserialize, Default)]
+struct YtdlpRawInfo {
+    id: Option<String>,
+    track: Option<String>,
+    title: Option<String>,
+    artist: Option<String>,
+    creator: Option<String>,
+    uploader: Option<String>,
+    channel: Option<String>,
+    album: Option<String>,
+    duration: Option<f64>,
+    thumbnail: Option<String>,
+    #[serde(default)]
+    http_headers: HashMap<String, String>,
+    #[serde(default)]
+    formats: Vec<YtdlpRawFormat>,
+}
 
-    let base_headers = extract_headers(info.get("http_headers"));
+#[derive(Debug, Deserialize, Default)]
+struct YtdlpRawFormat {
+    url: Option<String>,
+    vcodec: Option<String>,
+    format_id: Option<String>,
+    protocol: Option<String>,
+    acodec: Option<String>,
+    format_note: Option<String>,
+    ext: Option<String>,
+    abr: Option<f64>,
+    tbr: Option<f64>,
+    asr: Option<f64>,
+    filesize: Option<u64>,
+    filesize_approx: Option<u64>,
+    available_at: Option<u64>,
+    #[serde(default)]
+    http_headers: HashMap<String, String>,
+}
+
+fn parse_ytdlp_info(video_id: &str, info: &YtdlpRawInfo) -> Option<ExtractedMedia> {
+    let base_headers = &info.http_headers;
     let mut audio_formats = Vec::new();
 
-    if let Some(formats) = info.get("formats").and_then(|v| v.as_array()) {
-        for fmt in formats {
-            let Some(url) = fmt.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let vcodec = fmt.get("vcodec").and_then(|v| v.as_str()).unwrap_or("");
-            if !vcodec.is_empty() && vcodec != "none" {
-                continue;
-            }
-
-            let fmt_id = fmt
-                .get("format_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let protocol = fmt
-                .get("protocol")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let acodec_raw = fmt.get("acodec").and_then(|v| v.as_str()).unwrap_or("");
-            let format_note = fmt
-                .get("format_note")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-
-            let is_hls_audio = protocol == "m3u8_native"
-                && (fmt_id == "234"
-                    || fmt_id == "233"
-                    || fmt_id == "235"
-                    || (!acodec_raw.is_empty() && acodec_raw != "none"));
-            if !is_hls_audio && (acodec_raw.is_empty() || acodec_raw == "none") {
-                continue;
-            }
-
-            let ext = if is_hls_audio {
-                let raw_ext = fmt.get("ext").and_then(|v| v.as_str()).unwrap_or("");
-                if raw_ext.is_empty() || raw_ext == "mp4" {
-                    "m4a".to_string()
-                } else {
-                    raw_ext.to_string()
-                }
-            } else {
-                fmt.get("ext")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string()
-            };
-
-            let acodec = if is_hls_audio && (acodec_raw.is_empty() || acodec_raw == "none") {
-                "aac".to_string()
-            } else {
-                acodec_raw.to_string()
-            };
-
-            let raw_abr = fmt
-                .get("abr")
-                .and_then(|v| v.as_f64())
-                .or_else(|| fmt.get("tbr").and_then(|v| v.as_f64()))
-                .unwrap_or(0.0);
-            let abr = if is_hls_audio && raw_abr <= 0.0 {
-                match fmt_id.as_str() {
-                    "235" => 256.0,
-                    "234" => 132.0,
-                    _ => 48.0,
-                }
-            } else {
-                raw_abr
-            };
-
-            let asr = fmt
-                .get("asr")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as u32)
-                .unwrap_or(if is_hls_audio { 44100 } else { 0 });
-
-            let filesize = fmt.get("filesize").and_then(|v| v.as_u64()).unwrap_or(0);
-            let filesize_approx = fmt
-                .get("filesize_approx")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let available_at = fmt
-                .get("available_at")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let is_drc = fmt_id.ends_with("-drc")
-                || format_note.to_ascii_lowercase().contains("drc");
-
-            let fmt_headers = extract_headers(fmt.get("http_headers"));
-            let http_headers = if fmt_headers.is_empty() {
-                base_headers.clone()
-            } else {
-                fmt_headers
-            };
-
-            audio_formats.push(AudioFormatInfo {
-                format_id: fmt_id,
-                ext,
-                acodec,
-                abr,
-                asr,
-                filesize,
-                filesize_approx,
-                protocol,
-                url: url.to_string(),
-                available_at,
-                http_headers,
-                is_drc,
-                hls_segments: Vec::new(),
-                hls_seg_durations: Vec::new(),
-                hls_init_url: None,
-                hls_is_fmp4: false,
-            });
+    for fmt in &info.formats {
+        let Some(url) = fmt.url.as_deref().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let vcodec = fmt.vcodec.as_deref().unwrap_or("");
+        if !vcodec.is_empty() && vcodec != "none" {
+            continue;
         }
+
+        let fmt_id = fmt.format_id.as_deref().unwrap_or("").to_string();
+        let protocol = fmt.protocol.as_deref().unwrap_or("").to_string();
+        let acodec_raw = fmt.acodec.as_deref().unwrap_or("");
+        let format_note = fmt.format_note.as_deref().unwrap_or("");
+
+        let is_hls_audio = protocol == "m3u8_native"
+            && (fmt_id == "234"
+                || fmt_id == "233"
+                || fmt_id == "235"
+                || (!acodec_raw.is_empty() && acodec_raw != "none"));
+        if !is_hls_audio && (acodec_raw.is_empty() || acodec_raw == "none") {
+            continue;
+        }
+
+        let ext = if is_hls_audio {
+            let raw_ext = fmt.ext.as_deref().unwrap_or("");
+            if raw_ext.is_empty() || raw_ext == "mp4" {
+                "m4a".to_string()
+            } else {
+                raw_ext.to_string()
+            }
+        } else {
+            fmt.ext.as_deref().unwrap_or("").to_string()
+        };
+
+        let acodec = if is_hls_audio && (acodec_raw.is_empty() || acodec_raw == "none") {
+            "aac".to_string()
+        } else {
+            acodec_raw.to_string()
+        };
+
+        let raw_abr = fmt.abr.or(fmt.tbr).unwrap_or(0.0);
+        let abr = if is_hls_audio && raw_abr <= 0.0 {
+            match fmt_id.as_str() {
+                "235" => 256.0,
+                "234" => 132.0,
+                _ => 48.0,
+            }
+        } else {
+            raw_abr
+        };
+
+        let asr = fmt
+            .asr
+            .map(|n| n.max(0.0).round() as u32)
+            .unwrap_or(if is_hls_audio { 44100 } else { 0 });
+
+        let filesize = fmt.filesize.unwrap_or(0);
+        let filesize_approx = fmt.filesize_approx.unwrap_or(0);
+        let available_at = fmt.available_at.unwrap_or(0);
+        let is_drc =
+            fmt_id.ends_with("-drc") || format_note.to_ascii_lowercase().contains("drc");
+
+        let http_headers = if fmt.http_headers.is_empty() {
+            base_headers.clone()
+        } else {
+            fmt.http_headers.clone()
+        };
+
+        audio_formats.push(AudioFormatInfo {
+            format_id: fmt_id,
+            ext,
+            acodec,
+            abr,
+            asr,
+            filesize,
+            filesize_approx,
+            protocol,
+            url: url.to_string(),
+            available_at,
+            http_headers,
+            is_drc,
+            hls_segments: Vec::new(),
+            hls_seg_durations: Vec::new(),
+            hls_init_url: None,
+            hls_is_fmp4: false,
+        });
     }
 
-    let id = info
-        .get("id")
-        .and_then(|v| v.as_str())
-        .unwrap_or(video_id)
-        .to_string();
+    let id = info.id.as_deref().unwrap_or(video_id).to_string();
     let title = info
-        .get("track")
-        .and_then(|v| v.as_str())
-        .or_else(|| info.get("title").and_then(|v| v.as_str()))
+        .track
+        .as_deref()
+        .or(info.title.as_deref())
         .unwrap_or("")
         .to_string();
     let artist = info
-        .get("artist")
-        .and_then(|v| v.as_str())
-        .or_else(|| info.get("creator").and_then(|v| v.as_str()))
-        .or_else(|| info.get("uploader").and_then(|v| v.as_str()))
-        .or_else(|| info.get("channel").and_then(|v| v.as_str()))
+        .artist
+        .as_deref()
+        .or(info.creator.as_deref())
+        .or(info.uploader.as_deref())
+        .or(info.channel.as_deref())
         .unwrap_or("")
         .to_string();
-    let album = info
-        .get("album")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    let album = info.album.as_deref().unwrap_or("").to_string();
     let duration = info
-        .get("duration")
-        .and_then(|v| v.as_f64())
+        .duration
         .map(|d| d.max(0.0).round() as u64)
         .unwrap_or(0);
-    let thumbnail = info
-        .get("thumbnail")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    let thumbnail = info.thumbnail.as_deref().unwrap_or("").to_string();
 
     Some(ExtractedMedia {
         id,
@@ -426,17 +418,4 @@ fn parse_ytdlp_info(video_id: &str, info: &serde_json::Value) -> Option<Extracte
         audio_formats,
         client_used: "ytdlp".to_string(),
     })
-}
-
-fn extract_headers(val: Option<&serde_json::Value>) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let Some(obj) = val.and_then(|v| v.as_object()) else {
-        return map;
-    };
-    for (k, v) in obj {
-        if let Some(s) = v.as_str() {
-            map.insert(k.clone(), s.to_string());
-        }
-    }
-    map
 }

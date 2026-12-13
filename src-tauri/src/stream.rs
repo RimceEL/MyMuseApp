@@ -12,7 +12,7 @@ use crate::ytdlp::{AudioFormatInfo, ExtractErrorKind, ExtractedMedia, YtdlpRunne
 use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::stream;
 use regex::Regex;
 use reqwest::Client;
@@ -318,10 +318,9 @@ impl StreamPacer {
         Self {
             start: tokio::time::Instant::now(),
             emitted: 0,
-            // ~16s of decoded f32le PCM gives instant startup/seek headroom while bounding
-            // macOS NSURLSession / WebKit.Networking ahead-buffering on long tracks.
-            burst_bytes: (sample_rate as u64) * 8 * 16,
-            bytes_per_sec: realtime_bps * 1.35,
+            // ~3s burst (~1.15 MB @ 48kHz) keeps startup instant without pegging ffmpeg/AudioWorklet CPU
+            burst_bytes: (sample_rate as u64) * 8 * 3,
+            bytes_per_sec: realtime_bps * 1.15,
         }
     }
 
@@ -1398,7 +1397,15 @@ impl StreamPipeline {
                     }
                 }
                 for candidate in candidates {
-                    if let Ok(data) = self.ytdlp.extract(&candidate.id).await {
+                    let fast_data = self
+                        .innertube
+                        .try_fast_innertube_extract(&candidate.id, preferred_codec)
+                        .await;
+                    let extracted = match fast_data {
+                        Some(d) => Ok(d),
+                        None => self.ytdlp.extract(&candidate.id).await,
+                    };
+                    if let Ok(data) = extracted {
                         if !bypass_fast_extract {
                             self.fallback_id_map
                                 .set(video_id.to_string(), candidate.id.clone());
@@ -2824,6 +2831,7 @@ impl StreamPipeline {
                 && total_size <= PROGRESSIVE_CACHE_THRESHOLD_BYTES
                 && ff_owned.is_some();
 
+            let is_pcm_mode = matches!(live_mode, LiveStreamMode::Pcm { .. });
             let p_prod = pipeline.clone();
             let prod_video_id = video_id.to_string();
             let mut prod_active = active.clone();
@@ -2908,12 +2916,13 @@ impl StreamPipeline {
                 let mut chunks_sent: u32 = 0;
 
                 if total_size > 0 {
-                    let max_lookahead_chunks: usize =
-                        if total_size > PROGRESSIVE_CACHE_THRESHOLD_BYTES {
-                            3
-                        } else {
-                            4
-                        };
+                    let max_lookahead_chunks: usize = if is_pcm_mode {
+                        2
+                    } else if total_size > PROGRESSIVE_CACHE_THRESHOLD_BYTES {
+                        3
+                    } else {
+                        4
+                    };
                     const WORKERS_COUNT: usize = 2;
 
                     'outer: while next_offset < total_size && !cancel.is_cancelled() {
@@ -6208,11 +6217,13 @@ impl StreamPipeline {
                             Arc::new(Mutex::new(HashMap::new()));
                         let next_to_fetch = Arc::new(AtomicUsize::new(0));
                         let next_to_commit = Arc::new(AtomicUsize::new(0));
+                        let commit_wake = Arc::new(tokio::sync::Notify::new());
                         let commit_lock = Arc::new(Mutex::new(()));
                         let shared_file = Arc::new(Mutex::new(file));
                         let shared_ranges = Arc::new(ranges);
-                        // Keep background prefetch gentle (2 workers) so it never starves foreground streaming.
-                        let max_workers = if st.is_bg_prefetch { 2 } else { 5 };
+                        // Keep worker & lookahead counts gentle so background/progressive cache never spikes CPU/RAM
+                        let max_workers = if st.is_bg_prefetch { 2 } else { 3 };
+                        let max_lookahead: usize = if st.is_bg_prefetch { 2 } else { 4 };
                         let workers_n = shared_ranges.len().min(max_workers);
 
                         let mut workers = Vec::with_capacity(workers_n);
@@ -6225,6 +6236,7 @@ impl StreamPipeline {
                             let rc = ready_chunks.clone();
                             let ntf = next_to_fetch.clone();
                             let ntc = next_to_commit.clone();
+                            let cw = commit_wake.clone();
                             let cl = commit_lock.clone();
                             let sf = shared_file.clone();
                             let st_ref = st.clone();
@@ -6249,6 +6261,23 @@ impl StreamPipeline {
                                     let idx = ntf.fetch_add(1, Ordering::Relaxed);
                                     if idx >= sr.len() {
                                         break;
+                                    }
+                                    loop {
+                                        let notified = cw.notified();
+                                        if idx < ntc.load(Ordering::Acquire).saturating_add(max_lookahead) {
+                                            break;
+                                        }
+                                        if st_ref.abort_flag.load(Ordering::Acquire)
+                                            || p_ref.is_progressive_abandoned(&st_ref)
+                                        {
+                                            st_ref.trigger_abort();
+                                            return Err("Download superseded".to_string());
+                                        }
+                                        tokio::select! {
+                                            biased;
+                                            _ = worker_cancel.cancelled() => return Err("Download superseded".to_string()),
+                                            _ = notified => {}
+                                        }
                                     }
                                     let (rs, re) = sr[idx];
                                     let range = format!("bytes={rs}-{re}");
@@ -6282,6 +6311,7 @@ impl StreamPipeline {
 
                                     // Commit sequential chunks to disk file
                                     let _commit_guard = cl.lock().await;
+                                    let mut committed_any = false;
                                     loop {
                                         let target_idx = ntc.load(Ordering::Relaxed);
                                         let maybe_buf = {
@@ -6302,7 +6332,11 @@ impl StreamPipeline {
                                             .fetch_add(buf.len() as u64, Ordering::Relaxed)
                                             + buf.len() as u64;
                                         let _ = st_ref.progress_tx.send((now_b, false, None));
-                                        ntc.fetch_add(1, Ordering::Relaxed);
+                                        ntc.fetch_add(1, Ordering::Release);
+                                        committed_any = true;
+                                    }
+                                    if committed_any {
+                                        cw.notify_waiters();
                                     }
                                 }
                                 Ok::<(), String>(())
@@ -7099,23 +7133,32 @@ fn spawn_ffmpeg_stdout_reader(
     bytes_emitted: Option<Arc<AtomicU64>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut buf = vec![0u8; 32 * 1024];
+        // First read uses 16KB for instant time-to-first-byte; subsequent reads use 64KB
+        // zero-copy BytesMut slices to halve async wakeups, HTTP chunk overhead, and JS transfers.
+        let mut first = true;
+        let mut buf = BytesMut::with_capacity(16 * 1024);
         loop {
             if out_cancel.is_cancelled() {
                 break;
             }
+            let target_cap = if first { 16 * 1024 } else { 64 * 1024 };
+            if buf.capacity() < target_cap {
+                buf.reserve(target_cap - buf.len());
+            }
             let read_res = tokio::select! {
                 biased;
                 _ = out_cancel.cancelled() => break,
-                res = stdout.read(&mut buf) => res,
+                res = stdout.read_buf(&mut buf) => res,
             };
             match read_res {
                 Ok(0) => break,
                 Ok(n) => {
+                    first = false;
+                    let chunk = buf.split().freeze();
                     let send_ok = tokio::select! {
                         biased;
                         _ = out_cancel.cancelled() => false,
-                        res = tx.send(Ok(Bytes::copy_from_slice(&buf[..n]))) => res.is_ok(),
+                        res = tx.send(Ok(chunk)) => res.is_ok(),
                     };
                     if !send_ok {
                         cancelled_flag.store(true, Ordering::Release);
@@ -9704,10 +9747,10 @@ mod tests {
     #[test]
     fn stream_pacer_allows_initial_burst_then_throttles_long_streams() {
         let mut pcm = StreamPacer::pcm(48_000);
-        // Within 16s burst (~6.14 MB): no pacing sleep needed
-        assert!(pcm.delay_for_len(4 * 1024 * 1024).is_none());
+        // Within 3s burst (~1.15 MB): no pacing sleep needed
+        assert!(pcm.delay_for_len(768 * 1024).is_none());
         // Beyond burst: must schedule future deadline instead of pumping unlimited RAM
-        assert!(pcm.delay_for_len(4 * 1024 * 1024).is_some());
+        assert!(pcm.delay_for_len(768 * 1024).is_some());
 
         let mut mse = StreamPacer::long_mse();
         assert!(mse.delay_for_len(1024 * 1024).is_none());

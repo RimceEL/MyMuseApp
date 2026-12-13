@@ -436,10 +436,14 @@ export class AudioEngine extends EventTarget {
       analyser.fftSize = 128;
       analyser.smoothingTimeConstant = 0.82;
 
-      // Keep raw pre-EQ RMS meter alive in WebKit via a zero-gain sink to destination
+      // Keep raw pre-EQ RMS meter alive only when Sound Check normalization is enabled
       source.connect(meterAnalyser);
       meterAnalyser.connect(meterSink);
-      meterSink.connect(ctx.destination);
+      this._meterConnected = false;
+      if (this.normalize) {
+        meterSink.connect(ctx.destination);
+        this._meterConnected = true;
+      }
 
       let tail = source;
       tail.connect(eqPreGain);
@@ -542,6 +546,24 @@ export class AudioEngine extends EventTarget {
     if (this.normalizeGain) {
       const targetGain = this.normalize ? this._normGain : 1;
       this._setAudioParam(this.normalizeGain.gain, targetGain, 0.08, immediate);
+    }
+
+    if (this.meterSink && this.ctx) {
+      if (this.normalize && !this._meterConnected) {
+        try {
+          this.meterSink.connect(this.ctx.destination);
+          this._meterConnected = true;
+        } catch {
+          // Ignore connect errors
+        }
+      } else if (!this.normalize && this._meterConnected && typeof this.meterSink.disconnect === 'function') {
+        try {
+          this.meterSink.disconnect();
+          this._meterConnected = false;
+        } catch {
+          // Ignore disconnect errors
+        }
+      }
     }
   }
 
@@ -1070,7 +1092,7 @@ export class AudioEngine extends EventTarget {
       myLoadSeq === this._loadSeq &&
       this._pcmActive &&
       myGen === this._pcmGen &&
-      this._pcmQueuedFrames / (this._pcmSampleRate || 48000) > 12
+      this._pcmQueuedFrames / (this._pcmSampleRate || 48000) > 6
     ) {
       await new Promise((resolve) => {
         let timer = null;
@@ -1180,7 +1202,7 @@ export class AudioEngine extends EventTarget {
     this._pcmCurrentTime = this._pcmBaseTime + this._pcmPlayedFrames / sr;
     this._pcmBufferedEnd = this._pcmCurrentTime + this._pcmQueuedFrames / sr;
 
-    if (this._pcmQueuedFrames / sr < 8) {
+    if (this._pcmQueuedFrames / sr < 3.5) {
       this._wakePcmPacer();
     }
 

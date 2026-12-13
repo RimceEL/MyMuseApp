@@ -14,6 +14,9 @@ import {
   recordHistory,
   recordSkip,
   sanitizeTrack,
+  setYouTubeAccountStatus,
+  mergeYouTubeSyncData,
+  clearYouTubeSyncDataOnLogout,
   exportPersonalData,
   importPersonalData,
 } from './state.js';
@@ -47,6 +50,10 @@ const els = {
 
   navHomeBtn: document.getElementById('nav-home-btn'),
   navExploreBtn: document.getElementById('nav-explore-btn'),
+  ytAccountBtn: document.getElementById('yt-account-btn'),
+  ytAccountAvatar: document.getElementById('yt-account-avatar'),
+  ytAccountDot: document.getElementById('yt-account-dot'),
+  ytAccountBtnLabel: document.getElementById('yt-account-btn-label'),
   navPersonalizeBtn: document.getElementById('nav-personalize-btn'),
 
   mainStage: document.getElementById('main-stage'),
@@ -66,18 +73,30 @@ const els = {
   playHitsBtn: document.getElementById('play-hits-btn'),
   homeSmartSection: document.getElementById('home-smart-section'),
   homeSmartGrid: document.getElementById('home-smart-grid'),
-  refreshSmartBtn: document.getElementById('refresh-smart-btn'),
   playSmartBtn: document.getElementById('play-smart-btn'),
+  homeSmartMoreWrap: document.getElementById('home-smart-more-wrap'),
+  homeSmartMoreBtn: document.getElementById('home-smart-more-btn'),
+  homeSmartSentinel: document.getElementById('home-smart-sentinel'),
   homeTopicsSection: document.getElementById('home-topics-section'),
   homeTopicPills: document.getElementById('home-topic-pills'),
   homeTopicGrid: document.getElementById('home-topic-grid'),
   playTopicBtn: document.getElementById('play-topic-btn'),
   homeArtistsSection: document.getElementById('home-artists-section'),
   homeArtistsGrid: document.getElementById('home-artists-grid'),
+  homeDynamicSections: document.getElementById('home-dynamic-sections'),
+  homeDynamicSentinelWrap: document.getElementById('home-dynamic-sentinel-wrap'),
+  homeDynamicMoreBtn: document.getElementById('home-dynamic-more-btn'),
+  homeDynamicSentinel: document.getElementById('home-dynamic-sentinel'),
   homeRecentSection: document.getElementById('home-recent-section'),
   homeRecentGrid: document.getElementById('home-recent-grid'),
+  homeRecentMoreWrap: document.getElementById('home-recent-more-wrap'),
+  homeRecentMoreBtn: document.getElementById('home-recent-more-btn'),
+  homeRecentSentinel: document.getElementById('home-recent-sentinel'),
   homeFavoritesSection: document.getElementById('home-favorites-section'),
   homeFavoritesGrid: document.getElementById('home-favorites-grid'),
+  homeFavoritesMoreWrap: document.getElementById('home-favorites-more-wrap'),
+  homeFavoritesMoreBtn: document.getElementById('home-favorites-more-btn'),
+  homeFavoritesSentinel: document.getElementById('home-favorites-sentinel'),
   clearHistoryQuick: document.getElementById('clear-history-quick'),
   playFavoritesBtn: document.getElementById('play-favorites-btn'),
 
@@ -181,6 +200,16 @@ const els = {
   langBtns: document.querySelectorAll('.lang-btn'),
   prefName: document.getElementById('pref-name'),
   prefSlogan: document.getElementById('pref-slogan'),
+  ytModalAvatar: document.getElementById('yt-modal-avatar'),
+  ytModalAvatarFallback: document.getElementById('yt-modal-avatar-fallback'),
+  ytAccountName: document.getElementById('yt-account-name'),
+  ytAccountSub: document.getElementById('yt-account-sub'),
+  ytSigninBtn: document.getElementById('yt-signin-btn'),
+  ytCompleteLoginBtn: document.getElementById('yt-complete-login-btn'),
+  ytSyncNowBtn: document.getElementById('yt-sync-now-btn'),
+  ytSignoutBtn: document.getElementById('yt-signout-btn'),
+  ytCookieInput: document.getElementById('yt-cookie-input'),
+  ytImportCookieBtn: document.getElementById('yt-import-cookie-btn'),
   themeSwatches: document.querySelectorAll('.theme-swatch'),
   prefAccent: document.getElementById('pref-accent'),
   resetAccentBtn: document.getElementById('reset-accent-btn'),
@@ -219,6 +248,7 @@ let searchFilter = 'all';
 let currentResults = [];
 let smartRecommendations = [];
 let todaysHits = [];
+let homeSections = [];
 let topicShelves = [];
 let activeTopicId = '';
 const topicTracksCache = new Map(); // topicId -> { tracks, nextCursor, hasMore, loading }
@@ -226,9 +256,18 @@ let topicAbortCtrl = null;
 let artistsForYou = [];
 let currentArtistInfo = null;
 let currentAlbumInfo = null;
+const recentShownIds = [];
 const replayPager = { allTracks: [], visibleCount: 10 };
 const hitsPager = { cursor: null, hasMore: false, loading: false, seenIds: new Set() };
+const smartPager = { cursor: null, hasMore: false, loading: false, seenIds: new Set() };
+const homeSectionsPager = { cursor: null, hasMore: false, loading: false, seenTitles: new Set() };
+const topicsCatalogPager = { offset: 0, hasMore: true, loading: false };
+const recentHomePager = { visibleCount: 8 };
+const favoritesHomePager = { visibleCount: 8 };
+const libraryVisibleLimit = { artists: 18, albums: 18, playlists: 18 };
 const artistsPager = { cursor: null, hasMore: false, loading: false, seenNames: new Set() };
+let isRefreshingAll = false;
+let ytSyncRunning = false;
 let pendingPlaylistTrack = null;
 let searchAbortCtrl = null;
 let suggestionAbortCtrl = null;
@@ -275,6 +314,10 @@ const resultsPager = {
   albumId: '',
   albumTitle: '',
   playlistName: '',
+  playlistId: '',
+  remotePlaylistId: '',
+  localTracks: [],
+  localOffset: 0,
   cursor: null,
   hasMore: false,
   loading: false,
@@ -534,6 +577,7 @@ function applyTranslations() {
 
   els.navBackBtn.title = t('backTooltip');
   els.brandBtn.title = t('brandHomeTitle');
+  els.ytAccountBtn.title = t('ytAccountTitle');
   els.searchInput.placeholder = t('searchPlaceholder');
   els.searchClearBtn.title = t('searchClearTitle');
   els.navPersonalizeBtn.title = t('navSettingsTitle');
@@ -574,6 +618,7 @@ function applyTranslations() {
   syncLikeButtons();
   syncArtistFollowButton();
   syncAlbumSaveButton();
+  syncYouTubeAccountUI();
   syncCustomSelects();
   renderQueue({ force: true });
   renderLibrary();
@@ -1198,18 +1243,56 @@ function renderCardGridShelf(
   });
 }
 
-function renderRecentCompactShelf(container, sectionEl, tracks) {
+function recordRecentShownTracks(tracks) {
+  for (const tr of tracks || []) {
+    if (!tr?.id) continue;
+    const idx = recentShownIds.indexOf(tr.id);
+    if (idx >= 0) recentShownIds.splice(idx, 1);
+    recentShownIds.unshift(tr.id);
+  }
+  if (recentShownIds.length > 120) {
+    recentShownIds.length = 120;
+  }
+}
+
+function buildCompactRecentRow(track, currentId) {
+  const row = document.createElement('div');
+  row.className = `compact-row${currentId === track.id ? ' is-playing' : ''}`;
+  row.dataset.id = track.id;
+  const thumbSrc = resolveArtUrl(track.thumbnail || track.highResThumbnail);
+  row.innerHTML = `
+    <img src="${escapeHtml(thumbSrc)}" alt="" loading="lazy">
+    <p class="compact-row-title">${escapeHtml(track.title)}</p>
+    <p class="compact-row-artist">${buildArtistLinksHtml(track)}</p>
+    <span class="compact-row-dur">${escapeHtml(track.durationText || '')}</span>
+    <button class="icon-mini act-q" type="button" title="${escapeHtml(t('addQueueTooltip'))}">+</button>
+  `;
+  bindImageFallback(row.querySelector('img'));
+  attachArtistLinkHandlers(row);
+  row.querySelector('.act-q').addEventListener('click', (e) => {
+    e.stopPropagation();
+    appendToQueue(track);
+  });
+  row.addEventListener('click', (e) => {
+    if (e.target.closest('button') || e.target.closest('.artist-link')) return;
+    playTrack(track);
+  });
+  bindHoverResolve(row, track);
+  return row;
+}
+
+function renderRecentCompactShelf(container, sectionEl, tracks, limit = 8, { force = false } = {}) {
   if (!tracks || tracks.length === 0) {
     container.dataset.sig = '';
     sectionEl.classList.add('hidden');
     return;
   }
-  const sliced = tracks.slice(0, 6);
+  const sliced = tracks.slice(0, limit);
   const sig = sliced.map((tr) => tr.id).join('|');
   const currentId = getCurrentTrack()?.id;
   sectionEl.classList.remove('hidden');
 
-  if (container.dataset.sig === sig && container.children.length === sliced.length) {
+  if (!force && container.dataset.sig === sig && container.children.length === sliced.length) {
     Array.from(container.children).forEach((row) => {
       row.classList.toggle('is-playing', Boolean(currentId && row.dataset.id === currentId));
     });
@@ -1219,29 +1302,7 @@ function renderRecentCompactShelf(container, sectionEl, tracks) {
   container.innerHTML = '';
 
   sliced.forEach((track) => {
-    const row = document.createElement('div');
-    row.className = `compact-row${currentId === track.id ? ' is-playing' : ''}`;
-    row.dataset.id = track.id;
-    const thumbSrc = resolveArtUrl(track.thumbnail || track.highResThumbnail);
-    row.innerHTML = `
-      <img src="${escapeHtml(thumbSrc)}" alt="" loading="lazy">
-      <p class="compact-row-title">${escapeHtml(track.title)}</p>
-      <p class="compact-row-artist">${buildArtistLinksHtml(track)}</p>
-      <span class="compact-row-dur">${escapeHtml(track.durationText || '')}</span>
-      <button class="icon-mini act-q" type="button" title="${escapeHtml(t('addQueueTooltip'))}">+</button>
-    `;
-    bindImageFallback(row.querySelector('img'));
-    attachArtistLinkHandlers(row);
-    row.querySelector('.act-q').addEventListener('click', (e) => {
-      e.stopPropagation();
-      appendToQueue(track);
-    });
-    row.addEventListener('click', (e) => {
-      if (e.target.closest('button') || e.target.closest('.artist-link')) return;
-      playTrack(track);
-    });
-    bindHoverResolve(row, track);
-    container.appendChild(row);
+    container.appendChild(buildCompactRecentRow(track, currentId));
   });
 }
 
@@ -1306,10 +1367,17 @@ async function selectTopic(topic, { force = false } = {}) {
   });
 
   const cached = topicTracksCache.get(topic.id);
-  if (cached && cached.tracks.length > 0) {
+  if (cached && cached.tracks.length > 0 && !force) {
     els.homeTopicGrid.classList.remove('is-loading-topic');
     els.homeTopicGrid.scrollLeft = 0;
     renderCardGridShelf(els.homeTopicGrid, els.homeTopicsSection, cached.tracks, cached.tracks.length, { force });
+    els.playTopicBtn.classList.remove('hidden');
+    return;
+  }
+  if (cached && cached.tracks.length > 0 && force && !cached.refreshNeeded) {
+    els.homeTopicGrid.classList.remove('is-loading-topic');
+    els.homeTopicGrid.scrollLeft = 0;
+    renderCardGridShelf(els.homeTopicGrid, els.homeTopicsSection, cached.tracks, cached.tracks.length, { force: true });
     els.playTopicBtn.classList.remove('hidden');
     return;
   }
@@ -1323,7 +1391,9 @@ async function selectTopic(topic, { force = false } = {}) {
     const data = await api.fetchTopicTracks({
       id: topic.id,
       query: topic.query,
+      params: topic.params || '',
       skippedIds: store.skippedIds,
+      refresh: Boolean(cached?.refreshNeeded),
       signal: topicAbortCtrl.signal,
     });
     const tracks = data.tracks || [];
@@ -1333,6 +1403,7 @@ async function selectTopic(topic, { force = false } = {}) {
         nextCursor: data.nextCursor || null,
         hasMore: Boolean(data.hasMore && data.nextCursor),
         loading: false,
+        refreshNeeded: false,
       });
     }
     if (activeTopicId !== requestedId) return;
@@ -1363,12 +1434,14 @@ async function loadMoreTopicTracks() {
   entry.loading = true;
   setShelfEndLoading(els.homeTopicGrid, true);
 
-  try {
-    const data = await api.fetchTopicTracks({
-      id: targetTopicId,
-      cursor: entry.nextCursor,
-      skippedIds: store.skippedIds,
-    });
+    try {
+      const topicObj = buildMergedTopics().find((tp) => tp.id === targetTopicId);
+      const data = await api.fetchTopicTracks({
+        id: targetTopicId,
+        params: topicObj?.params || '',
+        cursor: entry.nextCursor,
+        skippedIds: store.skippedIds,
+      });
     const existingIds = new Set(entry.tracks.map((tr) => tr.id));
     const added = (data.tracks || []).filter((tr) => tr?.id && !existingIds.has(tr.id));
     entry.tracks.push(...added);
@@ -1400,6 +1473,7 @@ function renderTopicsShelf({ force = false, adding = false } = {}) {
 
   const pillsSig = merged.map((tp) => `${tp.id}:${tp.label}`).join('|') + `::${adding ? 1 : 0}::${store.prefs.language}`;
   if (force || adding || els.homeTopicPills.dataset.sig !== pillsSig) {
+    // Append any user-added custom topics / unlocked catalog
     els.homeTopicPills.dataset.sig = pillsSig;
     els.homeTopicPills.innerHTML = '';
 
@@ -1431,7 +1505,7 @@ function renderTopicsShelf({ force = false, adding = false } = {}) {
         const hidden = new Set(store.prefs.hiddenTopics || []);
         hidden.add(tp.id);
         hidden.add(labelLower);
-        store.prefs.hiddenTopics = Array.from(hidden).slice(0, 32);
+        store.prefs.hiddenTopics = Array.from(hidden).slice(0, 64);
         topicShelves = topicShelves.filter((x) => x.id !== tp.id);
         topicTracksCache.delete(tp.id);
         if (activeTopicId === tp.id) {
@@ -1446,6 +1520,16 @@ function renderTopicsShelf({ force = false, adding = false } = {}) {
     });
 
     if (!adding) {
+      if (topicsCatalogPager.hasMore) {
+        const moreTopicsBtn = document.createElement('button');
+        moreTopicsBtn.id = 'home-topic-more-btn';
+        moreTopicsBtn.type = 'button';
+        moreTopicsBtn.className = 'topic-more-btn';
+        moreTopicsBtn.textContent = topicsCatalogPager.loading ? t('loadingMore') : t('topicsLoadMoreBtn');
+        moreTopicsBtn.disabled = topicsCatalogPager.loading;
+        moreTopicsBtn.addEventListener('click', loadMoreTopicsCatalog);
+        els.homeTopicPills.appendChild(moreTopicsBtn);
+      }
       const addBtn = document.createElement('button');
       addBtn.type = 'button';
       addBtn.className = 'vibe-add-btn';
@@ -1494,7 +1578,7 @@ function renderTopicsShelf({ force = false, adding = false } = {}) {
           );
           const custom = store.prefs.customTopics || [];
           if (!custom.some((c) => c.toLowerCase() === lower)) {
-            store.prefs.customTopics = [...custom, val].slice(0, 16);
+            store.prefs.customTopics = [...custom, val].slice(0, 32);
           }
           persistState(true);
           const updated = buildMergedTopics();
@@ -1695,8 +1779,326 @@ async function loadMoreArtistsShelf() {
   }
 }
 
-function renderHomeShelves({ force = false } = {}) {
-  const allReplay = getListenAgainTracks(60);
+async function loadMoreTopicsCatalog() {
+  if (topicsCatalogPager.loading || !topicsCatalogPager.hasMore) return;
+  topicsCatalogPager.loading = true;
+  const moreBtn = els.homeTopicPills.querySelector('.topic-more-btn');
+  if (moreBtn) {
+    moreBtn.disabled = true;
+    moreBtn.textContent = t('loadingMore');
+  }
+  try {
+    const excludeIds = buildMergedTopics().map((tp) => tp.id);
+    const data = await api.fetchTopicsCatalog({
+      offset: topicsCatalogPager.offset,
+      excludeIds,
+      hiddenTopics: store.prefs.hiddenTopics,
+    });
+    const added = (data.topics || []).filter(
+      (tp) => tp?.id && !topicShelves.some((existing) => existing.id === tp.id)
+    );
+    topicShelves.push(...added);
+    topicsCatalogPager.offset = Number(data.nextOffset) || topicsCatalogPager.offset + added.length;
+    topicsCatalogPager.hasMore = Boolean(data.hasMore && added.length > 0);
+    renderTopicsShelf({ force: true });
+  } catch {
+    topicsCatalogPager.hasMore = false;
+    renderTopicsShelf({ force: true });
+  } finally {
+    topicsCatalogPager.loading = false;
+  }
+}
+
+async function loadMoreSmartRecommendations() {
+  if (smartPager.loading || !smartPager.hasMore || !smartPager.cursor) return;
+  smartPager.loading = true;
+  els.homeSmartMoreBtn.disabled = true;
+  els.homeSmartMoreBtn.textContent = t('loadingMore');
+  try {
+    const data = await api.fetchMoreRecommendations({ cursor: smartPager.cursor, limit: 12 });
+    const added = (data.tracks || []).filter((tr) => tr?.id && !smartPager.seenIds.has(tr.id));
+    added.forEach((tr) => smartPager.seenIds.add(tr.id));
+    smartRecommendations.push(...added);
+    recordRecentShownTracks(added);
+    smartPager.cursor = data.nextCursor || null;
+    smartPager.hasMore = Boolean(data.hasMore && data.nextCursor && added.length > 0);
+    if (added.length > 0) {
+      const currentId = getCurrentTrack()?.id;
+      added.forEach((track) => {
+        els.homeSmartGrid.appendChild(createTrackCardEl(track, currentId, false));
+      });
+      els.homeSmartGrid.dataset.sig = '';
+    }
+  } catch {
+    smartPager.hasMore = false;
+  } finally {
+    smartPager.loading = false;
+    els.homeSmartMoreWrap.classList.toggle('hidden', !(smartPager.hasMore && smartPager.cursor));
+    els.homeSmartMoreBtn.disabled = false;
+    els.homeSmartMoreBtn.textContent = t('loadMore');
+  }
+}
+
+function createHomePlaylistCardEl(pl) {
+  const card = document.createElement('div');
+  card.className = 'mini-card';
+  card.setAttribute('role', 'button');
+  card.setAttribute('tabindex', '0');
+  const thumbSrc = resolveArtUrl(pl.highResThumbnail || pl.thumbnail);
+  card.innerHTML = `
+    <div class="mix-card-cover-wrap">
+      <img src="${escapeHtml(thumbSrc)}" alt="" loading="lazy">
+    </div>
+    <div class="mini-card-text">
+      <p class="mini-card-title">${escapeHtml(pl.title || pl.name || 'Mix')}</p>
+      <p class="mini-card-sub">${escapeHtml(pl.subtitle || t('breadcrumbPlaylist'))}</p>
+    </div>
+  `;
+  bindImageFallback(card.querySelector('img'));
+  const open = () => openPlaylistView({
+    id: `ytpl_${pl.id}`,
+    remoteId: pl.id,
+    source: 'youtube',
+    name: pl.title || pl.name || 'Mix',
+    subtitle: pl.subtitle || '',
+    thumbnail: pl.highResThumbnail || pl.thumbnail || '',
+    tracks: [],
+  });
+  card.addEventListener('click', open);
+  card.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      open();
+    }
+  });
+  return card;
+}
+
+function createHomeAlbumCardEl(al) {
+  const card = document.createElement('div');
+  card.className = 'mini-card';
+  card.setAttribute('role', 'button');
+  card.setAttribute('tabindex', '0');
+  const thumbSrc = resolveArtUrl(al.thumbnail);
+  card.innerHTML = `
+    <div class="mix-card-cover-wrap">
+      <img src="${escapeHtml(thumbSrc)}" alt="" loading="lazy">
+    </div>
+    <div class="mini-card-text">
+      <p class="mini-card-title">${escapeHtml(al.title || 'Album')}</p>
+      <p class="mini-card-sub">${escapeHtml(al.subtitle || al.artist || t('albumTag'))}</p>
+    </div>
+  `;
+  bindImageFallback(card.querySelector('img'));
+  const open = () => openAlbumView({ id: al.id, title: al.title, thumbnail: al.thumbnail });
+  card.addEventListener('click', open);
+  card.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      open();
+    }
+  });
+  return card;
+}
+
+function appendHomeSectionEl(sec) {
+  const tracks = Array.isArray(sec.tracks) ? sec.tracks : [];
+  const playlists = Array.isArray(sec.playlists) ? sec.playlists : [];
+  const albums = Array.isArray(sec.albums) ? sec.albums : [];
+  if (tracks.length === 0 && playlists.length === 0 && albums.length === 0) return;
+
+  const section = document.createElement('div');
+  section.className = 'home-shelf';
+
+  const header = document.createElement('div');
+  header.className = 'shelf-header';
+  const h2 = document.createElement('h2');
+  h2.textContent = sec.title || t('homeDynamicTitleFallback');
+  header.appendChild(h2);
+
+  if (tracks.length > 0) {
+    const playBtn = document.createElement('button');
+    playBtn.type = 'button';
+    playBtn.className = 'text-link';
+    playBtn.textContent = t('playAll');
+    playBtn.addEventListener('click', () => playTrackFromList(tracks, 0));
+    header.appendChild(playBtn);
+  }
+
+  const row = document.createElement('div');
+  row.className = 'card-shelf-row';
+  const currentId = getCurrentTrack()?.id;
+  for (const pl of playlists) {
+    row.appendChild(createHomePlaylistCardEl(pl));
+  }
+  for (const al of albums) {
+    row.appendChild(createHomeAlbumCardEl(al));
+  }
+  for (const tr of tracks) {
+    row.appendChild(createTrackCardEl(tr, currentId, false));
+  }
+
+  section.append(header, row);
+  els.homeDynamicSections.appendChild(section);
+}
+
+function renderDynamicHomeSections({ force = false } = {}) {
+  const list = Array.isArray(homeSections) ? homeSections : [];
+  const sig = list.map((s) => `${s.title}:${(s.playlists || []).length}:${(s.tracks || []).length}:${(s.albums || []).length}`).join('|');
+  if (force || els.homeDynamicSections.dataset.sig !== sig) {
+    els.homeDynamicSections.dataset.sig = sig;
+    els.homeDynamicSections.innerHTML = '';
+    for (const sec of list) {
+      appendHomeSectionEl(sec);
+    }
+  }
+  els.homeDynamicSentinelWrap.classList.toggle('hidden', !(homeSectionsPager.hasMore && homeSectionsPager.cursor));
+}
+
+async function loadMoreHomeSectionsShelf() {
+  if (homeSectionsPager.loading || !homeSectionsPager.hasMore || !homeSectionsPager.cursor) return;
+  homeSectionsPager.loading = true;
+  els.homeDynamicMoreBtn.disabled = true;
+  els.homeDynamicMoreBtn.textContent = t('loadingMore');
+  try {
+    const data = await api.fetchMoreHomeSections({ cursor: homeSectionsPager.cursor });
+    const added = (data.sections || []).filter((sec) => {
+      const key = String(sec?.title || '').trim().toLowerCase();
+      if (!key || homeSectionsPager.seenTitles.has(key)) return false;
+      homeSectionsPager.seenTitles.add(key);
+      return true;
+    });
+    homeSections.push(...added);
+    homeSectionsPager.cursor = data.nextCursor || null;
+    homeSectionsPager.hasMore = Boolean(data.hasMore && data.nextCursor && added.length > 0);
+    for (const sec of added) {
+      appendHomeSectionEl(sec);
+    }
+    els.homeDynamicSections.dataset.sig = '';
+  } catch {
+    homeSectionsPager.hasMore = false;
+  } finally {
+    homeSectionsPager.loading = false;
+    els.homeDynamicSentinelWrap.classList.toggle('hidden', !(homeSectionsPager.hasMore && homeSectionsPager.cursor));
+    els.homeDynamicMoreBtn.disabled = false;
+    els.homeDynamicMoreBtn.textContent = t('loadMore');
+  }
+}
+
+function loadMoreRecentShelf() {
+  if (recentHomePager.visibleCount >= store.history.length) return;
+  const nextBatch = store.history.slice(recentHomePager.visibleCount, recentHomePager.visibleCount + 10);
+  if (nextBatch.length === 0) return;
+  recentHomePager.visibleCount += nextBatch.length;
+  const currentId = getCurrentTrack()?.id;
+  nextBatch.forEach((tr) => {
+    els.homeRecentGrid.appendChild(buildCompactRecentRow(tr, currentId));
+  });
+  els.homeRecentGrid.dataset.sig = '';
+  els.homeRecentMoreWrap.classList.toggle('hidden', recentHomePager.visibleCount >= store.history.length);
+}
+
+function loadMoreFavoritesShelf() {
+  if (favoritesHomePager.visibleCount >= store.likes.length) return;
+  const nextBatch = store.likes.slice(favoritesHomePager.visibleCount, favoritesHomePager.visibleCount + 10);
+  if (nextBatch.length === 0) return;
+  favoritesHomePager.visibleCount += nextBatch.length;
+  appendCardsToShelf(els.homeFavoritesGrid, nextBatch);
+  els.homeFavoritesGrid.dataset.sig = '';
+  els.homeFavoritesMoreWrap.classList.toggle('hidden', favoritesHomePager.visibleCount >= store.likes.length);
+}
+
+function syncYouTubeAccountUI() {
+  const acct = store.ytAccount || {};
+  const signedIn = Boolean(acct.signedIn);
+
+  els.ytAccountBtn.classList.toggle('is-connected', signedIn);
+  els.ytAccountBtnLabel.textContent = signedIn
+    ? (acct.accountName || t('ytConnectedShort'))
+    : t('ytSignInShort');
+  if (signedIn && acct.accountAvatar) {
+    els.ytAccountAvatar.src = api.buildArtworkProxyUrl(acct.accountAvatar);
+    els.ytAccountAvatar.classList.remove('hidden');
+    els.ytAccountDot.classList.add('hidden');
+  } else {
+    els.ytAccountAvatar.classList.add('hidden');
+    els.ytAccountDot.classList.remove('hidden');
+  }
+
+  if (signedIn) {
+    els.ytAccountName.textContent = acct.accountName || t('ytConnectedFallback');
+    const syncTimeText = acct.lastSyncedAtMs
+      ? t('ytLastSynced', { time: new Date(acct.lastSyncedAtMs).toLocaleTimeString() })
+      : t('ytSyncDesc');
+    els.ytAccountSub.textContent = acct.accountHandle
+      ? `${acct.accountHandle} • ${syncTimeText}`
+      : syncTimeText;
+    if (acct.accountAvatar) {
+      els.ytModalAvatar.src = api.buildArtworkProxyUrl(acct.accountAvatar);
+      els.ytModalAvatar.classList.remove('hidden');
+      els.ytModalAvatarFallback.classList.add('hidden');
+    } else {
+      els.ytModalAvatar.classList.add('hidden');
+      els.ytModalAvatarFallback.classList.remove('hidden');
+    }
+  } else {
+    els.ytAccountName.textContent = t('ytNotSignedIn');
+    els.ytAccountSub.textContent = t('ytSyncDesc');
+    els.ytModalAvatar.classList.add('hidden');
+    els.ytModalAvatarFallback.classList.remove('hidden');
+  }
+
+  els.ytSigninBtn.classList.toggle('hidden', signedIn);
+  els.ytSyncNowBtn.classList.toggle('hidden', !signedIn);
+  els.ytSignoutBtn.classList.toggle('hidden', !signedIn);
+  if (signedIn) {
+    els.ytCompleteLoginBtn.classList.add('hidden');
+  }
+}
+
+async function runYouTubeSync({ silent = false, refreshRecommendations = true } = {}) {
+  if (ytSyncRunning) return false;
+  ytSyncRunning = true;
+  els.ytSyncNowBtn.disabled = true;
+  els.ytSyncNowBtn.textContent = t('ytSyncingBtn');
+  try {
+    const res = await api.syncYouTubeData();
+    const counts = mergeYouTubeSyncData(res);
+    if (Array.isArray(res.homeSections)) {
+      homeSections = res.homeSections;
+      homeSectionsPager.cursor = res.homeSectionsCursor || null;
+      homeSectionsPager.hasMore = Boolean(res.homeSectionsHasMore && res.homeSectionsCursor);
+      homeSectionsPager.loading = false;
+      homeSectionsPager.seenTitles = new Set(homeSections.map((s) => String(s?.title || '').trim().toLowerCase()));
+    }
+    syncYouTubeAccountUI();
+    renderLibrary();
+    renderHomeShelves({ force: true });
+    if (refreshRecommendations) {
+      await loadSmartRecommendations({ showFeedback: false, refresh: true });
+    }
+    if (!silent) {
+      showToast(t('toastYtSynced', {
+        likes: counts.likesCount,
+        history: counts.historyCount,
+        playlists: counts.playlistsCount,
+      }));
+    }
+    return true;
+  } catch (err) {
+    if (!silent) {
+      showToast(t('toastYtSyncErr', { err: err.message || String(err) }));
+    }
+    return false;
+  } finally {
+    ytSyncRunning = false;
+    els.ytSyncNowBtn.disabled = false;
+    els.ytSyncNowBtn.textContent = t('ytSyncNowBtn');
+  }
+}
+
+function renderHomeShelves({ force = false, randomizeReplay = false } = {}) {
+  const allReplay = getListenAgainTracks(60, { randomize: randomizeReplay });
   replayPager.allTracks = allReplay;
   if (force || replayPager.visibleCount < 10) {
     replayPager.visibleCount = Math.min(10, allReplay.length);
@@ -1707,11 +2109,26 @@ function renderHomeShelves({ force = false } = {}) {
     force,
   });
   renderCardGridShelf(els.homeHitsGrid, els.homeHitsSection, todaysHits, todaysHits.length, { force });
-  renderCardGridShelf(els.homeSmartGrid, els.homeSmartSection, smartRecommendations, 10, { force });
+
+  renderCardGridShelf(els.homeSmartGrid, els.homeSmartSection, smartRecommendations, smartRecommendations.length, { force });
+  els.homeSmartMoreWrap.classList.toggle('hidden', !(smartPager.hasMore && smartPager.cursor));
+
   renderTopicsShelf({ force });
   renderArtistsShelf({ force });
-  renderRecentCompactShelf(els.homeRecentGrid, els.homeRecentSection, store.history);
-  renderCardGridShelf(els.homeFavoritesGrid, els.homeFavoritesSection, store.likes, 6, { force });
+  renderDynamicHomeSections({ force });
+
+  if (force || recentHomePager.visibleCount < 8) {
+    recentHomePager.visibleCount = Math.min(8, store.history.length);
+  }
+  renderRecentCompactShelf(els.homeRecentGrid, els.homeRecentSection, store.history, Math.max(8, recentHomePager.visibleCount), { force });
+  els.homeRecentMoreWrap.classList.toggle('hidden', recentHomePager.visibleCount >= store.history.length);
+
+  if (force || favoritesHomePager.visibleCount < 8) {
+    favoritesHomePager.visibleCount = Math.min(8, store.likes.length);
+  }
+  const visibleLikes = store.likes.slice(0, Math.max(8, favoritesHomePager.visibleCount));
+  renderCardGridShelf(els.homeFavoritesGrid, els.homeFavoritesSection, visibleLikes, visibleLikes.length, { force });
+  els.homeFavoritesMoreWrap.classList.toggle('hidden', favoritesHomePager.visibleCount >= store.likes.length);
 }
 
 function buildSeedHistoryForRecommendations() {
@@ -1725,21 +2142,24 @@ function buildSeedHistoryForRecommendations() {
     if (seen.has(entry.track.id)) continue;
     seen.add(entry.track.id);
     combined.push(entry.track);
-    if (combined.length >= 12) break;
+    if (combined.length >= 25) break;
   }
   for (const t of store.history) {
     if (!t?.id || seen.has(t.id)) continue;
     seen.add(t.id);
     combined.push(t);
-    if (combined.length >= 25) break;
+    if (combined.length >= 60) break;
   }
   return combined;
 }
 
-async function loadSmartRecommendations(showFeedback = false) {
-  if (showFeedback) {
+async function loadSmartRecommendations({ showFeedback = false, refresh = false } = {}) {
+  if (refresh) {
     if (topicAbortCtrl) topicAbortCtrl.abort();
     topicTracksCache.clear();
+    topicsCatalogPager.offset = 0;
+    topicsCatalogPager.hasMore = true;
+    topicsCatalogPager.loading = false;
   }
   try {
     const data = await api.fetchSmartRecommendations({
@@ -1750,16 +2170,35 @@ async function loadSmartRecommendations(showFeedback = false) {
       customTopics: store.prefs.customTopics,
       hiddenTopics: store.prefs.hiddenTopics,
       skippedIds: store.skippedIds,
+      recentShownIds,
       playStats: store.playStats,
+      refresh,
+      limit: 18,
     });
     smartRecommendations = data.forYou || [];
+    smartPager.cursor = data.forYouCursor || null;
+    smartPager.hasMore = Boolean(data.forYouHasMore && data.forYouCursor);
+    smartPager.loading = false;
+    smartPager.seenIds = new Set(smartRecommendations.map((t) => t.id));
+    recordRecentShownTracks(smartRecommendations);
+
+    if (Array.isArray(data.homeSections)) {
+      homeSections = data.homeSections;
+      homeSectionsPager.cursor = data.homeSectionsCursor || null;
+      homeSectionsPager.hasMore = Boolean(data.homeSectionsHasMore && data.homeSectionsCursor);
+      homeSectionsPager.loading = false;
+      homeSectionsPager.seenTitles = new Set(homeSections.map((s) => String(s?.title || '').trim().toLowerCase()));
+    }
+
     todaysHits = data.todaysHits || [];
     hitsPager.cursor = data.todaysHitsCursor || null;
     hitsPager.hasMore = Boolean(data.todaysHitsHasMore && data.todaysHitsCursor);
     hitsPager.loading = false;
     hitsPager.seenIds = new Set(todaysHits.map((t) => t.id));
+    recordRecentShownTracks(todaysHits);
 
     topicShelves = data.topics || [];
+    topicsCatalogPager.hasMore = data.topicsHasMore !== undefined ? Boolean(data.topicsHasMore) : true;
     artistsForYou = data.artistsForYou || [];
     artistsPager.cursor = data.artistsCursor || null;
     artistsPager.hasMore = Boolean(data.artistsHasMore && data.artistsCursor);
@@ -1773,6 +2212,7 @@ async function loadSmartRecommendations(showFeedback = false) {
           nextCursor: tp.nextCursor || null,
           hasMore: Boolean(tp.hasMore && tp.nextCursor),
           loading: false,
+          refreshNeeded: false,
         });
       }
     }
@@ -1780,10 +2220,39 @@ async function loadSmartRecommendations(showFeedback = false) {
     if (!mergedTopics.some((tp) => tp.id === activeTopicId)) {
       activeTopicId = mergedTopics[0]?.id || '';
     }
-    renderHomeShelves({ force: true });
-    if (showFeedback) showToast(t('toastSmartUpdated'));
+    renderHomeShelves({ force: true, randomizeReplay: refresh });
+    if (showFeedback) showToast(t('toastAllRefreshed'));
   } catch {
     // Keep existing recommendations quietly
+  }
+}
+
+async function refreshAllCategories() {
+  if (activeView !== 'home') {
+    pushCurrentNavSnapshot();
+  }
+  setView('home');
+  if (typeof els.mainStage.scrollTo === 'function') {
+    els.mainStage.scrollTo({ top: 0, behavior: 'smooth' });
+  } else {
+    els.mainStage.scrollTop = 0;
+  }
+  if (isRefreshingAll) return;
+
+  isRefreshingAll = true;
+  els.brandBtn.classList.add('is-refreshing');
+  recentHomePager.visibleCount = 8;
+  favoritesHomePager.visibleCount = 8;
+  replayPager.visibleCount = 10;
+
+  try {
+    if (store.ytAccount?.signedIn) {
+      await runYouTubeSync({ silent: true, refreshRecommendations: false });
+    }
+    await loadSmartRecommendations({ showFeedback: true, refresh: true });
+  } finally {
+    isRefreshingAll = false;
+    els.brandBtn.classList.remove('is-refreshing');
   }
 }
 
@@ -2065,11 +2534,13 @@ async function loadMoreResults() {
         likes: store.likes,
         vibes: store.prefs.vibes,
         skippedIds: store.skippedIds,
+        recentShownIds,
         cursor: resultsPager.cursor,
         signal: searchAbortCtrl?.signal,
       });
       resultsPager.cursor = res.nextCursor;
       resultsPager.hasMore = res.hasMore;
+      recordRecentShownTracks(res.tracks);
       renderResults(res.tracks, els.resultsHeading.textContent, null, { append: true });
     } else if (resultsPager.mode === 'artist') {
       const res = await api.fetchArtist({
@@ -2081,6 +2552,39 @@ async function loadMoreResults() {
       resultsPager.cursor = res.nextCursor;
       resultsPager.hasMore = res.hasMore;
       renderResults(res.tracks || [], els.resultsHeading.textContent, null, { append: true });
+    } else if (resultsPager.mode === 'remote-playlist') {
+      const res = await api.fetchPlaylistPage({
+        id: resultsPager.remotePlaylistId,
+        cursor: resultsPager.cursor,
+        signal: searchAbortCtrl?.signal,
+      });
+      const tracks = res.tracks || [];
+      resultsPager.cursor = res.nextCursor || null;
+      resultsPager.hasMore = Boolean(res.hasMore && res.nextCursor && tracks.length > 0);
+      const plObj = store.playlists.find((p) => p.id === resultsPager.playlistId);
+      if (plObj && tracks.length > 0) {
+        const existing = new Set((plObj.tracks || []).map((t) => t.id));
+        plObj.tracks = [...(plObj.tracks || []), ...tracks.filter((t) => t?.id && !existing.has(t.id))];
+      }
+      renderResults(
+        tracks,
+        els.resultsHeading.textContent,
+        t('playlistViewSubtitle', { count: currentResults.length + tracks.length }),
+        { append: true }
+      );
+    } else if (resultsPager.mode === 'history' || resultsPager.mode === 'favorites') {
+      const batchSize = 30;
+      const nextSlice = resultsPager.localTracks.slice(
+        resultsPager.localOffset,
+        resultsPager.localOffset + batchSize
+      );
+      resultsPager.localOffset += nextSlice.length;
+      resultsPager.hasMore = resultsPager.localOffset < resultsPager.localTracks.length;
+      resultsPager.cursor = resultsPager.hasMore ? 'local' : null;
+      const sub = resultsPager.mode === 'history'
+        ? t('historyViewSubtitle', { count: resultsPager.localTracks.length })
+        : t('favoritesViewSubtitle', { count: resultsPager.localTracks.length });
+      renderResults(nextSlice, els.resultsHeading.textContent, sub, { append: true });
     }
   } catch {
     resultsPager.hasMore = false;
@@ -2090,7 +2594,7 @@ async function loadMoreResults() {
   }
 }
 
-async function openExplore({ pushHistory = true } = {}) {
+async function openExplore({ pushHistory = true, refresh = true } = {}) {
   if (pushHistory && !(activeView === 'results' && activeResultsMode === 'explore')) {
     pushCurrentNavSnapshot();
   }
@@ -2120,10 +2624,13 @@ async function openExplore({ pushHistory = true } = {}) {
       likes: store.likes,
       vibes: store.prefs.vibes,
       skippedIds: store.skippedIds,
+      recentShownIds,
+      refresh,
       signal: searchAbortCtrl.signal,
     });
     resultsPager.cursor = res.nextCursor;
     resultsPager.hasMore = res.hasMore;
+    recordRecentShownTracks(res.tracks);
     renderResults(res.tracks, t('exploreHeading'), t('exploreSubtitle', { count: res.tracks.length }));
   } catch (err) {
     if (err.name === 'AbortError') return;
@@ -2348,13 +2855,15 @@ function openHistoryView({ pushHistory = true } = {}) {
   hideArtistBanner();
   activeResultsMode = 'history';
   resultsPager.mode = 'history';
-  resultsPager.cursor = null;
-  resultsPager.hasMore = false;
+  resultsPager.localTracks = store.history;
+  resultsPager.localOffset = Math.min(30, store.history.length);
+  resultsPager.hasMore = store.history.length > 30;
+  resultsPager.cursor = resultsPager.hasMore ? 'local' : null;
   resultsPager.loading = false;
   setView('results');
   els.mainStage.scrollTop = 0;
   renderResults(
-    store.history,
+    store.history.slice(0, 30),
     t('recentShelfTitle'),
     t('historyViewSubtitle', { count: store.history.length })
   );
@@ -2368,36 +2877,70 @@ function openLikesView({ pushHistory = true } = {}) {
   hideArtistBanner();
   activeResultsMode = 'favorites';
   resultsPager.mode = 'favorites';
-  resultsPager.cursor = null;
-  resultsPager.hasMore = false;
+  resultsPager.localTracks = store.likes;
+  resultsPager.localOffset = Math.min(30, store.likes.length);
+  resultsPager.hasMore = store.likes.length > 30;
+  resultsPager.cursor = resultsPager.hasMore ? 'local' : null;
   resultsPager.loading = false;
   setView('results');
   els.mainStage.scrollTop = 0;
   renderResults(
-    store.likes,
+    store.likes.slice(0, 30),
     t('tabLikes'),
     t('favoritesViewSubtitle', { count: store.likes.length })
   );
 }
 
-function openPlaylistView(pl, { pushHistory = true } = {}) {
+async function openPlaylistView(pl, { pushHistory = true } = {}) {
   if (!pl) return;
   if (pushHistory) pushCurrentNavSnapshot();
   hideSuggestions();
   hideArtistBanner();
   activeResultsMode = 'playlist';
-  resultsPager.mode = 'playlist';
+  resultsPager.mode = pl.source === 'youtube' && pl.remoteId ? 'remote-playlist' : 'playlist';
   resultsPager.playlistName = pl.name;
   resultsPager.playlistId = pl.id;
+  resultsPager.remotePlaylistId = pl.remoteId || '';
   resultsPager.cursor = null;
   resultsPager.hasMore = false;
   resultsPager.loading = false;
   setView('results');
   els.mainStage.scrollTop = 0;
+
+  if (pl.source === 'youtube' && pl.remoteId && (!pl.tracks || pl.tracks.length === 0)) {
+    els.resultsHeading.textContent = pl.name;
+    els.resultsSubtitle.textContent = pl.subtitle || t('playlistLoading');
+    els.playAllResultsBtn.classList.add('hidden');
+    els.downloadAllResultsBtn.classList.add('hidden');
+    els.clearHistoryResultsBtn.classList.add('hidden');
+    els.resultsMoreWrap.classList.add('hidden');
+    els.resultsList.innerHTML = `<div class="status-empty">${escapeHtml(t('playlistLoading'))}</div>`;
+
+    if (searchAbortCtrl) searchAbortCtrl.abort();
+    searchAbortCtrl = new AbortController();
+    try {
+      const page = await api.fetchPlaylistPage({ id: pl.remoteId, signal: searchAbortCtrl.signal });
+      const tracks = page.tracks || [];
+      const targetPl = store.playlists.find((p) => p.id === pl.id);
+      if (targetPl) {
+        targetPl.tracks = tracks;
+        if (page.thumbnail && !targetPl.thumbnail) targetPl.thumbnail = page.thumbnail;
+        renderLibrary();
+      }
+      resultsPager.cursor = page.nextCursor || null;
+      resultsPager.hasMore = Boolean(page.hasMore && page.nextCursor && tracks.length > 0);
+      renderResults(tracks, pl.name, t('playlistViewSubtitle', { count: tracks.length }));
+    } catch (err) {
+      if (err.name === 'AbortError') return;
+      els.resultsList.innerHTML = `<div class="status-empty">${escapeHtml(t('toastPlaylistError', { err: err.message }))}</div>`;
+    }
+    return;
+  }
+
   renderResults(
-    pl.tracks,
+    pl.tracks || [],
     pl.name,
-    t('playlistViewSubtitle', { count: pl.tracks.length })
+    t('playlistViewSubtitle', { count: (pl.tracks || []).length })
   );
 }
 
@@ -3150,6 +3693,59 @@ async function loadLyricsForTrack(videoId) {
 // PERSONAL LIBRARY SIDEBAR RENDERING
 // ============================================================================
 
+let libraryLazyObserver = null;
+
+function ensureLibraryLazyObserver() {
+  if (libraryLazyObserver || typeof IntersectionObserver === 'undefined') return libraryLazyObserver;
+  const scrollRoot = els.librarySidebar?.querySelector('.library-sidebar-body') || els.librarySidebar;
+  libraryLazyObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const key = entry.target.dataset.limitKey;
+        if (!key) continue;
+        libraryLazyObserver.unobserve(entry.target);
+        libraryVisibleLimit[key] = (libraryVisibleLimit[key] || 18) + 18;
+        renderLibrary();
+      }
+    },
+    { root: scrollRoot, rootMargin: '120px' }
+  );
+  return libraryLazyObserver;
+}
+
+function renderLibraryChunked({ listEl, items, limitKey, emptyText, renderRow }) {
+  listEl.innerHTML = '';
+  if (!items || items.length === 0) {
+    listEl.innerHTML = `<p class="lib-empty-hint">${escapeHtml(emptyText)}</p>`;
+    return;
+  }
+  const limit = libraryVisibleLimit[limitKey] || 18;
+  const slice = items.slice(0, limit);
+  slice.forEach((entry) => {
+    listEl.appendChild(renderRow(entry));
+  });
+  const remaining = items.length - slice.length;
+  if (remaining > 0) {
+    const moreBtn = document.createElement('button');
+    moreBtn.type = 'button';
+    moreBtn.className = 'lib-more-btn';
+    moreBtn.textContent = t('showMoreCount', { count: remaining });
+    moreBtn.addEventListener('click', () => {
+      libraryVisibleLimit[limitKey] = limit + 18;
+      renderLibrary();
+    });
+    listEl.appendChild(moreBtn);
+
+    const sentinel = document.createElement('div');
+    sentinel.className = 'lib-lazy-sentinel';
+    sentinel.dataset.limitKey = limitKey;
+    sentinel.setAttribute('aria-hidden', 'true');
+    listEl.appendChild(sentinel);
+    ensureLibraryLazyObserver()?.observe(sentinel);
+  }
+}
+
 function renderLibrary() {
   els.libRecentCount.textContent = String(store.history.length);
   els.libLikesCount.textContent = String(store.likes.length);
@@ -3158,11 +3754,12 @@ function renderLibrary() {
 
   syncLibraryActiveNav();
 
-  els.libArtistsList.innerHTML = '';
-  if (store.followedArtists.length === 0) {
-    els.libArtistsList.innerHTML = `<p class="lib-empty-hint">${escapeHtml(t('followedArtistsEmpty'))}</p>`;
-  } else {
-    store.followedArtists.forEach((ar) => {
+  renderLibraryChunked({
+    listEl: els.libArtistsList,
+    items: store.followedArtists,
+    limitKey: 'artists',
+    emptyText: t('followedArtistsEmpty'),
+    renderRow: (ar) => {
       const item = document.createElement('div');
       item.className = 'lib-entry is-artist';
       const thumbSrc = resolveArtUrl(ar.thumbnail);
@@ -3188,15 +3785,16 @@ function renderLibrary() {
       item.addEventListener('click', () => {
         openArtistView({ id: ar.id || '', name: ar.name });
       });
-      els.libArtistsList.appendChild(item);
-    });
-  }
+      return item;
+    },
+  });
 
-  els.libAlbumsList.innerHTML = '';
-  if (store.savedAlbums.length === 0) {
-    els.libAlbumsList.innerHTML = `<p class="lib-empty-hint">${escapeHtml(t('savedAlbumsEmpty'))}</p>`;
-  } else {
-    store.savedAlbums.forEach((al) => {
+  renderLibraryChunked({
+    listEl: els.libAlbumsList,
+    items: store.savedAlbums,
+    limitKey: 'albums',
+    emptyText: t('savedAlbumsEmpty'),
+    renderRow: (al) => {
       const item = document.createElement('div');
       item.className = 'lib-entry';
       const thumbSrc = resolveArtUrl(al.thumbnail);
@@ -3221,59 +3819,77 @@ function renderLibrary() {
       item.addEventListener('click', () => {
         openAlbumView({ id: al.id, title: al.title, thumbnail: al.thumbnail });
       });
-      els.libAlbumsList.appendChild(item);
-    });
-  }
+      return item;
+    },
+  });
 
-  els.libPlaylistsList.innerHTML = '';
-  if (store.playlists.length === 0) {
-    els.libPlaylistsList.innerHTML = `<p class="lib-empty-hint">${escapeHtml(t('playlistsEmpty'))}</p>`;
-    return;
-  }
+  renderLibraryChunked({
+    listEl: els.libPlaylistsList,
+    items: store.playlists,
+    limitKey: 'playlists',
+    emptyText: t('playlistsEmpty'),
+    renderRow: (pl) => {
+      const item = document.createElement('div');
+      item.className = 'lib-entry';
+      const cover = pl.thumbnail || pl.tracks?.[0]?.thumbnail || pl.tracks?.[0]?.highResThumbnail || '';
+      const artHtml = cover
+        ? `<img src="${escapeHtml(resolveArtUrl(cover))}" alt="" loading="lazy">`
+        : `<span class="lib-playlist-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="8" y1="6" x2="21" y2="6"></line>
+              <line x1="8" y1="12" x2="21" y2="12"></line>
+              <line x1="8" y1="18" x2="15" y2="18"></line>
+              <line x1="3" y1="6" x2="3.01" y2="6"></line>
+              <line x1="3" y1="12" x2="3.01" y2="12"></line>
+              <line x1="3" y1="18" x2="3.01" y2="18"></line>
+            </svg>
+          </span>`;
+      const isRemote = pl.source === 'youtube' && Boolean(pl.remoteId);
+      const subText = (pl.tracks?.length || 0) > 0
+        ? t('playlistTracksCount', { count: pl.tracks.length })
+        : (pl.subtitle || t('playlistRemoteBadge'));
+      const badgeHtml = isRemote ? `<span class="lib-entry-badge">${escapeHtml(t('playlistRemoteBadge'))}</span>` : '';
 
-  store.playlists.forEach((pl) => {
-    const item = document.createElement('div');
-    item.className = 'lib-entry';
-    const cover = pl.tracks?.[0]?.thumbnail || pl.tracks?.[0]?.highResThumbnail || '';
-    const artHtml = cover
-      ? `<img src="${escapeHtml(resolveArtUrl(cover))}" alt="" loading="lazy">`
-      : `<span class="lib-playlist-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-            <line x1="8" y1="6" x2="21" y2="6"></line>
-            <line x1="8" y1="12" x2="21" y2="12"></line>
-            <line x1="8" y1="18" x2="15" y2="18"></line>
-            <line x1="3" y1="6" x2="3.01" y2="6"></line>
-            <line x1="3" y1="12" x2="3.01" y2="12"></line>
-            <line x1="3" y1="18" x2="3.01" y2="18"></line>
-          </svg>
-        </span>`;
-
-    item.innerHTML = `
-      ${artHtml}
-      <div class="lib-entry-info">
-        <p class="lib-entry-title">${escapeHtml(pl.name)}</p>
-        <p class="lib-entry-sub">${escapeHtml(t('playlistTracksCount', { count: pl.tracks.length }))}</p>
-      </div>
-      <div class="lib-entry-actions">
-        <button class="icon-mini pl-play" type="button" title="${escapeHtml(t('playlistPlay'))}">▶</button>
-        <button class="icon-mini pl-del" type="button" title="${escapeHtml(t('playlistDelete'))}">&times;</button>
-      </div>
-    `;
-    const imgEl = item.querySelector('img');
-    if (imgEl) bindImageFallback(imgEl);
-    item.querySelector('.pl-play').addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (pl.tracks.length > 0) playTrackFromList(pl.tracks, 0);
-      else showToast(t('toastPlaylistEmpty'));
-    });
-    item.querySelector('.pl-del').addEventListener('click', (e) => {
-      e.stopPropagation();
-      store.playlists = store.playlists.filter((p) => p.id !== pl.id);
-      persistState(true);
-      renderLibrary();
-    });
-    item.addEventListener('click', () => openPlaylistView(pl));
-    els.libPlaylistsList.appendChild(item);
+      item.innerHTML = `
+        ${artHtml}
+        <div class="lib-entry-info">
+          <p class="lib-entry-title">${escapeHtml(pl.name)}${badgeHtml}</p>
+          <p class="lib-entry-sub">${escapeHtml(subText)}</p>
+        </div>
+        <div class="lib-entry-actions">
+          <button class="icon-mini pl-play" type="button" title="${escapeHtml(t('playlistPlay'))}">▶</button>
+          <button class="icon-mini pl-del" type="button" title="${escapeHtml(t('playlistDelete'))}">&times;</button>
+        </div>
+      `;
+      const imgEl = item.querySelector('img');
+      if (imgEl) bindImageFallback(imgEl);
+      item.querySelector('.pl-play').addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (pl.tracks.length > 0) {
+          playTrackFromList(pl.tracks, 0);
+        } else if (isRemote) {
+          try {
+            const page = await api.fetchPlaylistPage({ id: pl.remoteId });
+            pl.tracks = page.tracks || [];
+            renderLibrary();
+            if (pl.tracks.length > 0) playTrackFromList(pl.tracks, 0);
+            else showToast(t('toastPlaylistEmpty'));
+          } catch (err) {
+            showToast(t('toastPlaylistError', { err: err.message }));
+          }
+        } else {
+          showToast(t('toastPlaylistEmpty'));
+        }
+      });
+      item.querySelector('.pl-del').addEventListener('click', (e) => {
+        e.stopPropagation();
+        store.playlists = store.playlists.filter((p) => p.id !== pl.id);
+        persistState(true);
+        renderLibrary();
+      });
+      item.addEventListener('click', () => openPlaylistView(pl));
+      return item;
+    },
   });
 }
 
@@ -3732,15 +4348,12 @@ function bindEvents() {
   });
 
   els.navBackBtn.addEventListener('click', goBack);
-  els.brandBtn.addEventListener('click', () => {
-    if (activeView !== 'home') pushCurrentNavSnapshot();
-    setView('home');
-  });
+  els.brandBtn.addEventListener('click', refreshAllCategories);
   els.navHomeBtn.addEventListener('click', () => {
     if (activeView !== 'home') pushCurrentNavSnapshot();
     setView('home');
   });
-  els.navExploreBtn.addEventListener('click', () => openExplore());
+  els.navExploreBtn.addEventListener('click', () => openExplore({ refresh: true }));
 
   els.libRecentBtn.addEventListener('click', () => openHistoryView());
   els.libLikesBtn.addEventListener('click', () => openLikesView());
@@ -3768,9 +4381,13 @@ function bindEvents() {
   bindHorizontalEndLoader(els.homeReplayGrid, loadMoreReplayShelf);
   bindHorizontalEndLoader(els.homeHitsGrid, loadMoreHitsShelf);
   bindHorizontalEndLoader(els.homeTopicGrid, loadMoreTopicTracks);
+  bindHorizontalEndLoader(els.homeTopicPills, loadMoreTopicsCatalog);
   bindHorizontalEndLoader(els.homeArtistsGrid, loadMoreArtistsShelf);
-  els.refreshSmartBtn.addEventListener('click', () => loadSmartRecommendations(true));
   els.playSmartBtn.addEventListener('click', () => playTrackFromList(smartRecommendations, 0));
+  els.homeSmartMoreBtn.addEventListener('click', loadMoreSmartRecommendations);
+  els.homeDynamicMoreBtn.addEventListener('click', loadMoreHomeSectionsShelf);
+  els.homeRecentMoreBtn.addEventListener('click', loadMoreRecentShelf);
+  els.homeFavoritesMoreBtn.addEventListener('click', loadMoreFavoritesShelf);
   const clearHistoryAll = () => {
     store.history = [];
     persistState(true);
@@ -3825,6 +4442,24 @@ function bindEvents() {
       { root: els.mainStage, rootMargin: '260px' }
     );
     resultsObserver.observe(els.resultsSentinel);
+
+    const homeLazyObserver = new IntersectionObserver(
+      (entries) => {
+        if (activeView !== 'home') return;
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          if (entry.target === els.homeSmartSentinel) loadMoreSmartRecommendations();
+          else if (entry.target === els.homeDynamicSentinel) loadMoreHomeSectionsShelf();
+          else if (entry.target === els.homeRecentSentinel) loadMoreRecentShelf();
+          else if (entry.target === els.homeFavoritesSentinel) loadMoreFavoritesShelf();
+        }
+      },
+      { root: els.mainStage, rootMargin: '240px' }
+    );
+    homeLazyObserver.observe(els.homeSmartSentinel);
+    homeLazyObserver.observe(els.homeDynamicSentinel);
+    homeLazyObserver.observe(els.homeRecentSentinel);
+    homeLazyObserver.observe(els.homeFavoritesSentinel);
   }
 
   els.mainStage.addEventListener(
@@ -4046,11 +4681,86 @@ function bindEvents() {
     });
   });
 
-  // Settings Modal
-  els.navPersonalizeBtn.addEventListener('click', () => {
+  // Settings Modal & YouTube Account Controls
+  const openSettingsModal = () => {
     els.personalizeModal.classList.remove('hidden');
+    syncYouTubeAccountUI();
     refreshCacheStatsUI();
     refreshEngineStatsUI();
+  };
+  els.navPersonalizeBtn.addEventListener('click', openSettingsModal);
+  els.ytAccountBtn.addEventListener('click', openSettingsModal);
+
+  els.ytSigninBtn.addEventListener('click', async () => {
+    if (!api.isTauriDesktop()) {
+      const details = document.getElementById('yt-cookie-details');
+      if (details) details.open = true;
+      showToast(t('toastYtDesktopOnly'));
+      return;
+    }
+    try {
+      els.ytCompleteLoginBtn.classList.remove('hidden');
+      await api.openYouTubeLoginNative();
+      showToast(t('toastYtLoginOpened'));
+    } catch (err) {
+      showToast(t('toastYtSyncErr', { err: err?.message || String(err) }));
+    }
+  });
+
+  els.ytCompleteLoginBtn.addEventListener('click', async () => {
+    if (!api.isTauriDesktop()) return;
+    els.ytCompleteLoginBtn.disabled = true;
+    try {
+      const dto = await api.completeYouTubeLoginNative();
+      setYouTubeAccountStatus(dto);
+      syncYouTubeAccountUI();
+      showToast(t('toastYtConnected', { name: dto?.accountName || t('ytConnectedFallback') }));
+      await runYouTubeSync({ silent: false, refreshRecommendations: true });
+    } catch (err) {
+      showToast(t('toastYtSyncErr', { err: err?.message || String(err) }));
+    } finally {
+      els.ytCompleteLoginBtn.disabled = false;
+    }
+  });
+
+  els.ytSyncNowBtn.addEventListener('click', () => {
+    runYouTubeSync({ silent: false, refreshRecommendations: true });
+  });
+
+  els.ytImportCookieBtn.addEventListener('click', async () => {
+    const raw = (els.ytCookieInput.value || '').trim();
+    if (!raw || !api.isTauriDesktop()) return;
+    els.ytImportCookieBtn.disabled = true;
+    try {
+      const dto = await api.importYouTubeCookiesNative(raw);
+      els.ytCookieInput.value = '';
+      setYouTubeAccountStatus(dto);
+      syncYouTubeAccountUI();
+      showToast(t('toastYtConnected', { name: dto?.accountName || t('ytConnectedFallback') }));
+      await runYouTubeSync({ silent: false, refreshRecommendations: true });
+    } catch (err) {
+      showToast(t('toastYtSyncErr', { err: err?.message || String(err) }));
+    } finally {
+      els.ytImportCookieBtn.disabled = false;
+    }
+  });
+
+  els.ytSignoutBtn.addEventListener('click', async () => {
+    try {
+      if (api.isTauriDesktop()) {
+        await api.logoutYouTubeNative();
+      }
+      clearYouTubeSyncDataOnLogout();
+      homeSections = [];
+      homeSectionsPager.cursor = null;
+      homeSectionsPager.hasMore = false;
+      syncYouTubeAccountUI();
+      renderLibrary();
+      await loadSmartRecommendations({ showFeedback: false, refresh: true });
+      showToast(t('toastYtSignedOut'));
+    } catch (err) {
+      showToast(t('toastYtSyncErr', { err: err?.message || String(err) }));
+    }
   });
   els.closePersonalizeBtn.addEventListener('click', () => {
     closeAllCustomSelects();
@@ -4398,6 +5108,7 @@ async function init() {
   initCustomSelects();
   updateDynamicBackground('');
   applyPreferences();
+  syncYouTubeAccountUI();
   renderLibrary();
   syncSearchFilterVisibility();
   syncDockVisibility();
@@ -4406,10 +5117,39 @@ async function init() {
   renderQueue();
   bindEvents();
 
+  if (api.isTauriDesktop()) {
+    api.listenTauri('youtube-auth-changed', (event) => {
+      const dto = event?.payload;
+      if (!dto) return;
+      setYouTubeAccountStatus(dto);
+      syncYouTubeAccountUI();
+      if (dto.signedIn) {
+        showToast(t('toastYtConnected', { name: dto.accountName || t('ytConnectedFallback') }));
+        runYouTubeSync({ silent: false, refreshRecommendations: true });
+      }
+    });
+  }
+
   const ready = await waitForDesktopBootstrap();
   if (!ready) return;
 
-  loadSmartRecommendations(false);
+  try {
+    const ytStatus = await api.fetchYouTubeStatus();
+    if (ytStatus?.signedIn) {
+      setYouTubeAccountStatus(ytStatus);
+      syncYouTubeAccountUI();
+      // Background sync + personalized recommendations refresh
+      runYouTubeSync({ silent: true, refreshRecommendations: true });
+    } else if (store.ytAccount?.signedIn) {
+      setYouTubeAccountStatus({ signedIn: false });
+      syncYouTubeAccountUI();
+      loadSmartRecommendations({ showFeedback: false, refresh: false });
+    } else {
+      loadSmartRecommendations({ showFeedback: false, refresh: false });
+    }
+  } catch {
+    loadSmartRecommendations({ showFeedback: false, refresh: false });
+  }
 
   const restored = getCurrentTrack();
   if (restored) {

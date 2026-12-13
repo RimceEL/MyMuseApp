@@ -87,6 +87,11 @@
       </div>
 
       <div class="topbar-right">
+        <button id="yt-account-btn" class="yt-account-pill" type="button" title="YouTube Music Account" aria-label="YouTube Music Account">
+          <img id="yt-account-avatar" class="yt-account-avatar hidden" alt="" width="20" height="20">
+          <span id="yt-account-dot" class="yt-account-dot" aria-hidden="true"></span>
+          <span id="yt-account-btn-label" data-i18n="ytSignInShort">Sign in YouTube</span>
+        </button>
         <button id="nav-personalize-btn" class="icon-btn" type="button" title="Settings" aria-label="Settings">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="3"></circle>
@@ -188,11 +193,14 @@
             <div class="shelf-header">
               <h2 data-i18n="smartShelfTitle">Made for You</h2>
               <div class="inline-row">
-                <button id="refresh-smart-btn" class="text-link" type="button" data-i18n="refreshTaste">Refresh</button>
                 <button id="play-smart-btn" class="text-link" type="button" data-i18n="playMix">Play Mix</button>
               </div>
             </div>
             <div id="home-smart-grid" class="card-grid card-grid-smart"></div>
+            <div id="home-smart-more-wrap" class="shelf-lazy-footer hidden">
+              <button id="home-smart-more-btn" class="btn-secondary btn-compact" type="button" data-i18n="loadMore">Load more</button>
+              <div id="home-smart-sentinel" class="scroll-sentinel" aria-hidden="true"></div>
+            </div>
           </div>
 
           <div id="home-topics-section" class="home-shelf hidden">
@@ -211,12 +219,22 @@
             <div id="home-artists-grid" class="artist-shelf-row"></div>
           </div>
 
+          <div id="home-dynamic-sections" class="home-dynamic-sections"></div>
+          <div id="home-dynamic-sentinel-wrap" class="shelf-lazy-footer hidden">
+            <button id="home-dynamic-more-btn" class="btn-secondary btn-compact" type="button" data-i18n="loadMore">Load more</button>
+            <div id="home-dynamic-sentinel" class="scroll-sentinel" aria-hidden="true"></div>
+          </div>
+
           <div id="home-recent-section" class="home-shelf hidden">
             <div class="shelf-header">
               <h2 data-i18n="recentShelfTitle">Recently Played</h2>
               <button id="clear-history-quick" class="text-link" type="button" data-i18n="clearHistory">Clear</button>
             </div>
             <div id="home-recent-grid" class="compact-track-list"></div>
+            <div id="home-recent-more-wrap" class="shelf-lazy-footer hidden">
+              <button id="home-recent-more-btn" class="btn-secondary btn-compact" type="button" data-i18n="loadMore">Load more</button>
+              <div id="home-recent-sentinel" class="scroll-sentinel" aria-hidden="true"></div>
+            </div>
           </div>
 
           <div id="home-favorites-section" class="home-shelf hidden">
@@ -225,6 +243,10 @@
               <button id="play-favorites-btn" class="text-link" type="button" data-i18n="playAll">Play All</button>
             </div>
             <div id="home-favorites-grid" class="card-grid"></div>
+            <div id="home-favorites-more-wrap" class="shelf-lazy-footer hidden">
+              <button id="home-favorites-more-btn" class="btn-secondary btn-compact" type="button" data-i18n="loadMore">Load more</button>
+              <div id="home-favorites-sentinel" class="scroll-sentinel" aria-hidden="true"></div>
+            </div>
           </div>
         </section>
 
@@ -567,6 +589,39 @@
               <span data-i18n="fieldSlogan">Subtitle</span>
               <input id="pref-slogan" type="text" maxlength="90" placeholder="Your personal space for effortless listening.">
             </label>
+          </div>
+        </div>
+
+        <div class="setting-group">
+          <h4 data-i18n="secYtAccount">YouTube Music Account &amp; Sync</h4>
+          <div class="yt-account-card">
+            <div class="yt-account-card-meta">
+              <img id="yt-modal-avatar" class="yt-modal-avatar hidden" alt="" width="40" height="40">
+              <div id="yt-modal-avatar-fallback" class="yt-modal-avatar-fallback" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path>
+                  <circle cx="12" cy="7" r="4"></circle>
+                </svg>
+              </div>
+              <div class="yt-account-card-text">
+                <p id="yt-account-name" class="cache-usage-text" data-i18n="ytNotSignedIn">Not signed in to YouTube</p>
+                <p id="yt-account-sub" class="panel-sub" data-i18n="ytSyncDesc">Sign in to sync Favorites, History, Artists, Albums, and personalized mixes.</p>
+              </div>
+            </div>
+            <div class="inline-row yt-account-actions">
+              <button id="yt-signin-btn" class="btn-primary" type="button" data-i18n="ytSignInBtn">Sign in YouTube</button>
+              <button id="yt-complete-login-btn" class="btn-secondary hidden" type="button" data-i18n="ytFinishSignInBtn">Finish Sign-In</button>
+              <button id="yt-sync-now-btn" class="btn-secondary hidden" type="button" data-i18n="ytSyncNowBtn">Sync Now</button>
+              <button id="yt-signout-btn" class="btn-secondary danger-outline hidden" type="button" data-i18n="ytSignOutBtn">Sign out</button>
+            </div>
+            <details id="yt-cookie-details" class="yt-cookie-details">
+              <summary data-i18n="ytCookieAdvancedLabel">Advanced: Import cookies manually</summary>
+              <p class="panel-sub" data-i18n="ytCookieHint">Paste an HTTP Cookie header or Netscape cookies.txt snippet.</p>
+              <textarea id="yt-cookie-input" class="yt-cookie-textarea" rows="3" placeholder="SAPISID=...; SID=..."></textarea>
+              <div class="inline-row" style="margin-top:8px;">
+                <button id="yt-import-cookie-btn" class="btn-secondary btn-compact" type="button" data-i18n="ytImportCookiesBtn">Connect Cookies</button>
+              </div>
+            </details>
           </div>
         </div>
 

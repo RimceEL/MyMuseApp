@@ -121,10 +121,8 @@ impl ExternalSourceResolver {
         }
     }
 
-    /// Pre-warms public SoundCloud guest `client_id` cleanly in the background at app boot.
-    pub async fn warm_up(&self) {
-        let _ = self.get_or_refresh_sc_client_id(false).await;
-    }
+    /// Keeps startup zero-cost: SoundCloud guest `client_id` is fetched lazily on first fallback.
+    pub async fn warm_up(&self) {}
 
     pub fn mark_source_error(&self, source_name: &str) {
         let until = now_ms_u64() + SOURCE_COOLDOWN_MS;
@@ -418,6 +416,9 @@ impl ExternalSourceResolver {
             if has_cover_meta && !query.variants.cover {
                 continue;
             }
+            if !loose_token_prefilter(query, title, artist) {
+                continue;
+            }
 
             let Some(mut score) = score_and_verify_match(query, title, artist, tags, dur, true) else {
                 continue;
@@ -670,6 +671,9 @@ impl ExternalSourceResolver {
                 if dur == 0 && size > 90 * 1024 * 1024 {
                     continue;
                 }
+                if !loose_token_prefilter(query, ftitle, fcreator) {
+                    continue;
+                }
 
                 let Some(score) = score_and_verify_match(query, ftitle, fcreator, falbum, dur, false)
                 else {
@@ -758,7 +762,7 @@ impl ExternalSourceResolver {
             .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
             .collect();
 
-        for js_url in script_urls.into_iter().rev().take(6) {
+        for js_url in script_urls.into_iter().rev().take(4) {
             let Ok(js_res) = self
                 .http
                 .get(&js_url)
@@ -772,14 +776,19 @@ impl ExternalSourceResolver {
             let Ok(js_text) = js_res.text().await else {
                 continue;
             };
-            if let Some(cap) = CLIENT_ID_RE.captures(&js_text) {
-                if let Some(m) = cap.get(1) {
-                    let cid = m.as_str().to_string();
-                    *self.sc_client.write().await = Some(ScClientCache {
-                        client_id: cid.clone(),
-                        fetched_at_ms: now_ms_u64(),
-                    });
-                    return Some(cid);
+            // Scan only tiny windows around literal "client_id" occurrences instead of running regex over multi-MB JS
+            for (idx, _) in js_text.match_indices("client_id") {
+                let end = (idx + 64).min(js_text.len());
+                let slice = &js_text[idx..end];
+                if let Some(cap) = CLIENT_ID_RE.captures(slice) {
+                    if let Some(m) = cap.get(1) {
+                        let cid = m.as_str().to_string();
+                        *self.sc_client.write().await = Some(ScClientCache {
+                            client_id: cid.clone(),
+                            fetched_at_ms: now_ms_u64(),
+                        });
+                        return Some(cid);
+                    }
                 }
             }
         }
@@ -881,7 +890,7 @@ impl ExternalSourceResolver {
                 .unwrap_or("")
                 .trim();
             let tags = item.get("tag_list").and_then(|v| v.as_str()).unwrap_or("");
-            if track_id == 0 || title.is_empty() {
+            if track_id == 0 || title.is_empty() || !loose_token_prefilter(query, title, artist) {
                 continue;
             }
 
@@ -1048,27 +1057,39 @@ impl ExternalSourceResolver {
         preferred_codec: &str,
         query: &NormalizedTrackQuery,
     ) -> Option<RankedSourceCandidate> {
-        let candidates = innertube
-            .search_fallback_candidates_raw(original_id, &query.search_query)
+        let filter_and_sort = |candidates: Vec<crate::innertube::Track>| {
+            let mut verified: Vec<(f64, crate::innertube::Track)> = candidates
+                .into_iter()
+                .filter(|t| loose_token_prefilter(query, &t.title, &t.artist))
+                .filter_map(|t| {
+                    let mut score = score_and_verify_match(
+                        query,
+                        &t.title,
+                        &t.artist,
+                        "",
+                        t.duration_seconds,
+                        true,
+                    )?;
+                    if t.kind == "song" {
+                        score += 0.06;
+                    }
+                    Some((score, t))
+                })
+                .collect();
+            verified.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            verified
+        };
+
+        let ytm_candidates = innertube
+            .search_ytmusic_fallback_candidates(original_id, &query.search_query)
             .await;
-        let mut verified: Vec<(f64, crate::innertube::Track)> = candidates
-            .into_iter()
-            .filter_map(|t| {
-                let mut score = score_and_verify_match(
-                    query,
-                    &t.title,
-                    &t.artist,
-                    "",
-                    t.duration_seconds,
-                    true,
-                )?;
-                if t.kind == "song" {
-                    score += 0.06;
-                }
-                Some((score, t))
-            })
-            .collect();
-        verified.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut verified = filter_and_sort(ytm_candidates);
+        if verified.is_empty() {
+            let all_candidates = innertube
+                .search_fallback_candidates_raw(original_id, &query.search_query)
+                .await;
+            verified = filter_and_sort(all_candidates);
+        }
 
         for (score, cand) in verified.into_iter().take(2) {
             if let Some(mut media) = innertube
@@ -1449,22 +1470,7 @@ pub fn score_and_verify_match(
         return None;
     }
 
-    let cand_artist_clean = clean_channel_artist(cand_artist);
-    let artist_fold = fold_to_ascii_lower(&cand_artist_clean);
-    if (!query.variants.karaoke && artist_fold.contains("karaoke"))
-        || (!query.variants.tribute && artist_fold.contains("tribute"))
-        || (!query.variants.cover && artist_fold.contains("cover"))
-    {
-        return None;
-    }
-
-    let cand_variant_src = format!("{cand_title} {cand_tags}");
-    let cand_variants = extract_variant_flags(&cand_variant_src);
-    if !variants_compatible(&query.variants, &cand_variants) {
-        return None;
-    }
-
-    // Strict duration guard: rejects 30s previews & mismatched alternate mixes
+    // Strict duration guard first (zero string allocations when duration mismatches)
     if query.duration_seconds >= 45 && cand_duration_secs > 0 && cand_duration_secs < 35 {
         return None;
     }
@@ -1481,6 +1487,20 @@ pub fn score_and_verify_match(
     } else {
         0.0
     };
+
+    let cand_artist_clean = clean_channel_artist(cand_artist);
+    let artist_fold = fold_to_ascii_lower(&cand_artist_clean);
+    if (!query.variants.karaoke && artist_fold.contains("karaoke"))
+        || (!query.variants.tribute && artist_fold.contains("tribute"))
+        || (!query.variants.cover && artist_fold.contains("cover"))
+    {
+        return None;
+    }
+
+    let cand_variants = extract_variant_flags_multi(&[cand_title, cand_tags]);
+    if !variants_compatible(&query.variants, &cand_variants) {
+        return None;
+    }
 
     let cand_title_stripped = strip_title_noise(cand_title);
     let (cand_core, cand_feats) = extract_featured_and_core_title(&cand_title_stripped);
@@ -1562,15 +1582,34 @@ fn split_cand_artist_prefix(
 }
 
 fn loose_token_prefilter(query: &NormalizedTrackQuery, title: &str, artist: &str) -> bool {
-    let cand_toks: HashSet<String> = tokenize_normalized(&format!("{title} {artist}"))
-        .into_iter()
-        .collect();
-    let matched = query
-        .title_tokens
-        .iter()
-        .filter(|t| cand_toks.contains(*t))
-        .count();
-    matched * 2 >= query.title_tokens.len().max(1)
+    if query.title_tokens.is_empty() {
+        return true;
+    }
+    let folded_title = fold_to_ascii_lower(title);
+    let folded_artist = if artist.is_empty() {
+        String::new()
+    } else {
+        fold_to_ascii_lower(artist)
+    };
+    let mut matched = 0usize;
+    let needed = query.title_tokens.len().div_ceil(2);
+    for tok in &query.title_tokens {
+        let in_title = folded_title
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| w == tok.as_str());
+        let in_artist = !in_title
+            && !folded_artist.is_empty()
+            && folded_artist
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|w| w == tok.as_str());
+        if in_title || in_artist {
+            matched += 1;
+            if matched >= needed {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn variants_compatible(target: &VariantFlags, cand: &VariantFlags) -> bool {
@@ -1611,35 +1650,59 @@ fn variants_compatible(target: &VariantFlags, cand: &VariantFlags) -> bool {
 }
 
 pub fn extract_variant_flags(raw: &str) -> VariantFlags {
-    let folded = fold_to_ascii_lower(raw);
-    let words: HashSet<&str> = folded
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
+    extract_variant_flags_multi(&[raw])
+}
 
-    VariantFlags {
-        remix: words.contains("remix")
+fn extract_variant_flags_multi(parts: &[&str]) -> VariantFlags {
+    let mut flags = VariantFlags::default();
+    for &raw in parts {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let folded = fold_to_ascii_lower(raw);
+        let words: HashSet<&str> = folded
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+
+        flags.remix |= words.contains("remix")
             || words.contains("remixed")
             || words.contains("bootleg")
-            || words.contains("rework"),
-        live: words.contains("live") || words.contains("unplugged") || folded.contains("live at "),
-        acoustic: words.contains("acoustic"),
-        cover: words.contains("cover") || words.contains("covered"),
-        karaoke: words.contains("karaoke") || words.contains("karafun"),
-        instrumental: words.contains("instrumental") || words.contains("playback"),
-        slowed: words.contains("slowed") || folded.contains("slow + reverb"),
-        sped_up: words.contains("sped")
+            || words.contains("rework");
+        flags.live |=
+            words.contains("live") || words.contains("unplugged") || folded.contains("live at ");
+        flags.acoustic |= words.contains("acoustic");
+        flags.cover |= words.contains("cover") || words.contains("covered");
+        flags.karaoke |= words.contains("karaoke") || words.contains("karafun");
+        flags.instrumental |= words.contains("instrumental") || words.contains("playback");
+        flags.slowed |= words.contains("slowed") || folded.contains("slow + reverb");
+        flags.sped_up |= words.contains("sped")
             || folded.contains("sped up")
-            || folded.contains("speed up"),
-        nightcore: words.contains("nightcore"),
-        eight_d: words.contains("8d") || folded.contains("8d audio"),
-        mashup: words.contains("mashup"),
-        bass_boosted: folded.contains("bass boosted") || words.contains("bassboosted"),
-        tribute: words.contains("tribute"),
-        lofi: words.contains("lofi") || folded.contains("lo fi") || folded.contains("lo-fi"),
-        piano: words.contains("piano") && (folded.contains("piano ver") || folded.contains("piano cover") || words.contains("solo")),
-        orchestral: words.contains("orchestral") || words.contains("symphonic"),
+            || folded.contains("speed up");
+        flags.nightcore |= words.contains("nightcore");
+        flags.eight_d |= words.contains("8d") || folded.contains("8d audio");
+        flags.mashup |= words.contains("mashup");
+        flags.bass_boosted |=
+            folded.contains("bass boosted") || words.contains("bassboosted");
+        flags.tribute |= words.contains("tribute");
+        flags.lofi |=
+            words.contains("lofi") || folded.contains("lo fi") || folded.contains("lo-fi");
+        flags.piano |= words.contains("piano")
+            && (folded.contains("piano ver")
+                || folded.contains("piano cover")
+                || words.contains("solo"));
+        flags.orchestral |= words.contains("orchestral") || words.contains("symphonic");
     }
+    flags
+}
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 fn strip_title_noise(raw: &str) -> String {
@@ -1679,37 +1742,53 @@ fn strip_title_noise(raw: &str) -> String {
         "prod.",
     ];
 
-    let stripped_brackets = BRACKET_RE.replace_all(raw, |caps: &regex::Captures| {
-        let seg = caps.get(0).map(|m| m.as_str()).unwrap_or("");
-        let lower = seg.to_ascii_lowercase();
-        if (lower.contains("remix")
-            || lower.contains("live")
-            || lower.contains("acoustic")
-            || lower.contains("cover")
-            || lower.contains("slowed")
-            || lower.contains("sped")
-            || lower.contains("nightcore")
-            || lower.contains("instrumental")
-            || lower.contains("karaoke")
-            || lower.contains("feat")
-            || lower.contains("ft."))
-            && !lower.contains("official")
-            && !lower.contains("music video")
-            && !lower.contains("lyric")
-        {
-            seg.to_string()
-        } else if NOISE_HINTS.iter().any(|h| lower.contains(h)) {
-            String::new()
-        } else {
-            seg.to_string()
-        }
-    });
+    let stripped_brackets: std::borrow::Cow<'_, str> = if raw.contains('(') || raw.contains('[') {
+        BRACKET_RE.replace_all(raw, |caps: &regex::Captures| {
+            let seg = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+            let lower = seg.to_ascii_lowercase();
+            if (lower.contains("remix")
+                || lower.contains("live")
+                || lower.contains("acoustic")
+                || lower.contains("cover")
+                || lower.contains("slowed")
+                || lower.contains("sped")
+                || lower.contains("nightcore")
+                || lower.contains("instrumental")
+                || lower.contains("karaoke")
+                || lower.contains("feat")
+                || lower.contains("ft."))
+                && !lower.contains("official")
+                && !lower.contains("music video")
+                && !lower.contains("lyric")
+            {
+                seg.to_string()
+            } else if NOISE_HINTS.iter().any(|h| lower.contains(h)) {
+                String::new()
+            } else {
+                seg.to_string()
+            }
+        })
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
 
-    let no_tail = TRAILING_NOISE_RE.replace_all(&stripped_brackets, "");
-    WS_RE
-        .replace_all(no_tail.trim(), " ")
-        .trim_matches(|c: char| c == '-' || c == '|' || c == ' ')
-        .to_string()
+    let no_tail: std::borrow::Cow<'_, str> =
+        if stripped_brackets.contains(['-', '|', '•', '/']) {
+            TRAILING_NOISE_RE.replace_all(&stripped_brackets, "")
+        } else {
+            stripped_brackets
+        };
+    let trimmed = no_tail.trim();
+    if trimmed.contains("  ") || trimmed.contains('\t') {
+        WS_RE
+            .replace_all(trimmed, " ")
+            .trim_matches(|c: char| c == '-' || c == '|' || c == ' ')
+            .to_string()
+    } else {
+        trimmed
+            .trim_matches(|c: char| c == '-' || c == '|' || c == ' ')
+            .to_string()
+    }
 }
 
 fn clean_channel_artist(raw: &str) -> String {
@@ -1763,18 +1842,28 @@ fn extract_featured_and_core_title(title: &str) -> (String, Vec<String>) {
         Lazy::new(|| Regex::new(r"(?i)\s+(?:feat|ft)\.?\s+(.+)$").unwrap());
 
     let mut feats = Vec::new();
-    let stage1 = FEAT_BRACKET_RE.replace_all(title, |caps: &regex::Captures| {
-        if let Some(m) = caps.get(1) {
-            feats.push(m.as_str().trim().to_string());
-        }
-        String::new()
-    });
-    let stage2 = FEAT_INLINE_RE.replace_all(stage1.trim(), |caps: &regex::Captures| {
-        if let Some(m) = caps.get(1) {
-            feats.push(m.as_str().trim().to_string());
-        }
-        String::new()
-    });
+    let stage1: std::borrow::Cow<'_, str> = if title.contains('(') || title.contains('[') {
+        FEAT_BRACKET_RE.replace_all(title, |caps: &regex::Captures| {
+            if let Some(m) = caps.get(1) {
+                feats.push(m.as_str().trim().to_string());
+            }
+            String::new()
+        })
+    } else {
+        std::borrow::Cow::Borrowed(title)
+    };
+    let trimmed1 = stage1.trim();
+    let stage2: std::borrow::Cow<'_, str> =
+        if contains_ascii_ci(trimmed1, "feat") || contains_ascii_ci(trimmed1, "ft") {
+            FEAT_INLINE_RE.replace_all(trimmed1, |caps: &regex::Captures| {
+                if let Some(m) = caps.get(1) {
+                    feats.push(m.as_str().trim().to_string());
+                }
+                String::new()
+            })
+        } else {
+            std::borrow::Cow::Borrowed(trimmed1)
+        };
     (stage2.trim().to_string(), feats)
 }
 
