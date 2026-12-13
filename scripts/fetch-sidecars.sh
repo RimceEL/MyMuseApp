@@ -79,7 +79,12 @@ for bin in yt-dlp ffmpeg deno; do
 done
 
 if [[ "$OS" == "Darwin" ]]; then
-  xattr -dr com.apple.quarantine "$OUT_DIR" 2>/dev/null || true
+  xattr -cr "$OUT_DIR" 2>/dev/null || true
+  if command -v codesign >/dev/null 2>&1; then
+    for bin in yt-dlp ffmpeg deno; do
+      codesign --force --sign - "$OUT_DIR/$bin"
+    done
+  fi
   if command -v file >/dev/null 2>&1; then
     file "$OUT_DIR/yt-dlp" "$OUT_DIR/ffmpeg" "$OUT_DIR/deno"
   fi

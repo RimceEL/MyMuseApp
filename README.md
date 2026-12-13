@@ -116,3 +116,5 @@ npm run dev            # or: npm run build
 ## Automated Releases
 
 Both [Release macOS](.github/workflows/release-macos.yml) (`arm64` + `x64` `.dmg` and `.app.zip`) and [Release Windows](.github/workflows/release-windows.yml) (`x64` NSIS `-setup.exe` and `.msi`) automatically run tests, verify sidecars, build bundles, and publish artifacts to GitHub Releases whenever a `v*` tag (such as `v1.1.0`) is pushed.
+
+> **macOS Note:** When built without paid Apple Developer ID & notarization secrets, macOS releases use ad-hoc signing (`codesign -s -`). If macOS Gatekeeper blocks a browser-downloaded build on first launch, drag `MyMuse.app` into `/Applications` and run `xattr -cr /Applications/MyMuse.app` (or allow it in **System Settings → Privacy & Security → Open Anyway**).

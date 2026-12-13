@@ -67,6 +67,8 @@ jobs:
     needs: prepare
     runs-on: macos-latest
     timeout-minutes: 45
+    outputs:
+      notarized: ${{ steps.signing.outputs.notarized }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
@@ -79,6 +81,38 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+
+      - name: Verify version and tag alignment
+        id: version
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          APP_VERSION="$(node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const tauri = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8")).version;
+            const cargoText = fs.readFileSync("src-tauri/Cargo.toml", "utf8");
+            const pkgSection = cargoText.split(/^\[/m).find((s) => s.startsWith("package]")) || "";
+            const match = pkgSection.match(/^version\s*=\s*"([^"]+)"/m);
+            const cargo = match ? match[1] : "";
+            if (!pkg || pkg !== tauri || pkg !== cargo) {
+              console.error(`Version mismatch: package.json=${pkg}, tauri.conf.json=${tauri}, Cargo.toml=${cargo}`);
+              process.exit(1);
+            }
+            const ref = process.env.GITHUB_REF || "";
+            const refName = process.env.GITHUB_REF_NAME || "";
+            if (ref.startsWith("refs/tags/v")) {
+              const tagVer = refName.replace(/^v/, "");
+              if (tagVer !== tauri && !tagVer.startsWith(`${tauri}-`)) {
+                console.error(`Tag ${refName} does not match app version ${tauri}`);
+                process.exit(1);
+              }
+            }
+            process.stdout.write(tauri);
+          ')"
+          echo "version=$APP_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Verified MyMuse version: $APP_VERSION"
 
       - name: Setup Rust (${{ matrix.target }})
         uses: dtolnay/rust-toolchain@stable
@@ -109,15 +143,102 @@ jobs:
         if: matrix.run_rust_tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
+      - name: Detect macOS signing configuration
+        id: signing
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then
+            echo "has_dev_cert=true" >> "$GITHUB_OUTPUT"
+            if { [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; } || \
+               { [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ]; }; then
+              echo "notarized=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "notarized=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "has_dev_cert=false" >> "$GITHUB_OUTPUT"
+            echo "notarized=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build Tauri macOS Release
         env:
           CI: "true"
           BUNDLES: ${{ inputs.bundles || 'all' }}
+          HAS_DEV_CERT: ${{ steps.signing.outputs.has_dev_cert }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_PATH: ${{ secrets.APPLE_API_KEY_PATH }}
         run: |
-          if [ "$BUNDLES" = "all" ]; then
-            npx --no-install tauri build --target "${{ matrix.target }}"
+          set -euo pipefail
+          BUILD_ARGS=(--target "${{ matrix.target }}")
+          if [ "$BUNDLES" != "all" ]; then
+            BUILD_ARGS+=(--bundles "$BUNDLES")
+          fi
+
+          if [ "$HAS_DEV_CERT" = "true" ]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/mymuse-signing.keychain-db"
+            KEYCHAIN_PASS="$(openssl rand -hex 24)"
+            CERT_PATH="$RUNNER_TEMP/apple-cert.p12"
+            ORIG_KEYCHAINS=()
+            while IFS= read -r line; do
+              cleaned="$(echo "$line" | sed -e 's/^[[:space:]]*//' -e 's/^"//' -e 's/"$//')"
+              [ -n "$cleaned" ] && ORIG_KEYCHAINS+=("$cleaned")
+            done < <(security list-keychains -d user)
+
+            cleanup() {
+              rm -f "$CERT_PATH"
+              security delete-keychain "$KEYCHAIN_PATH" >/dev/null 2>&1 || true
+              if [ ${#ORIG_KEYCHAINS[@]} -gt 0 ]; then
+                security list-keychains -d user -s "${ORIG_KEYCHAINS[@]}" >/dev/null 2>&1 || true
+              fi
+            }
+            trap cleanup EXIT
+
+            echo "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 3600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -f pkcs12 -t agg -k "$KEYCHAIN_PATH" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH" "${ORIG_KEYCHAINS[@]}"
+
+            if [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
+              APPLE_SIGNING_IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F '"' '/Developer ID Application|Apple Distribution|Mac Developer|3rd Party Mac Developer/ {print $2; exit}')"
+              if [ -z "$APPLE_SIGNING_IDENTITY" ]; then
+                APPLE_SIGNING_IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F '"' '/"/ {print $2; exit}')"
+              fi
+              export APPLE_SIGNING_IDENTITY
+            fi
+            if [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
+              echo "::error::Could not determine macOS signing identity from APPLE_CERTIFICATE"
+              exit 1
+            fi
+
+            echo "Signing bundled sidecars with Developer ID ($APPLE_SIGNING_IDENTITY)..."
+            for bin in yt-dlp ffmpeg deno; do
+              codesign --force --sign "$APPLE_SIGNING_IDENTITY" --keychain "$KEYCHAIN_PATH" --options runtime --timestamp "src-tauri/resources/bin/$bin"
+            done
+
+            # Let Tauri use the imported keychain identity and enable hardened runtime for notarization.
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
+            npx --no-install tauri build "${BUILD_ARGS[@]}" --config '{"bundle":{"macOS":{"signingIdentity":null,"hardenedRuntime":true}}}'
           else
-            npx --no-install tauri build --target "${{ matrix.target }}" --bundles "$BUNDLES"
+            echo "No Apple Developer certificate configured; building with clean ad-hoc signing..."
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY
+            npx --no-install tauri build "${BUILD_ARGS[@]}"
           fi
 
       - name: Verify macOS bundles and package .app archive
@@ -126,11 +247,36 @@ jobs:
           TARGET: ${{ matrix.target }}
           ARCH_LABEL: ${{ matrix.arch }}
           SIDECAR_ARCH: ${{ matrix.sidecar_arch }}
+          APP_VERSION: ${{ steps.version.outputs.version }}
         run: |
+          set -euo pipefail
           shopt -s nullglob
           BUNDLE_DIR="src-tauri/target/$TARGET/release/bundle"
           DMGS=("$BUNDLE_DIR/dmg/"*.dmg)
           APPS=("$BUNDLE_DIR/macos/"*.app)
+
+          verify_app_bundle() {
+            local app_path="$1"
+            echo "Verifying code signature on $app_path..."
+            codesign -dvvv "$app_path" 2>&1
+            codesign --verify --deep --strict --verbose=4 "$app_path"
+
+            for bin in yt-dlp ffmpeg deno; do
+              local bin_path
+              bin_path="$(find "$app_path/Contents/Resources" -type f -name "$bin" | head -n 1 || true)"
+              if [ -z "$bin_path" ]; then
+                echo "::error::Bundled sidecar '$bin' missing inside $app_path"
+                exit 1
+              fi
+              file "$bin_path"
+              if [ "$SIDECAR_ARCH" = "arm64" ]; then
+                file "$bin_path" | grep -q "arm64"
+              else
+                file "$bin_path" | grep -q "x86_64"
+              fi
+              codesign --verify --strict --verbose=2 "$bin_path"
+            done
+          }
 
           if [ "$BUNDLES" = "all" ] || [ "$BUNDLES" = "dmg" ]; then
             if [ ${#DMGS[@]} -eq 0 ]; then
@@ -145,23 +291,34 @@ jobs:
           fi
 
           for app_bundle in "${APPS[@]}"; do
-            for bin in yt-dlp ffmpeg deno; do
-              bin_path="$(find "$app_bundle/Contents/Resources" -type f -name "$bin" | head -n 1 || true)"
-              if [ -z "$bin_path" ]; then
-                echo "::error::Bundled sidecar '$bin' missing inside $app_bundle"
+            verify_app_bundle "$app_bundle"
+            app_name="$(basename "$app_bundle" .app)"
+            ditto -c -k --keepParent "$app_bundle" "$BUNDLE_DIR/macos/${app_name}_${APP_VERSION}_${ARCH_LABEL}.app.zip"
+          done
+
+          if [ ${#DMGS[@]} -gt 0 ]; then
+            MNT_DIR="$RUNNER_TEMP/dmg-verify-$ARCH_LABEL"
+            mkdir -p "$MNT_DIR"
+            detach_dmg() {
+              hdiutil detach "$MNT_DIR" -force >/dev/null 2>&1 || true
+            }
+            trap detach_dmg EXIT
+
+            for dmg in "${DMGS[@]}"; do
+              echo "Verifying contents of $dmg..."
+              detach_dmg
+              hdiutil attach "$dmg" -mountpoint "$MNT_DIR" -nobrowse -readonly
+              DMG_APPS=("$MNT_DIR/"*.app)
+              if [ ${#DMG_APPS[@]} -eq 0 ]; then
+                echo "::error::No .app found inside mounted DMG: $dmg"
                 exit 1
               fi
-              file "$bin_path"
-              if [ "$SIDECAR_ARCH" = "arm64" ]; then
-                file "$bin_path" | grep -q "arm64"
-              else
-                file "$bin_path" | grep -q "x86_64"
-              fi
+              for dmg_app in "${DMG_APPS[@]}"; do
+                verify_app_bundle "$dmg_app"
+              done
+              detach_dmg
             done
-
-            app_name="$(basename "$app_bundle" .app)"
-            ditto -c -k --keepParent "$app_bundle" "$BUNDLE_DIR/macos/${app_name}_${ARCH_LABEL}.app.zip"
-          done
+          fi
 
           ls -lh "$BUNDLE_DIR/dmg/"*.dmg "$BUNDLE_DIR/macos/"*.app.zip 2>/dev/null || true
 
@@ -180,6 +337,9 @@ jobs:
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    concurrency:
+      group: github-release-${{ github.ref_name }}
+      cancel-in-progress: false
 
     steps:
       - name: Download macOS build artifacts
@@ -193,14 +353,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          NOTARIZED: ${{ needs.build-macos.outputs.notarized }}
         run: |
+          set -euo pipefail
           echo "Downloaded artifact files:"
           find dist -type f | sort
 
-          mapfile -t FILES < <(find dist -type f -name '*.dmg' | sort)
-          if [ ${#FILES[@]} -eq 0 ]; then
-            mapfile -t FILES < <(find dist -type f -name '*.app.zip' | sort)
-          fi
+          mapfile -t FILES < <(find dist -type f \( -name '*.dmg' -o -name '*.app.zip' \) | sort)
           if [ ${#FILES[@]} -eq 0 ]; then
             echo "::error::No macOS installer bundles found to attach to release"
             exit 1
@@ -208,9 +367,39 @@ jobs:
 
           ls -lh "${FILES[@]}"
           TAG="$GITHUB_REF_NAME"
+
+          MACOS_NOTE_FILE=""
+          if [ "$NOTARIZED" != "true" ]; then
+            MACOS_NOTE_FILE="$(mktemp)"
+            cat <<'EOF' > "$MACOS_NOTE_FILE"
+          > [!NOTE]
+          > **macOS Gatekeeper Notice:** Open-source builds without an Apple Developer certificate are ad-hoc signed. After dragging `MyMuse.app` to `/Applications`, if macOS blocks the first launch or warns that the app is damaged/unverified, run:
+          > ```bash
+          > xattr -cr /Applications/MyMuse.app
+          > ```
+          > or allow it in **System Settings → Privacy & Security → Open Anyway**.
+          EOF
+          fi
+
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${FILES[@]}" --clobber
+            if [ -n "$MACOS_NOTE_FILE" ]; then
+              EXISTING_BODY="$(gh release view "$TAG" --json body --jq .body || true)"
+              if ! echo "$EXISTING_BODY" | grep -qF "xattr -cr /Applications/MyMuse.app"; then
+                MERGED_NOTES="$(mktemp)"
+                cat "$MACOS_NOTE_FILE" > "$MERGED_NOTES"
+                printf '\n\n%s\n' "$EXISTING_BODY" >> "$MERGED_NOTES"
+                gh release edit "$TAG" --notes-file "$MERGED_NOTES"
+                rm -f "$MERGED_NOTES"
+              fi
+              rm -f "$MACOS_NOTE_FILE"
+            fi
           else
-            gh release create "$TAG" "${FILES[@]}" --title "MyMuse $TAG" --generate-notes \
-              || gh release upload "$TAG" "${FILES[@]}" --clobber
+            if [ -n "$MACOS_NOTE_FILE" ]; then
+              MACOS_NOTE="$(cat "$MACOS_NOTE_FILE")"
+              rm -f "$MACOS_NOTE_FILE"
+              gh release create "$TAG" "${FILES[@]}" --title "MyMuse $TAG" --notes "$MACOS_NOTE" --generate-notes --verify-tag
+            else
+              gh release create "$TAG" "${FILES[@]}" --title "MyMuse $TAG" --generate-notes --verify-tag
+            fi
           fi
