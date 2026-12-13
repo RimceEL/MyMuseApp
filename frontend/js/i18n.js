@@ -266,7 +266,8 @@ export const TRANSLATIONS = {
     showMoreCount: 'Show more ({count})',
     playlistLoading: 'Loading playlist tracks...',
     homeDynamicTitleFallback: 'Personalized Mixes',
-    toastAllRefreshed: 'Refreshed all shelves & recommendations',
+    toastAllRefreshed: 'Refreshed Home categories & recommendations',
+    refreshingHomeText: 'Refreshing Home...',
   },
   vi: {
     pageTitleIdle: 'MyMuse',
@@ -535,7 +536,8 @@ export const TRANSLATIONS = {
     showMoreCount: 'Xem thêm ({count})',
     playlistLoading: 'Đang tải bài hát trong playlist...',
     homeDynamicTitleFallback: 'Tuyển chọn cá nhân hoá',
-    toastAllRefreshed: 'Đã làm mới toàn bộ danh mục & đề xuất',
+    toastAllRefreshed: 'Đã làm mới trang chủ & danh mục đề xuất',
+    refreshingHomeText: 'Đang làm mới Trang chủ...',
   },
 };
 

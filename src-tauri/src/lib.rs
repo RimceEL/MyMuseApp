@@ -16,7 +16,7 @@ use crate::server::start_local_server;
 use crate::stream::StreamPipeline;
 use crate::updater::{SidecarManager, StartupProgress, UpdateCheckResult};
 use crate::youtube_auth::{
-    build_session_from_cookies, delete_session_from_disk, is_youtube_or_google_domain,
+    build_session_from_cookies, delete_session_from_disk,
     load_session_from_disk, parse_cookie_input, save_session_to_disk, YouTubeAuthStatusDto,
 };
 use crate::ytdlp::YtdlpRunner;
@@ -176,31 +176,105 @@ async fn open_downloads_folder(state: tauri::State<'_, DesktopState>) -> Result<
     Ok(())
 }
 
-fn collect_webview_youtube_cookies(win: &tauri::WebviewWindow) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for raw_url in [
-        "https://music.youtube.com/",
-        "https://www.youtube.com/",
-        "https://accounts.google.com/",
-    ] {
-        if let Ok(parsed) = url::Url::parse(raw_url) {
-            if let Ok(cookies) = win.cookies_for_url(parsed) {
-                for c in cookies {
-                    map.insert(c.name().to_string(), c.value().to_string());
+fn cookie_domain_priority(domain: &str) -> u8 {
+    let lower = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    if lower == "music.youtube.com" {
+        3
+    } else if lower == "youtube.com" || lower.ends_with(".youtube.com") {
+        2
+    } else if lower == "google.com" || lower.ends_with(".google.com") {
+        1
+    } else {
+        0
+    }
+}
+
+fn extract_prioritized_youtube_cookies<I>(items: I) -> HashMap<String, String>
+where
+    I: IntoIterator<Item = (String, String, String)>,
+{
+    let mut best: HashMap<String, (u8, String)> = HashMap::new();
+    for (domain, name, val) in items {
+        let prio = cookie_domain_priority(&domain);
+        if prio == 0 || name.is_empty() || val.is_empty() {
+            continue;
+        }
+        match best.get(&name) {
+            Some((existing_prio, _)) if *existing_prio > prio => {}
+            _ => {
+                best.insert(name, (prio, val));
+            }
+        }
+    }
+    best.into_iter().map(|(k, (_, v))| (k, v)).collect()
+}
+
+async fn collect_webview_youtube_cookies_async(
+    app: &AppHandle,
+    win: &tauri::WebviewWindow,
+) -> HashMap<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let win_clone = win.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if app
+            .run_on_main_thread(move || {
+                let cookies = win_clone.cookies().unwrap_or_default();
+                let tuples: Vec<(String, String, String)> = cookies
+                    .into_iter()
+                    .map(|c| {
+                        (
+                            c.domain().unwrap_or("").to_string(),
+                            c.name().to_string(),
+                            c.value().to_string(),
+                        )
+                    })
+                    .collect();
+                let _ = tx.send(tuples);
+            })
+            .is_ok()
+        {
+            if let Ok(tuples) = rx.await {
+                return extract_prioritized_youtube_cookies(tuples);
+            }
+        }
+        return HashMap::new();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        let mut tuples: Vec<(String, String, String)> = Vec::new();
+        if let Ok(all) = win.cookies() {
+            for c in all {
+                tuples.push((
+                    c.domain().unwrap_or("").to_string(),
+                    c.name().to_string(),
+                    c.value().to_string(),
+                ));
+            }
+        }
+        if tuples.is_empty() {
+            for (raw_url, fallback_domain) in [
+                ("https://accounts.google.com/", ".google.com"),
+                ("https://www.youtube.com/", ".youtube.com"),
+                ("https://music.youtube.com/", "music.youtube.com"),
+            ] {
+                if let Ok(parsed) = url::Url::parse(raw_url) {
+                    if let Ok(cookies) = win.cookies_for_url(parsed) {
+                        for c in cookies {
+                            tuples.push((
+                                c.domain().unwrap_or(fallback_domain).to_string(),
+                                c.name().to_string(),
+                                c.value().to_string(),
+                            ));
+                        }
+                    }
                 }
             }
         }
+        extract_prioritized_youtube_cookies(tuples)
     }
-    if let Ok(all) = win.cookies() {
-        for c in all {
-            let domain = c.domain().unwrap_or("");
-            if is_youtube_or_google_domain(domain) {
-                map.entry(c.name().to_string())
-                    .or_insert_with(|| c.value().to_string());
-            }
-        }
-    }
-    map
 }
 
 async fn activate_youtube_session_from_map(
@@ -224,23 +298,50 @@ async fn get_youtube_auth_status(
     Ok(state.innertube.get_youtube_auth_status().await)
 }
 
+#[cfg(target_os = "macos")]
+const YT_LOGIN_USER_AGENT: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15";
+#[cfg(target_os = "windows")]
+const YT_LOGIN_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
+#[cfg(all(unix, not(target_os = "macos")))]
+const YT_LOGIN_USER_AGENT: &str =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+fn is_allowed_login_url(url: &url::Url) -> bool {
+    let scheme = url.scheme();
+    if scheme != "https" && scheme != "http" {
+        return false;
+    }
+    if url.host_str() == Some("www.google.com") && url.path().starts_with("/chrome") {
+        return false;
+    }
+    true
+}
+
 #[tauri::command]
 async fn open_youtube_login(
     app: AppHandle,
     state: tauri::State<'_, DesktopState>,
 ) -> Result<YouTubeAuthStatusDto, String> {
     if let Some(existing) = app.get_webview_window("yt-login") {
+        let map = collect_webview_youtube_cookies_async(&app, &existing).await;
+        if let Ok(dto) = activate_youtube_session_from_map(&app, state.inner(), map).await {
+            let _ = existing.close();
+            return Ok(dto);
+        }
         let _ = existing.show();
         let _ = existing.set_focus();
         return Ok(state.innertube.get_youtube_auth_status().await);
     }
 
     let login_url = url::Url::parse(
-        "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26next%3Dhttps%253A%252F%252Fmusic.youtube.com%252F",
+        "https://accounts.google.com/ServiceLogin?service=youtube&hl=en&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop%26next%3Dhttps%253A%252F%252Fmusic.youtube.com%252F",
     )
     .map_err(|e| format!("Invalid login URL: {e}"))?;
 
     let app_handle = app.clone();
+    let app_for_popup = app.clone();
     let finishing = Arc::new(AtomicBool::new(false));
     let data_dir = state.cfg.youtube_webview_dir();
 
@@ -252,13 +353,25 @@ async fn open_youtube_login(
     .title("Sign in to YouTube Music — MyMuse")
     .inner_size(500.0, 720.0)
     .center()
+    .user_agent(YT_LOGIN_USER_AGENT)
     .data_directory(data_dir)
+    .on_navigation(|url| is_allowed_login_url(url))
+    .on_new_window(move |url, _features| {
+        if is_allowed_login_url(&url) {
+            if let Some(w) = app_for_popup.get_webview_window("yt-login") {
+                let _ = w.navigate(url);
+            }
+        }
+        tauri::webview::NewWindowResponse::Deny
+    })
     .on_page_load(move |webview_win, payload| {
         if payload.event() != tauri::webview::PageLoadEvent::Finished {
             return;
         }
         let host = payload.url().host_str().unwrap_or("").to_ascii_lowercase();
-        let on_youtube_music = host == "music.youtube.com" || host == "www.youtube.com";
+        let path = payload.url().path();
+        let on_youtube_music = host == "music.youtube.com"
+            || (host == "www.youtube.com" && !path.starts_with("/signin"));
         if !on_youtube_music {
             return;
         }
@@ -269,17 +382,29 @@ async fn open_youtube_login(
         let win_clone = webview_win.clone();
         let finishing_clone = finishing.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
-            let map = collect_webview_youtube_cookies(&win_clone);
-            let desktop = app_clone.state::<DesktopState>();
-            match activate_youtube_session_from_map(&app_clone, desktop.inner(), map).await {
-                Ok(_) => {
-                    let _ = win_clone.close();
-                }
-                Err(_) => {
-                    finishing_clone.store(false, Ordering::SeqCst);
+            let mut last_verify_err: Option<String> = None;
+            for delay_ms in [200u64, 450u64, 900u64, 1500u64] {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                let map = collect_webview_youtube_cookies_async(&app_clone, &win_clone).await;
+                let has_raw_cookies = build_session_from_cookies(map.clone()).is_ok();
+                let desktop = app_clone.state::<DesktopState>();
+                match activate_youtube_session_from_map(&app_clone, desktop.inner(), map).await {
+                    Ok(_) => {
+                        let _ = win_clone.close();
+                        return;
+                    }
+                    Err(err) => {
+                        if has_raw_cookies {
+                            last_verify_err = Some(err);
+                        }
+                    }
                 }
             }
+            if let Some(err) = last_verify_err {
+                eprintln!("[youtube_auth] webview verification error: {err}");
+                let _ = app_clone.emit("youtube-auth-error", &err);
+            }
+            finishing_clone.store(false, Ordering::SeqCst);
         });
     })
     .build()
@@ -297,7 +422,7 @@ async fn complete_youtube_login(
     let win = app
         .get_webview_window("yt-login")
         .ok_or_else(|| "Sign-in window is not open. Please click Sign in first.".to_string())?;
-    let map = collect_webview_youtube_cookies(&win);
+    let map = collect_webview_youtube_cookies_async(&app, &win).await;
     let dto = activate_youtube_session_from_map(&app, state.inner(), map).await?;
     let _ = win.close();
     Ok(dto)
@@ -564,4 +689,24 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running MyMuse desktop application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prioritized_cookies_prefer_youtube_over_google() {
+        let cookies = vec![
+            (".youtube.com".to_string(), "SAPISID".to_string(), "yt_sap".to_string()),
+            (".google.com".to_string(), "SAPISID".to_string(), "goog_sap".to_string()),
+            (".google.com".to_string(), "SID".to_string(), "goog_sid".to_string()),
+            ("music.youtube.com".to_string(), "SID".to_string(), "music_sid".to_string()),
+            (".google.com".to_string(), "CONSENT".to_string(), "YES+1".to_string()),
+        ];
+        let map = extract_prioritized_youtube_cookies(cookies);
+        assert_eq!(map.get("SAPISID").map(String::as_str), Some("yt_sap"));
+        assert_eq!(map.get("SID").map(String::as_str), Some("music_sid"));
+        assert_eq!(map.get("CONSENT").map(String::as_str), Some("YES+1"));
+    }
 }

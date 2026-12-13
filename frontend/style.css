@@ -619,6 +619,7 @@ body.zen-open .workspace {
 }
 
 .main-stage {
+  position: relative;
   flex: 1;
   min-width: 0;
   overflow-y: auto;
@@ -819,6 +820,8 @@ body.zen-open .workspace {
 /* Home Shelves */
 .home-shelf {
   margin-top: 26px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 235px;
 }
 
 .shelf-header {
@@ -860,13 +863,19 @@ body.zen-open .workspace {
 }
 
 .card-grid-smart {
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 14px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 2px 2px 10px;
 }
 
-@media (max-width: 960px) {
-  .card-grid-smart {
-    grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
-  }
+.card-grid-smart > .mini-card {
+  flex: 0 0 156px;
+  width: 156px;
 }
 
 .mini-card {
@@ -881,6 +890,7 @@ body.zen-open .workspace {
   transition: background var(--transition-fast), border-color var(--transition-fast);
   text-align: left;
   min-width: 0;
+  contain: content;
 }
 
 .mini-card:hover {
@@ -1107,10 +1117,26 @@ body.zen-open .workspace {
   background: color-mix(in srgb, var(--accent-secondary) 10%, transparent);
 }
 
-/* Compact Recent Track List (Reference Image "Recently played" Style) */
+/* Compact Recent Track List */
 .compact-track-list {
   display: flex;
   flex-direction: column;
+}
+
+.compact-track-list.is-horizontal-columns {
+  display: grid;
+  grid-auto-flow: column;
+  grid-template-rows: repeat(3, minmax(0, auto));
+  grid-auto-columns: minmax(290px, 340px);
+  gap: 4px 16px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 2px 2px 10px;
+}
+
+.compact-track-list.is-horizontal-columns .compact-row {
+  grid-template-columns: 42px minmax(0, 1.3fr) minmax(0, 0.9fr) 42px 30px;
+  gap: 9px;
 }
 
 .compact-row {
@@ -1422,6 +1448,8 @@ body.zen-open .workspace {
   transition: background var(--transition-fast);
   cursor: pointer;
   contain: layout style;
+  content-visibility: auto;
+  contain-intrinsic-size: 60px;
 }
 
 .track-row:hover {
@@ -3708,4 +3736,63 @@ body.zen-open .workspace {
   width: 100%;
   height: 100%;
   object-fit: cover;
+}
+
+.view-section.is-reloading {
+  filter: blur(7px) saturate(0.92);
+  opacity: 0.56;
+  pointer-events: none;
+  user-select: none;
+  transition: filter 160ms ease, opacity 160ms ease;
+}
+
+.home-reload-overlay {
+  position: sticky;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 0;
+  z-index: 20;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  pointer-events: all;
+}
+
+.home-reload-pill {
+  margin-top: min(24vh, 180px);
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 18px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--bg-elevated) 88%, transparent);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  color: var(--text-primary);
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+
+.home-reload-pill .spinner {
+  width: 16px;
+  height: 16px;
+  border-width: 2px;
+}
+
+.shelf-vertical-loader {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0 4px;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+
+.shelf-vertical-loader .spinner {
+  width: 16px;
+  height: 16px;
+  border-width: 2px;
 }

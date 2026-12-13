@@ -537,6 +537,7 @@ pub struct InnertubeClient {
     android_health: ClientHealth,
     warmed_up: AtomicBool,
     warmup_attempted: AtomicBool,
+    last_home_sync_ms: AtomicU64,
     warmup_lock: Mutex<()>,
     inflight_search: StdMutex<HashMap<String, broadcast::Sender<Result<SearchResult, String>>>>,
     inflight_upnext: InflightTrackMap,
@@ -596,6 +597,7 @@ impl InnertubeClient {
             android_health: ClientHealth::default(),
             warmed_up: AtomicBool::new(false),
             warmup_attempted: AtomicBool::new(false),
+            last_home_sync_ms: AtomicU64::new(0),
             warmup_lock: Mutex::new(()),
             inflight_search: StdMutex::new(HashMap::new()),
             inflight_upnext: StdMutex::new(HashMap::new()),
@@ -750,17 +752,45 @@ impl InnertubeClient {
         &self,
         session: &mut YouTubeAuthSession,
     ) -> Result<(), String> {
-        let res = self
-            .post_innertube_raw_with_auth(true, "/account/account_menu", json!({}), Some(session))
-            .await?;
-        let json: Value = res
-            .json()
-            .await
-            .map_err(|e| format!("Invalid account menu JSON: {e}"))?;
+        let mut hdr_opt = None;
+        let mut last_err: Option<String> = None;
+        for use_ytmusic in [true, false] {
+            match self
+                .post_innertube_raw_with_auth(
+                    use_ytmusic,
+                    "/account/account_menu",
+                    json!({}),
+                    Some(session),
+                )
+                .await
+            {
+                Ok(res) => match res.json::<Value>().await {
+                    Ok(json) => {
+                        if let Some(hdr) =
+                            find_first_key(&json, "activeAccountHeaderRenderer").cloned()
+                        {
+                            hdr_opt = Some(hdr);
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        last_err = Some(format!("Invalid account menu JSON: {e}"));
+                    }
+                },
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
 
-        let hdr = find_first_key(&json, "activeAccountHeaderRenderer").ok_or_else(|| {
-            "YouTube account session is not signed in or has expired.".to_string()
-        })?;
+        let hdr = match hdr_opt {
+            Some(h) => h,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    "YouTube account session is not signed in or has expired.".to_string()
+                }));
+            }
+        };
 
         let name = extract_text(hdr.get("accountName"));
         let handle = {
@@ -835,22 +865,28 @@ impl InnertubeClient {
             )
         };
 
+        let has_auth = auth_opt
+            .map(|auth| !auth.cookie_header.is_empty() && !auth.sapisid.is_empty())
+            .unwrap_or(false);
         let url = format!("{base_url}{endpoint}?prettyPrint=false&alt=json");
+        let mut client_ctx = serde_json::Map::new();
+        client_ctx.insert("hl".to_string(), json!("en"));
+        client_ctx.insert("gl".to_string(), json!("US"));
+        if !has_auth && !sess.visitor_data.is_empty() {
+            client_ctx.insert("visitorData".to_string(), json!(sess.visitor_data));
+        }
+        client_ctx.insert("clientName".to_string(), json!(client_name));
+        client_ctx.insert("clientVersion".to_string(), json!(client_version));
+        client_ctx.insert("platform".to_string(), json!("DESKTOP"));
+        client_ctx.insert("osName".to_string(), json!("Macintosh"));
+        client_ctx.insert("osVersion".to_string(), json!("10_15_7"));
+        client_ctx.insert("browserName".to_string(), json!("Chrome"));
+        client_ctx.insert("browserVersion".to_string(), json!("131.0.0.0"));
+        client_ctx.insert("userAgent".to_string(), json!(DESKTOP_USER_AGENT));
+        client_ctx.insert("originalUrl".to_string(), json!(origin));
+
         let context = json!({
-            "client": {
-                "hl": "en",
-                "gl": "US",
-                "visitorData": sess.visitor_data,
-                "clientName": client_name,
-                "clientVersion": client_version,
-                "platform": "DESKTOP",
-                "osName": "Macintosh",
-                "osVersion": "10_15_7",
-                "browserName": "Chrome",
-                "browserVersion": "131.0.0.0",
-                "userAgent": DESKTOP_USER_AGENT,
-                "originalUrl": origin,
-            },
+            "client": Value::Object(client_ctx),
             "user": {
                 "enableSafetyMode": false,
                 "lockedSafetyMode": false
@@ -874,12 +910,15 @@ impl InnertubeClient {
             .header("Origin", origin)
             .header("Referer", format!("{origin}/"))
             .header("X-Origin", origin)
-            .header("X-Goog-Visitor-Id", &sess.visitor_data)
             .header("X-Youtube-Client-Name", client_id)
             .header("X-Youtube-Client-Version", &client_version);
 
+        if !has_auth && !sess.visitor_data.is_empty() {
+            req = req.header("X-Goog-Visitor-Id", &sess.visitor_data);
+        }
+
         if let Some(auth) = auth_opt {
-            if !auth.cookie_header.is_empty() && !auth.sapisid.is_empty() {
+            if has_auth {
                 let sapisidhash = build_sapisidhash_header(auth, origin, now_secs());
                 req = req
                     .header("Cookie", &auth.cookie_header)
@@ -2116,6 +2155,7 @@ impl InnertubeClient {
         };
         if !result.sections.is_empty() {
             self.home_feed_cache.set("home".to_string(), result.clone());
+            self.last_home_sync_ms.store(now_ms(), Ordering::Release);
         }
         Ok(result)
     }
@@ -3379,7 +3419,7 @@ impl InnertubeClient {
 
         let take_n = session.remaining.len().min(8);
         let batch_cands: Vec<ArtistCandidate> = session.remaining.drain(..take_n).collect();
-        let resolved = self.resolve_artist_candidates(batch_cands).await;
+        let resolved = self.resolve_artist_candidates(batch_cands, false).await;
 
         let mut artists = Vec::new();
         for card in resolved {
@@ -3405,7 +3445,11 @@ impl InnertubeClient {
         })
     }
 
-    async fn resolve_artist_candidates(&self, candidates: Vec<ArtistCandidate>) -> Vec<ArtistCard> {
+    async fn resolve_artist_candidates(
+        &self,
+        candidates: Vec<ArtistCandidate>,
+        fast: bool,
+    ) -> Vec<ArtistCard> {
         futures::future::join_all(candidates.into_iter().map(|cand| async move {
             if !cand.id.is_empty() && !cand.subscribers.is_empty() && !cand.thumb.is_empty() {
                 return ArtistCard {
@@ -3414,6 +3458,26 @@ impl InnertubeClient {
                     thumbnail: cand.thumb,
                     subscribers: cand.subscribers,
                 };
+            }
+            if fast {
+                let clean_id = cand.id.trim();
+                let clean_name = cand.name.trim();
+                let cache_key = if is_valid_artist_id(clean_id) {
+                    clean_id.to_string()
+                } else {
+                    format!("n:{}", clean_name.to_lowercase())
+                };
+                if let Some(cached) = self.artist_summary_cache.get(&cache_key) {
+                    return cached;
+                }
+                if is_valid_artist_id(clean_id) && !cand.thumb.is_empty() {
+                    return ArtistCard {
+                        id: cand.id,
+                        name: cand.name,
+                        thumbnail: cand.thumb,
+                        subscribers: cand.subscribers,
+                    };
+                }
             }
             self.get_artist_summary_fast(&cand.id, &cand.name, &cand.thumb)
                 .await
@@ -3518,6 +3582,7 @@ impl InnertubeClient {
         seed_results: &[(Vec<Track>, Vec<Track>)],
         charts: &ChartsSnapshot,
         todays_hits: &[Track],
+        fast: bool,
     ) -> (Vec<ArtistCard>, Option<String>, bool) {
         let mut followed_ids: HashSet<String> = HashSet::new();
         let mut followed_names: HashSet<String> = HashSet::new();
@@ -3650,7 +3715,7 @@ impl InnertubeClient {
 
         let split_at = ranked.len().min(8);
         let remaining: Vec<ArtistCandidate> = ranked.split_off(split_at);
-        let resolved = self.resolve_artist_candidates(ranked).await;
+        let resolved = self.resolve_artist_candidates(ranked, fast).await;
 
         let mut deduped = Vec::new();
         let mut seen = HashSet::new();
@@ -3690,6 +3755,7 @@ impl InnertubeClient {
         skipped_ids: &[String],
         recent_shown_ids: &[String],
         refresh: bool,
+        fast: bool,
         limit: usize,
     ) -> RecommendationsResult {
         let skipped_set: HashSet<&str> = skipped_ids.iter().map(|s| s.as_str()).collect();
@@ -3862,7 +3928,9 @@ impl InnertubeClient {
             vec![("pop".to_string(), "Today's Biggest Hits".to_string())]
         };
 
-        let home_fut = self.get_home_sections_page("", refresh);
+        let recent_home_sync = now_ms().saturating_sub(self.last_home_sync_ms.load(Ordering::Acquire)) < 12_000;
+        let refresh_home = refresh && !recent_home_sync;
+        let home_fut = self.get_home_sections_page("", refresh_home);
         let charts_fut = self.get_charts_snapshot(refresh);
         let topic_fut = async {
             if top_topic_id.is_empty() {
@@ -3915,57 +3983,94 @@ impl InnertubeClient {
             first_topic.has_more = page.has_more;
         }
 
-        // Sample up to 2 playlists from personalized YouTube home mixes + 1 two-hop pivot track
-        let (sampled_home_pl_ids, pivot_seed_id): (Vec<String>, Option<String>) = {
-            let mut rng = rand::thread_rng();
-            let mut all_pl_ids: Vec<String> = home_sections
-                .iter()
-                .flat_map(|sec| sec.playlists.iter().map(|pl| pl.id.clone()))
-                .collect();
-            all_pl_ids.shuffle(&mut rng);
-            let picked_pls: Vec<String> = all_pl_ids.into_iter().take(2).collect();
-
-            let mut pivot_pool: Vec<String> = seed_results
-                .iter()
-                .flat_map(|(up, rel)| up.iter().chain(rel.iter()))
-                .filter(|t| {
-                    !skipped_set.contains(t.id.as_str())
-                        && !seeds.iter().any(|s| s == &t.id)
-                        && !recent_shown_set.contains(t.id.as_str())
-                        && is_clean_music_track(t, false)
-                })
-                .take(18)
-                .map(|t| t.id.clone())
-                .collect();
-            pivot_pool.shuffle(&mut rng);
-            (picked_pls, pivot_pool.into_iter().next())
-        };
-
-        let sampled_pls_fut = futures::future::join_all(sampled_home_pl_ids.iter().map(|pid| async move {
-            tokio::time::timeout(Duration::from_millis(1600), self.get_playlist_tracks(pid, 12))
-                .await
-                .unwrap_or_default()
-        }));
-        let pivot_fut = async {
-            if let Some(ref pid) = pivot_seed_id {
-                tokio::time::timeout(
-                    Duration::from_millis(1600),
-                    self.get_up_next_queue(pid, &[], skipped_ids, 10),
-                )
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .unwrap_or_default()
-            } else {
-                vec![]
+        let round1_candidate_count: usize = {
+            let mut ids = HashSet::new();
+            for (up, rel) in &seed_results {
+                for t in up.iter().chain(rel.iter()) {
+                    if !skipped_set.contains(t.id.as_str()) {
+                        ids.insert(t.id.as_str());
+                    }
+                }
             }
+            for sec in &home_sections {
+                for t in &sec.tracks {
+                    if !skipped_set.contains(t.id.as_str()) {
+                        ids.insert(t.id.as_str());
+                    }
+                }
+            }
+            if let Some(ref res) = followed_search_res {
+                for t in res.tracks.iter().take(12) {
+                    if !skipped_set.contains(t.id.as_str()) {
+                        ids.insert(t.id.as_str());
+                    }
+                }
+            }
+            ids.len()
         };
-        let (sampled_pl_tracks, pivot_tracks) = tokio::join!(sampled_pls_fut, pivot_fut);
+        let skip_round2 = fast && round1_candidate_count >= limit + 4;
+
+        let (sampled_pl_tracks, pivot_tracks) = if skip_round2 {
+            (Vec::new(), Vec::new())
+        } else {
+            // Sample up to 2 playlists from personalized YouTube home mixes + 1 two-hop pivot track
+            let (sampled_home_pl_ids, pivot_seed_id): (Vec<String>, Option<String>) = {
+                let mut rng = rand::thread_rng();
+                let mut all_pl_ids: Vec<String> = home_sections
+                    .iter()
+                    .flat_map(|sec| sec.playlists.iter().map(|pl| pl.id.clone()))
+                    .collect();
+                all_pl_ids.shuffle(&mut rng);
+                let picked_pls: Vec<String> = all_pl_ids.into_iter().take(2).collect();
+
+                let mut pivot_pool: Vec<String> = seed_results
+                    .iter()
+                    .flat_map(|(up, rel)| up.iter().chain(rel.iter()))
+                    .filter(|t| {
+                        !skipped_set.contains(t.id.as_str())
+                            && !seeds.iter().any(|s| s == &t.id)
+                            && !recent_shown_set.contains(t.id.as_str())
+                            && is_clean_music_track(t, false)
+                    })
+                    .take(18)
+                    .map(|t| t.id.clone())
+                    .collect();
+                pivot_pool.shuffle(&mut rng);
+                (picked_pls, pivot_pool.into_iter().next())
+            };
+
+            let sampled_pls_fut =
+                futures::future::join_all(sampled_home_pl_ids.iter().map(|pid| async move {
+                    tokio::time::timeout(Duration::from_millis(1600), self.get_playlist_tracks(pid, 12))
+                        .await
+                        .unwrap_or_default()
+                }));
+            let pivot_fut = async {
+                if let Some(ref pid) = pivot_seed_id {
+                    tokio::time::timeout(
+                        Duration::from_millis(1600),
+                        self.get_up_next_queue(pid, &[], skipped_ids, 10),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or_default()
+                } else {
+                    vec![]
+                }
+            };
+            tokio::join!(sampled_pls_fut, pivot_fut)
+        };
 
         // Build personalized Today's Hits matching user's music taste (clean songs, no mashup/mix spam)
         let mut hit_candidates: HashMap<String, (Track, f64)> = HashMap::new();
         let mut hits_search_cursors: VecDeque<String> = VecDeque::new();
-        let mut push_hit_cand = |track: Track, base_weight: f64| {
+        fn push_hit_cand(
+            hit_candidates: &mut HashMap<String, (Track, f64)>,
+            skipped_set: &HashSet<&str>,
+            track: Track,
+            base_weight: f64,
+        ) {
             if skipped_set.contains(track.id.as_str()) || !is_clean_music_track(&track, false) {
                 return;
             }
@@ -3973,7 +4078,7 @@ impl InnertubeClient {
                 .entry(track.id.clone())
                 .and_modify(|e| e.1 += base_weight)
                 .or_insert((track, base_weight));
-        };
+        }
 
         for (q_idx, (tid, q_label, res_opt)) in hit_search_results.into_iter().enumerate() {
             let base = if q_idx == 0 { 6.5 } else { 4.8 };
@@ -3984,7 +4089,12 @@ impl InnertubeClient {
                 for (pos, t) in res.tracks.into_iter().enumerate() {
                     let topic_bonus = score_track_for_topic(&t, &tid, &q_label).max(0.0) * 0.4;
                     let rank_decay = (2.0 - (pos as f64) * 0.12).max(0.2);
-                    push_hit_cand(t, base + rank_decay + topic_bonus);
+                    push_hit_cand(
+                        &mut hit_candidates,
+                        &skipped_set,
+                        t,
+                        base + rank_decay + topic_bonus,
+                    );
                 }
             }
         }
@@ -3999,14 +4109,21 @@ impl InnertubeClient {
             })
             .map(|pl| pl.id.clone());
 
-        if let Some(pl_id) = hits_pl_id {
-            if let Ok(pl_tracks) =
-                tokio::time::timeout(Duration::from_millis(1600), self.get_playlist_tracks(&pl_id, 15))
-                    .await
-            {
-                let pl_weight = if has_taste { 2.5 } else { 5.0 };
-                for (pos, t) in pl_tracks.into_iter().enumerate() {
-                    push_hit_cand(t, pl_weight + (1.5 - (pos as f64) * 0.08).max(0.2));
+        if !fast || hit_candidates.len() < 14 {
+            if let Some(pl_id) = hits_pl_id {
+                if let Ok(pl_tracks) =
+                    tokio::time::timeout(Duration::from_millis(1600), self.get_playlist_tracks(&pl_id, 15))
+                        .await
+                {
+                    let pl_weight = if has_taste { 2.5 } else { 5.0 };
+                    for (pos, t) in pl_tracks.into_iter().enumerate() {
+                        push_hit_cand(
+                            &mut hit_candidates,
+                            &skipped_set,
+                            t,
+                            pl_weight + (1.5 - (pos as f64) * 0.08).max(0.2),
+                        );
+                    }
                 }
             }
         }
@@ -4029,7 +4146,12 @@ impl InnertubeClient {
                     chart_weight -= 3.5;
                 }
             }
-            push_hit_cand(t.clone(), chart_weight + (1.4 - (pos as f64) * 0.08).max(0.0));
+            push_hit_cand(
+                &mut hit_candidates,
+                &skipped_set,
+                t.clone(),
+                chart_weight + (1.4 - (pos as f64) * 0.08).max(0.0),
+            );
         }
 
         let ranked_hits: Vec<(Track, f64)> = {
@@ -4105,6 +4227,7 @@ impl InnertubeClient {
                 &seed_results,
                 &charts,
                 &todays_hits,
+                fast,
             )
             .await;
 

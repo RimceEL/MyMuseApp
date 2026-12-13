@@ -162,6 +162,13 @@
       </aside>
 
       <main class="main-stage" id="main-stage">
+        <div id="home-reload-overlay" class="home-reload-overlay hidden" aria-hidden="true">
+          <div class="home-reload-pill">
+            <div class="spinner"></div>
+            <span data-i18n="refreshingHomeText">Refreshing Home...</span>
+          </div>
+        </div>
+
         <!-- View 1: Home -->
         <section id="home-view" class="view-section active">
           <div class="hero-card">
@@ -197,10 +204,6 @@
               </div>
             </div>
             <div id="home-smart-grid" class="card-grid card-grid-smart"></div>
-            <div id="home-smart-more-wrap" class="shelf-lazy-footer hidden">
-              <button id="home-smart-more-btn" class="btn-secondary btn-compact" type="button" data-i18n="loadMore">Load more</button>
-              <div id="home-smart-sentinel" class="scroll-sentinel" aria-hidden="true"></div>
-            </div>
           </div>
 
           <div id="home-topics-section" class="home-shelf hidden">
@@ -219,33 +222,20 @@
             <div id="home-artists-grid" class="artist-shelf-row"></div>
           </div>
 
-          <div id="home-dynamic-sections" class="home-dynamic-sections"></div>
-          <div id="home-dynamic-sentinel-wrap" class="shelf-lazy-footer hidden">
-            <button id="home-dynamic-more-btn" class="btn-secondary btn-compact" type="button" data-i18n="loadMore">Load more</button>
-            <div id="home-dynamic-sentinel" class="scroll-sentinel" aria-hidden="true"></div>
-          </div>
-
-          <div id="home-recent-section" class="home-shelf hidden">
-            <div class="shelf-header">
-              <h2 data-i18n="recentShelfTitle">Recently Played</h2>
-              <button id="clear-history-quick" class="text-link" type="button" data-i18n="clearHistory">Clear</button>
-            </div>
-            <div id="home-recent-grid" class="compact-track-list"></div>
-            <div id="home-recent-more-wrap" class="shelf-lazy-footer hidden">
-              <button id="home-recent-more-btn" class="btn-secondary btn-compact" type="button" data-i18n="loadMore">Load more</button>
-              <div id="home-recent-sentinel" class="scroll-sentinel" aria-hidden="true"></div>
-            </div>
-          </div>
-
           <div id="home-favorites-section" class="home-shelf hidden">
             <div class="shelf-header">
               <h2 data-i18n="favoritesShelfTitle">Favorites</h2>
               <button id="play-favorites-btn" class="text-link" type="button" data-i18n="playAll">Play All</button>
             </div>
-            <div id="home-favorites-grid" class="card-grid"></div>
-            <div id="home-favorites-more-wrap" class="shelf-lazy-footer hidden">
-              <button id="home-favorites-more-btn" class="btn-secondary btn-compact" type="button" data-i18n="loadMore">Load more</button>
-              <div id="home-favorites-sentinel" class="scroll-sentinel" aria-hidden="true"></div>
+            <div id="home-favorites-grid" class="card-shelf-row"></div>
+          </div>
+
+          <div id="home-dynamic-sections" class="home-dynamic-sections"></div>
+          <div id="home-dynamic-sentinel-wrap" class="shelf-lazy-footer shelf-lazy-footer-auto hidden">
+            <div id="home-dynamic-sentinel" class="scroll-sentinel" aria-hidden="true"></div>
+            <div id="home-dynamic-loader" class="shelf-vertical-loader hidden" aria-hidden="true">
+              <div class="spinner"></div>
+              <span data-i18n="loadingMore">loading...</span>
             </div>
           </div>
         </section>

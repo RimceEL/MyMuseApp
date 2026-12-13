@@ -57,6 +57,7 @@ const els = {
   navPersonalizeBtn: document.getElementById('nav-personalize-btn'),
 
   mainStage: document.getElementById('main-stage'),
+  homeReloadOverlay: document.getElementById('home-reload-overlay'),
   homeView: document.getElementById('home-view'),
   resultsView: document.getElementById('results-view'),
   zenView: document.getElementById('zen-view'),
@@ -74,9 +75,6 @@ const els = {
   homeSmartSection: document.getElementById('home-smart-section'),
   homeSmartGrid: document.getElementById('home-smart-grid'),
   playSmartBtn: document.getElementById('play-smart-btn'),
-  homeSmartMoreWrap: document.getElementById('home-smart-more-wrap'),
-  homeSmartMoreBtn: document.getElementById('home-smart-more-btn'),
-  homeSmartSentinel: document.getElementById('home-smart-sentinel'),
   homeTopicsSection: document.getElementById('home-topics-section'),
   homeTopicPills: document.getElementById('home-topic-pills'),
   homeTopicGrid: document.getElementById('home-topic-grid'),
@@ -85,19 +83,10 @@ const els = {
   homeArtistsGrid: document.getElementById('home-artists-grid'),
   homeDynamicSections: document.getElementById('home-dynamic-sections'),
   homeDynamicSentinelWrap: document.getElementById('home-dynamic-sentinel-wrap'),
-  homeDynamicMoreBtn: document.getElementById('home-dynamic-more-btn'),
   homeDynamicSentinel: document.getElementById('home-dynamic-sentinel'),
-  homeRecentSection: document.getElementById('home-recent-section'),
-  homeRecentGrid: document.getElementById('home-recent-grid'),
-  homeRecentMoreWrap: document.getElementById('home-recent-more-wrap'),
-  homeRecentMoreBtn: document.getElementById('home-recent-more-btn'),
-  homeRecentSentinel: document.getElementById('home-recent-sentinel'),
+  homeDynamicLoader: document.getElementById('home-dynamic-loader'),
   homeFavoritesSection: document.getElementById('home-favorites-section'),
   homeFavoritesGrid: document.getElementById('home-favorites-grid'),
-  homeFavoritesMoreWrap: document.getElementById('home-favorites-more-wrap'),
-  homeFavoritesMoreBtn: document.getElementById('home-favorites-more-btn'),
-  homeFavoritesSentinel: document.getElementById('home-favorites-sentinel'),
-  clearHistoryQuick: document.getElementById('clear-history-quick'),
   playFavoritesBtn: document.getElementById('play-favorites-btn'),
 
   artistBanner: document.getElementById('artist-banner'),
@@ -253,6 +242,7 @@ let topicShelves = [];
 let activeTopicId = '';
 const topicTracksCache = new Map(); // topicId -> { tracks, nextCursor, hasMore, loading }
 let topicAbortCtrl = null;
+let recsAbortCtrl = null;
 let artistsForYou = [];
 let currentArtistInfo = null;
 let currentAlbumInfo = null;
@@ -262,8 +252,7 @@ const hitsPager = { cursor: null, hasMore: false, loading: false, seenIds: new S
 const smartPager = { cursor: null, hasMore: false, loading: false, seenIds: new Set() };
 const homeSectionsPager = { cursor: null, hasMore: false, loading: false, seenTitles: new Set() };
 const topicsCatalogPager = { offset: 0, hasMore: true, loading: false };
-const recentHomePager = { visibleCount: 8 };
-const favoritesHomePager = { visibleCount: 8 };
+const favoritesHomePager = { visibleCount: 10 };
 const libraryVisibleLimit = { artists: 18, albums: 18, playlists: 18 };
 const artistsPager = { cursor: null, hasMore: false, loading: false, seenNames: new Set() };
 let isRefreshingAll = false;
@@ -1158,7 +1147,7 @@ function createTrackCardEl(track, currentId, showPlayCount = false) {
     ? `<span class="mini-card-plays"> • ${escapeHtml(t('replayPlaysCount', { count: track._playCount }))}</span>`
     : '';
   card.innerHTML = `
-    <img src="${escapeHtml(thumbSrc)}" alt="" loading="lazy">
+    <img src="${escapeHtml(thumbSrc)}" alt="" loading="lazy" decoding="async">
     <div class="mini-card-text">
       <p class="mini-card-title">${escapeHtml(track.title)}</p>
       <p class="mini-card-sub">${buildArtistLinksHtml(track)}${playMeta}</p>
@@ -1253,57 +1242,6 @@ function recordRecentShownTracks(tracks) {
   if (recentShownIds.length > 120) {
     recentShownIds.length = 120;
   }
-}
-
-function buildCompactRecentRow(track, currentId) {
-  const row = document.createElement('div');
-  row.className = `compact-row${currentId === track.id ? ' is-playing' : ''}`;
-  row.dataset.id = track.id;
-  const thumbSrc = resolveArtUrl(track.thumbnail || track.highResThumbnail);
-  row.innerHTML = `
-    <img src="${escapeHtml(thumbSrc)}" alt="" loading="lazy">
-    <p class="compact-row-title">${escapeHtml(track.title)}</p>
-    <p class="compact-row-artist">${buildArtistLinksHtml(track)}</p>
-    <span class="compact-row-dur">${escapeHtml(track.durationText || '')}</span>
-    <button class="icon-mini act-q" type="button" title="${escapeHtml(t('addQueueTooltip'))}">+</button>
-  `;
-  bindImageFallback(row.querySelector('img'));
-  attachArtistLinkHandlers(row);
-  row.querySelector('.act-q').addEventListener('click', (e) => {
-    e.stopPropagation();
-    appendToQueue(track);
-  });
-  row.addEventListener('click', (e) => {
-    if (e.target.closest('button') || e.target.closest('.artist-link')) return;
-    playTrack(track);
-  });
-  bindHoverResolve(row, track);
-  return row;
-}
-
-function renderRecentCompactShelf(container, sectionEl, tracks, limit = 8, { force = false } = {}) {
-  if (!tracks || tracks.length === 0) {
-    container.dataset.sig = '';
-    sectionEl.classList.add('hidden');
-    return;
-  }
-  const sliced = tracks.slice(0, limit);
-  const sig = sliced.map((tr) => tr.id).join('|');
-  const currentId = getCurrentTrack()?.id;
-  sectionEl.classList.remove('hidden');
-
-  if (!force && container.dataset.sig === sig && container.children.length === sliced.length) {
-    Array.from(container.children).forEach((row) => {
-      row.classList.toggle('is-playing', Boolean(currentId && row.dataset.id === currentId));
-    });
-    return;
-  }
-  container.dataset.sig = sig;
-  container.innerHTML = '';
-
-  sliced.forEach((track) => {
-    container.appendChild(buildCompactRecentRow(track, currentId));
-  });
 }
 
 function slugifyTopicId(label) {
@@ -1812,8 +1750,7 @@ async function loadMoreTopicsCatalog() {
 async function loadMoreSmartRecommendations() {
   if (smartPager.loading || !smartPager.hasMore || !smartPager.cursor) return;
   smartPager.loading = true;
-  els.homeSmartMoreBtn.disabled = true;
-  els.homeSmartMoreBtn.textContent = t('loadingMore');
+  setShelfEndLoading(els.homeSmartGrid, true);
   try {
     const data = await api.fetchMoreRecommendations({ cursor: smartPager.cursor, limit: 12 });
     const added = (data.tracks || []).filter((tr) => tr?.id && !smartPager.seenIds.has(tr.id));
@@ -1823,19 +1760,14 @@ async function loadMoreSmartRecommendations() {
     smartPager.cursor = data.nextCursor || null;
     smartPager.hasMore = Boolean(data.hasMore && data.nextCursor && added.length > 0);
     if (added.length > 0) {
-      const currentId = getCurrentTrack()?.id;
-      added.forEach((track) => {
-        els.homeSmartGrid.appendChild(createTrackCardEl(track, currentId, false));
-      });
+      appendCardsToShelf(els.homeSmartGrid, added);
       els.homeSmartGrid.dataset.sig = '';
     }
   } catch {
     smartPager.hasMore = false;
   } finally {
     smartPager.loading = false;
-    els.homeSmartMoreWrap.classList.toggle('hidden', !(smartPager.hasMore && smartPager.cursor));
-    els.homeSmartMoreBtn.disabled = false;
-    els.homeSmartMoreBtn.textContent = t('loadMore');
+    setShelfEndLoading(els.homeSmartGrid, false);
   }
 }
 
@@ -1847,7 +1779,7 @@ function createHomePlaylistCardEl(pl) {
   const thumbSrc = resolveArtUrl(pl.highResThumbnail || pl.thumbnail);
   card.innerHTML = `
     <div class="mix-card-cover-wrap">
-      <img src="${escapeHtml(thumbSrc)}" alt="" loading="lazy">
+      <img src="${escapeHtml(thumbSrc)}" alt="" loading="lazy" decoding="async">
     </div>
     <div class="mini-card-text">
       <p class="mini-card-title">${escapeHtml(pl.title || pl.name || 'Mix')}</p>
@@ -1882,7 +1814,7 @@ function createHomeAlbumCardEl(al) {
   const thumbSrc = resolveArtUrl(al.thumbnail);
   card.innerHTML = `
     <div class="mix-card-cover-wrap">
-      <img src="${escapeHtml(thumbSrc)}" alt="" loading="lazy">
+      <img src="${escapeHtml(thumbSrc)}" alt="" loading="lazy" decoding="async">
     </div>
     <div class="mini-card-text">
       <p class="mini-card-title">${escapeHtml(al.title || 'Album')}</p>
@@ -1953,13 +1885,13 @@ function renderDynamicHomeSections({ force = false } = {}) {
     }
   }
   els.homeDynamicSentinelWrap.classList.toggle('hidden', !(homeSectionsPager.hasMore && homeSectionsPager.cursor));
+  els.homeDynamicLoader.classList.toggle('hidden', !homeSectionsPager.loading);
 }
 
 async function loadMoreHomeSectionsShelf() {
   if (homeSectionsPager.loading || !homeSectionsPager.hasMore || !homeSectionsPager.cursor) return;
   homeSectionsPager.loading = true;
-  els.homeDynamicMoreBtn.disabled = true;
-  els.homeDynamicMoreBtn.textContent = t('loadingMore');
+  els.homeDynamicLoader.classList.remove('hidden');
   try {
     const data = await api.fetchMoreHomeSections({ cursor: homeSectionsPager.cursor });
     const added = (data.sections || []).filter((sec) => {
@@ -1979,23 +1911,9 @@ async function loadMoreHomeSectionsShelf() {
     homeSectionsPager.hasMore = false;
   } finally {
     homeSectionsPager.loading = false;
+    els.homeDynamicLoader.classList.add('hidden');
     els.homeDynamicSentinelWrap.classList.toggle('hidden', !(homeSectionsPager.hasMore && homeSectionsPager.cursor));
-    els.homeDynamicMoreBtn.disabled = false;
-    els.homeDynamicMoreBtn.textContent = t('loadMore');
   }
-}
-
-function loadMoreRecentShelf() {
-  if (recentHomePager.visibleCount >= store.history.length) return;
-  const nextBatch = store.history.slice(recentHomePager.visibleCount, recentHomePager.visibleCount + 10);
-  if (nextBatch.length === 0) return;
-  recentHomePager.visibleCount += nextBatch.length;
-  const currentId = getCurrentTrack()?.id;
-  nextBatch.forEach((tr) => {
-    els.homeRecentGrid.appendChild(buildCompactRecentRow(tr, currentId));
-  });
-  els.homeRecentGrid.dataset.sig = '';
-  els.homeRecentMoreWrap.classList.toggle('hidden', recentHomePager.visibleCount >= store.history.length);
 }
 
 function loadMoreFavoritesShelf() {
@@ -2005,7 +1923,6 @@ function loadMoreFavoritesShelf() {
   favoritesHomePager.visibleCount += nextBatch.length;
   appendCardsToShelf(els.homeFavoritesGrid, nextBatch);
   els.homeFavoritesGrid.dataset.sig = '';
-  els.homeFavoritesMoreWrap.classList.toggle('hidden', favoritesHomePager.visibleCount >= store.likes.length);
 }
 
 function syncYouTubeAccountUI() {
@@ -2072,11 +1989,11 @@ async function runYouTubeSync({ silent = false, refreshRecommendations = true } 
       homeSectionsPager.seenTitles = new Set(homeSections.map((s) => String(s?.title || '').trim().toLowerCase()));
     }
     syncYouTubeAccountUI();
-    renderLibrary();
-    renderHomeShelves({ force: true });
     if (refreshRecommendations) {
-      await loadSmartRecommendations({ showFeedback: false, refresh: true });
+      await loadSmartRecommendations({ showFeedback: false, refresh: true, skipRender: true });
     }
+    renderLibrary();
+    renderHomeShelves({ force: true, randomizeReplay: refreshRecommendations });
     if (!silent) {
       showToast(t('toastYtSynced', {
         likes: counts.likesCount,
@@ -2109,26 +2026,17 @@ function renderHomeShelves({ force = false, randomizeReplay = false } = {}) {
     force,
   });
   renderCardGridShelf(els.homeHitsGrid, els.homeHitsSection, todaysHits, todaysHits.length, { force });
-
   renderCardGridShelf(els.homeSmartGrid, els.homeSmartSection, smartRecommendations, smartRecommendations.length, { force });
-  els.homeSmartMoreWrap.classList.toggle('hidden', !(smartPager.hasMore && smartPager.cursor));
 
   renderTopicsShelf({ force });
   renderArtistsShelf({ force });
   renderDynamicHomeSections({ force });
 
-  if (force || recentHomePager.visibleCount < 8) {
-    recentHomePager.visibleCount = Math.min(8, store.history.length);
+  if (force || favoritesHomePager.visibleCount < 10) {
+    favoritesHomePager.visibleCount = Math.min(10, store.likes.length);
   }
-  renderRecentCompactShelf(els.homeRecentGrid, els.homeRecentSection, store.history, Math.max(8, recentHomePager.visibleCount), { force });
-  els.homeRecentMoreWrap.classList.toggle('hidden', recentHomePager.visibleCount >= store.history.length);
-
-  if (force || favoritesHomePager.visibleCount < 8) {
-    favoritesHomePager.visibleCount = Math.min(8, store.likes.length);
-  }
-  const visibleLikes = store.likes.slice(0, Math.max(8, favoritesHomePager.visibleCount));
+  const visibleLikes = store.likes.slice(0, Math.max(10, favoritesHomePager.visibleCount));
   renderCardGridShelf(els.homeFavoritesGrid, els.homeFavoritesSection, visibleLikes, visibleLikes.length, { force });
-  els.homeFavoritesMoreWrap.classList.toggle('hidden', favoritesHomePager.visibleCount >= store.likes.length);
 }
 
 function buildSeedHistoryForRecommendations() {
@@ -2153,7 +2061,7 @@ function buildSeedHistoryForRecommendations() {
   return combined;
 }
 
-async function loadSmartRecommendations({ showFeedback = false, refresh = false } = {}) {
+async function loadSmartRecommendations({ showFeedback = false, refresh = false, fast = false, skipRender = false } = {}) {
   if (refresh) {
     if (topicAbortCtrl) topicAbortCtrl.abort();
     topicTracksCache.clear();
@@ -2161,6 +2069,9 @@ async function loadSmartRecommendations({ showFeedback = false, refresh = false 
     topicsCatalogPager.hasMore = true;
     topicsCatalogPager.loading = false;
   }
+  if (recsAbortCtrl) recsAbortCtrl.abort();
+  const ctrl = new AbortController();
+  recsAbortCtrl = ctrl;
   try {
     const data = await api.fetchSmartRecommendations({
       history: buildSeedHistoryForRecommendations(),
@@ -2173,8 +2084,11 @@ async function loadSmartRecommendations({ showFeedback = false, refresh = false 
       recentShownIds,
       playStats: store.playStats,
       refresh,
+      fast,
       limit: 18,
+      signal: ctrl.signal,
     });
+    if (ctrl.signal.aborted) return;
     smartRecommendations = data.forYou || [];
     smartPager.cursor = data.forYouCursor || null;
     smartPager.hasMore = Boolean(data.forYouHasMore && data.forYouCursor);
@@ -2220,10 +2134,17 @@ async function loadSmartRecommendations({ showFeedback = false, refresh = false 
     if (!mergedTopics.some((tp) => tp.id === activeTopicId)) {
       activeTopicId = mergedTopics[0]?.id || '';
     }
-    renderHomeShelves({ force: true, randomizeReplay: refresh });
+    if (!skipRender) {
+      renderHomeShelves({ force: true, randomizeReplay: refresh });
+    }
     if (showFeedback) showToast(t('toastAllRefreshed'));
-  } catch {
+  } catch (err) {
+    if (err?.name === 'AbortError') return;
     // Keep existing recommendations quietly
+  } finally {
+    if (recsAbortCtrl === ctrl) {
+      recsAbortCtrl = null;
+    }
   }
 }
 
@@ -2233,7 +2154,7 @@ async function refreshAllCategories() {
   }
   setView('home');
   if (typeof els.mainStage.scrollTo === 'function') {
-    els.mainStage.scrollTo({ top: 0, behavior: 'smooth' });
+    els.mainStage.scrollTo({ top: 0, behavior: 'auto' });
   } else {
     els.mainStage.scrollTop = 0;
   }
@@ -2241,18 +2162,18 @@ async function refreshAllCategories() {
 
   isRefreshingAll = true;
   els.brandBtn.classList.add('is-refreshing');
-  recentHomePager.visibleCount = 8;
-  favoritesHomePager.visibleCount = 8;
+  els.homeView.classList.add('is-reloading');
+  els.homeReloadOverlay.classList.remove('hidden');
+  favoritesHomePager.visibleCount = 10;
   replayPager.visibleCount = 10;
 
   try {
-    if (store.ytAccount?.signedIn) {
-      await runYouTubeSync({ silent: true, refreshRecommendations: false });
-    }
-    await loadSmartRecommendations({ showFeedback: true, refresh: true });
+    await loadSmartRecommendations({ showFeedback: true, refresh: true, fast: true });
   } finally {
     isRefreshingAll = false;
     els.brandBtn.classList.remove('is-refreshing');
+    els.homeView.classList.remove('is-reloading');
+    els.homeReloadOverlay.classList.add('hidden');
   }
 }
 
@@ -4367,27 +4288,31 @@ function bindEvents() {
     if (list.length > 0) playTrackFromList(list, 0);
   });
   const bindHorizontalEndLoader = (container, onReachEnd) => {
+    let rafPending = false;
     container.addEventListener(
       'scroll',
       () => {
-        if (container.scrollWidth <= container.clientWidth + 8) return;
-        if (container.scrollLeft + container.clientWidth >= container.scrollWidth - 180) {
-          onReachEnd();
-        }
+        if (rafPending) return;
+        rafPending = true;
+        requestAnimationFrame(() => {
+          rafPending = false;
+          if (container.scrollWidth <= container.clientWidth + 8) return;
+          if (container.scrollLeft + container.clientWidth >= container.scrollWidth - 180) {
+            onReachEnd();
+          }
+        });
       },
       { passive: true }
     );
   };
   bindHorizontalEndLoader(els.homeReplayGrid, loadMoreReplayShelf);
   bindHorizontalEndLoader(els.homeHitsGrid, loadMoreHitsShelf);
+  bindHorizontalEndLoader(els.homeSmartGrid, loadMoreSmartRecommendations);
   bindHorizontalEndLoader(els.homeTopicGrid, loadMoreTopicTracks);
   bindHorizontalEndLoader(els.homeTopicPills, loadMoreTopicsCatalog);
   bindHorizontalEndLoader(els.homeArtistsGrid, loadMoreArtistsShelf);
+  bindHorizontalEndLoader(els.homeFavoritesGrid, loadMoreFavoritesShelf);
   els.playSmartBtn.addEventListener('click', () => playTrackFromList(smartRecommendations, 0));
-  els.homeSmartMoreBtn.addEventListener('click', loadMoreSmartRecommendations);
-  els.homeDynamicMoreBtn.addEventListener('click', loadMoreHomeSectionsShelf);
-  els.homeRecentMoreBtn.addEventListener('click', loadMoreRecentShelf);
-  els.homeFavoritesMoreBtn.addEventListener('click', loadMoreFavoritesShelf);
   const clearHistoryAll = () => {
     store.history = [];
     persistState(true);
@@ -4398,7 +4323,6 @@ function bindEvents() {
     }
     showToast(t('toastHistoryCleared'));
   };
-  els.clearHistoryQuick.addEventListener('click', clearHistoryAll);
   els.clearHistoryResultsBtn.addEventListener('click', clearHistoryAll);
   els.playFavoritesBtn.addEventListener('click', () => playTrackFromList(store.likes, 0));
 
@@ -4443,33 +4367,38 @@ function bindEvents() {
     );
     resultsObserver.observe(els.resultsSentinel);
 
-    const homeLazyObserver = new IntersectionObserver(
+    const homeDynamicObserver = new IntersectionObserver(
       (entries) => {
-        if (activeView !== 'home') return;
-        for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
-          if (entry.target === els.homeSmartSentinel) loadMoreSmartRecommendations();
-          else if (entry.target === els.homeDynamicSentinel) loadMoreHomeSectionsShelf();
-          else if (entry.target === els.homeRecentSentinel) loadMoreRecentShelf();
-          else if (entry.target === els.homeFavoritesSentinel) loadMoreFavoritesShelf();
+        if (
+          entries.some((entry) => entry.isIntersecting) &&
+          activeView === 'home' &&
+          !isRefreshingAll &&
+          homeSectionsPager.hasMore &&
+          !homeSectionsPager.loading
+        ) {
+          loadMoreHomeSectionsShelf();
         }
       },
-      { root: els.mainStage, rootMargin: '240px' }
+      { root: els.mainStage, rootMargin: '280px' }
     );
-    homeLazyObserver.observe(els.homeSmartSentinel);
-    homeLazyObserver.observe(els.homeDynamicSentinel);
-    homeLazyObserver.observe(els.homeRecentSentinel);
-    homeLazyObserver.observe(els.homeFavoritesSentinel);
+    homeDynamicObserver.observe(els.homeDynamicSentinel);
   }
 
   els.mainStage.addEventListener(
     'scroll',
     () => {
-      if (activeView !== 'results' || !resultsPager.hasMore || resultsPager.loading) return;
       const nearBottom =
         els.mainStage.scrollTop + els.mainStage.clientHeight >= els.mainStage.scrollHeight - 280;
-      if (nearBottom) {
+      if (!nearBottom) return;
+      if (activeView === 'results' && resultsPager.hasMore && !resultsPager.loading) {
         loadMoreResults();
+      } else if (
+        activeView === 'home' &&
+        !isRefreshingAll &&
+        homeSectionsPager.hasMore &&
+        !homeSectionsPager.loading
+      ) {
+        loadMoreHomeSectionsShelf();
       }
     },
     { passive: true }
@@ -4699,9 +4628,13 @@ function bindEvents() {
       return;
     }
     try {
-      els.ytCompleteLoginBtn.classList.remove('hidden');
-      await api.openYouTubeLoginNative();
-      showToast(t('toastYtLoginOpened'));
+      const status = await api.openYouTubeLoginNative();
+      if (status?.signedIn) {
+        els.ytCompleteLoginBtn.classList.add('hidden');
+      } else {
+        els.ytCompleteLoginBtn.classList.remove('hidden');
+        showToast(t('toastYtLoginOpened'));
+      }
     } catch (err) {
       showToast(t('toastYtSyncErr', { err: err?.message || String(err) }));
     }
@@ -4712,10 +4645,13 @@ function bindEvents() {
     els.ytCompleteLoginBtn.disabled = true;
     try {
       const dto = await api.completeYouTubeLoginNative();
-      setYouTubeAccountStatus(dto);
-      syncYouTubeAccountUI();
-      showToast(t('toastYtConnected', { name: dto?.accountName || t('ytConnectedFallback') }));
-      await runYouTubeSync({ silent: false, refreshRecommendations: true });
+      if (dto?.signedIn && !store.ytAccount?.signedIn) {
+        setYouTubeAccountStatus(dto);
+        syncYouTubeAccountUI();
+        if (!ytSyncRunning) {
+          await runYouTubeSync({ silent: false, refreshRecommendations: true });
+        }
+      }
     } catch (err) {
       showToast(t('toastYtSyncErr', { err: err?.message || String(err) }));
     } finally {
@@ -4734,10 +4670,13 @@ function bindEvents() {
     try {
       const dto = await api.importYouTubeCookiesNative(raw);
       els.ytCookieInput.value = '';
-      setYouTubeAccountStatus(dto);
-      syncYouTubeAccountUI();
-      showToast(t('toastYtConnected', { name: dto?.accountName || t('ytConnectedFallback') }));
-      await runYouTubeSync({ silent: false, refreshRecommendations: true });
+      if (dto?.signedIn && !store.ytAccount?.signedIn) {
+        setYouTubeAccountStatus(dto);
+        syncYouTubeAccountUI();
+        if (!ytSyncRunning) {
+          await runYouTubeSync({ silent: false, refreshRecommendations: true });
+        }
+      }
     } catch (err) {
       showToast(t('toastYtSyncErr', { err: err?.message || String(err) }));
     } finally {
@@ -5109,11 +5048,13 @@ async function init() {
   updateDynamicBackground('');
   applyPreferences();
   syncYouTubeAccountUI();
-  renderLibrary();
+  if (!store.ytAccount?.signedIn) {
+    renderLibrary();
+    renderHomeShelves();
+  }
   syncSearchFilterVisibility();
   syncDockVisibility();
   updateRepeatShuffleUI();
-  renderHomeShelves();
   renderQueue();
   bindEvents();
 
@@ -5121,11 +5062,18 @@ async function init() {
     api.listenTauri('youtube-auth-changed', (event) => {
       const dto = event?.payload;
       if (!dto) return;
+      const wasSignedIn = Boolean(store.ytAccount?.signedIn);
       setYouTubeAccountStatus(dto);
       syncYouTubeAccountUI();
-      if (dto.signedIn) {
+      if (dto.signedIn && (!wasSignedIn || !ytSyncRunning)) {
         showToast(t('toastYtConnected', { name: dto.accountName || t('ytConnectedFallback') }));
         runYouTubeSync({ silent: false, refreshRecommendations: true });
+      }
+    });
+    api.listenTauri('youtube-auth-error', (event) => {
+      const msg = event?.payload;
+      if (msg) {
+        showToast(t('toastYtSyncErr', { err: String(msg) }));
       }
     });
   }
@@ -5138,16 +5086,22 @@ async function init() {
     if (ytStatus?.signedIn) {
       setYouTubeAccountStatus(ytStatus);
       syncYouTubeAccountUI();
-      // Background sync + personalized recommendations refresh
-      runYouTubeSync({ silent: true, refreshRecommendations: true });
+      // Prioritize single-pass live YouTube account sync + recommendations instead of hydrating local JSON
+      const synced = await runYouTubeSync({ silent: true, refreshRecommendations: true });
+      if (!synced) {
+        renderLibrary();
+        await loadSmartRecommendations({ showFeedback: false, refresh: false });
+      }
     } else if (store.ytAccount?.signedIn) {
-      setYouTubeAccountStatus({ signedIn: false });
+      clearYouTubeSyncDataOnLogout();
       syncYouTubeAccountUI();
+      renderLibrary();
       loadSmartRecommendations({ showFeedback: false, refresh: false });
     } else {
       loadSmartRecommendations({ showFeedback: false, refresh: false });
     }
   } catch {
+    renderLibrary();
     loadSmartRecommendations({ showFeedback: false, refresh: false });
   }
 

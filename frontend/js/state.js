@@ -242,19 +242,34 @@ function loadPersisted() {
     if (!raw) return defaultState();
     const parsed = JSON.parse(raw);
     const base = defaultState();
+    const ytAccount = sanitizeYtAccount(parsed.ytAccount);
     const queue = Array.isArray(parsed.queue) ? parsed.queue.map(sanitizeTrack).filter(Boolean) : [];
     const rawIdx = typeof parsed.currentIndex === 'number' ? parsed.currentIndex : -1;
     const currentIndex = queue.length === 0 ? -1 : Math.max(-1, Math.min(rawIdx, queue.length - 1));
+    // When signed in to a synced YouTube account, skip hydrating stale local library JSON so account sync stays authoritative
+    const skipLocalLibrary = ytAccount.signedIn;
     return {
       ...base,
       prefs: migrateLegacyPrefs(parsed.prefs),
-      ytAccount: sanitizeYtAccount(parsed.ytAccount),
-      likes: Array.isArray(parsed.likes) ? parsed.likes.map(sanitizeTrack).filter(Boolean) : [],
-      savedAlbums: Array.isArray(parsed.savedAlbums) ? parsed.savedAlbums.map(sanitizeAlbum).filter(Boolean) : [],
-      followedArtists: Array.isArray(parsed.followedArtists) ? parsed.followedArtists.map(sanitizeArtist).filter(Boolean) : [],
-      playlists: Array.isArray(parsed.playlists) ? parsed.playlists.map(sanitizePlaylist).filter(Boolean) : [],
-      history: Array.isArray(parsed.history) ? parsed.history.map(sanitizeTrack).filter(Boolean) : [],
-      playStats: sanitizePlayStats(parsed.playStats),
+      ytAccount,
+      likes: skipLocalLibrary
+        ? []
+        : (Array.isArray(parsed.likes) ? parsed.likes.map(sanitizeTrack).filter(Boolean) : []),
+      savedAlbums: skipLocalLibrary
+        ? []
+        : (Array.isArray(parsed.savedAlbums) ? parsed.savedAlbums.map(sanitizeAlbum).filter(Boolean) : []),
+      followedArtists: skipLocalLibrary
+        ? []
+        : (Array.isArray(parsed.followedArtists) ? parsed.followedArtists.map(sanitizeArtist).filter(Boolean) : []),
+      playlists: Array.isArray(parsed.playlists)
+        ? parsed.playlists
+            .map(sanitizePlaylist)
+            .filter((pl) => pl && (!skipLocalLibrary || pl.source !== 'youtube'))
+        : [],
+      history: skipLocalLibrary
+        ? []
+        : (Array.isArray(parsed.history) ? parsed.history.map(sanitizeTrack).filter(Boolean) : []),
+      playStats: skipLocalLibrary ? {} : sanitizePlayStats(parsed.playStats),
       skippedIds: Array.isArray(parsed.skippedIds) ? parsed.skippedIds.filter((s) => typeof s === 'string') : [],
       queue,
       currentIndex,
@@ -273,29 +288,33 @@ let saveTimer = null;
 export function persistState(immediate = false) {
   const write = () => {
     try {
-      const compactPlaylists = store.playlists.slice(0, 200).map((pl) => {
-        if (pl?.source === 'youtube' && pl.remoteId) {
-          return {
-            id: pl.id,
-            remoteId: pl.remoteId,
-            source: 'youtube',
-            name: pl.name,
-            subtitle: pl.subtitle || '',
-            thumbnail: pl.thumbnail || '',
-            tracks: [],
-          };
-        }
-        return pl;
-      });
+      const signedIn = Boolean(store.ytAccount?.signedIn);
+      const compactPlaylists = store.playlists
+        .slice(0, 200)
+        .filter((pl) => !(signedIn && pl?.source === 'youtube'))
+        .map((pl) => {
+          if (pl?.source === 'youtube' && pl.remoteId) {
+            return {
+              id: pl.id,
+              remoteId: pl.remoteId,
+              source: 'youtube',
+              name: pl.name,
+              subtitle: pl.subtitle || '',
+              thumbnail: pl.thumbnail || '',
+              tracks: [],
+            };
+          }
+          return pl;
+        });
       const payload = {
         prefs: store.prefs,
         ytAccount: store.ytAccount,
-        likes: store.likes.slice(0, 1000),
-        savedAlbums: store.savedAlbums.slice(0, 400),
-        followedArtists: store.followedArtists.slice(0, 400),
+        likes: signedIn ? [] : store.likes.slice(0, 1000),
+        savedAlbums: signedIn ? [] : store.savedAlbums.slice(0, 400),
+        followedArtists: signedIn ? [] : store.followedArtists.slice(0, 400),
         playlists: compactPlaylists,
-        history: store.history.slice(0, 500),
-        playStats: sanitizePlayStats(store.playStats),
+        history: signedIn ? [] : store.history.slice(0, 500),
+        playStats: signedIn ? {} : sanitizePlayStats(store.playStats),
         skippedIds: store.skippedIds.slice(0, 100),
         queue: store.queue.slice(0, 80),
         currentIndex: store.currentIndex,
@@ -503,32 +522,41 @@ export function mergeYouTubeSyncData(syncResult) {
     store.ytAccount = sanitizeYtAccount(syncResult.account);
   }
 
-  // Merge liked tracks
-  const existingLikeIds = new Set(store.likes.map((t) => t.id));
+  // Drop prior synced snapshots so live YouTube data always takes priority without stale JSON accumulation
+  const localOnlyLikes = store.likes.filter((t) => !t?.ytSynced);
+  const localOnlyHist = store.history.filter((t) => !t?.ytSynced);
+  const localOnlyArtists = store.followedArtists.filter((a) => !a?.ytSynced);
+  const localOnlyAlbums = store.savedAlbums.filter((a) => !a?.ytSynced);
+  for (const [id, entry] of Object.entries(store.playStats || {})) {
+    if (entry?.track?.ytSynced) {
+      delete store.playStats[id];
+    }
+  }
+
+  // Synced liked tracks prioritized first
   const incomingLikes = (Array.isArray(syncResult.likes) ? syncResult.likes : [])
     .map((t) => sanitizeTrack({ ...t, ytSynced: true }))
     .filter(Boolean);
-  let mergedLikes = 0;
-  for (const t of incomingLikes.reverse()) {
-    if (!existingLikeIds.has(t.id)) {
-      existingLikeIds.add(t.id);
-      store.likes.unshift(t);
-      mergedLikes += 1;
+  const seenLikeIds = new Set(incomingLikes.map((t) => t.id));
+  const mergedLikesList = [...incomingLikes];
+  for (const t of localOnlyLikes) {
+    if (!seenLikeIds.has(t.id)) {
+      seenLikeIds.add(t.id);
+      mergedLikesList.push(t);
     }
   }
-  store.likes = store.likes.slice(0, 1000);
+  store.likes = mergedLikesList.slice(0, 1000);
 
-  // Merge listening history + seed lightweight playStats so Listen Again works cleanly
-  const existingHistIds = new Set(store.history.map((t) => t.id));
+  // Synced listening history prioritized + seed lightweight playStats
   const incomingHist = (Array.isArray(syncResult.history) ? syncResult.history : [])
     .map((t) => sanitizeTrack({ ...t, ytSynced: true }))
     .filter(Boolean);
   if (!store.playStats || typeof store.playStats !== 'object') {
     store.playStats = {};
   }
-  let mergedHistory = 0;
   const now = Date.now();
-  const remoteHistTail = [];
+  const seenHistIds = new Set();
+  const mergedHistList = [];
   for (const [idx, t] of incomingHist.entries()) {
     if (!store.playStats[t.id]) {
       store.playStats[t.id] = {
@@ -537,48 +565,46 @@ export function mergeYouTubeSyncData(syncResult) {
         lastPlayedAt: now - idx * 60_000,
       };
     }
-    if (!existingHistIds.has(t.id)) {
-      existingHistIds.add(t.id);
-      remoteHistTail.push(t);
-      mergedHistory += 1;
+    if (!seenHistIds.has(t.id)) {
+      seenHistIds.add(t.id);
+      mergedHistList.push(t);
     }
   }
-  store.history = [...store.history, ...remoteHistTail].slice(0, 500);
+  for (const t of localOnlyHist) {
+    if (!seenHistIds.has(t.id)) {
+      seenHistIds.add(t.id);
+      mergedHistList.push(t);
+    }
+  }
+  store.history = mergedHistList.slice(0, 500);
 
-  // Merge followed / library artists
-  let mergedArtists = 0;
-  for (const rawArtist of Array.isArray(syncResult.followedArtists) ? syncResult.followedArtists : []) {
-    const clean = sanitizeArtist({ ...rawArtist, ytSynced: true });
-    if (!clean) continue;
-    const idx = findFollowedArtistIndex(clean.id, clean.name);
-    if (idx >= 0) {
-      const cur = store.followedArtists[idx];
-      store.followedArtists[idx] = {
-        ...cur,
-        id: clean.id || cur.id,
-        thumbnail: clean.thumbnail || cur.thumbnail,
-        subscribers: clean.subscribers || cur.subscribers,
-      };
-    } else {
-      store.followedArtists.push(clean);
-      mergedArtists += 1;
+  // Synced library / followed artists prioritized
+  const incomingArtists = (Array.isArray(syncResult.followedArtists) ? syncResult.followedArtists : [])
+    .map((a) => sanitizeArtist({ ...a, ytSynced: true }))
+    .filter(Boolean);
+  store.followedArtists = [];
+  for (const ar of [...incomingArtists, ...localOnlyArtists]) {
+    if (findFollowedArtistIndex(ar.id, ar.name) < 0) {
+      store.followedArtists.push(ar);
     }
   }
   store.followedArtists = store.followedArtists.slice(0, 400);
 
-  // Merge saved albums
-  const existingAlbumIds = new Set(store.savedAlbums.map((a) => a.id));
-  let mergedAlbums = 0;
-  for (const rawAlb of Array.isArray(syncResult.savedAlbums) ? syncResult.savedAlbums : []) {
-    const clean = sanitizeAlbum({ ...rawAlb, ytSynced: true });
-    if (!clean || existingAlbumIds.has(clean.id)) continue;
-    existingAlbumIds.add(clean.id);
-    store.savedAlbums.push(clean);
-    mergedAlbums += 1;
+  // Synced saved albums prioritized
+  const incomingAlbums = (Array.isArray(syncResult.savedAlbums) ? syncResult.savedAlbums : [])
+    .map((a) => sanitizeAlbum({ ...a, ytSynced: true }))
+    .filter(Boolean);
+  const seenAlbumIds = new Set(incomingAlbums.map((a) => a.id));
+  const mergedAlbumsList = [...incomingAlbums];
+  for (const al of localOnlyAlbums) {
+    if (!seenAlbumIds.has(al.id)) {
+      seenAlbumIds.add(al.id);
+      mergedAlbumsList.push(al);
+    }
   }
-  store.savedAlbums = store.savedAlbums.slice(0, 400);
+  store.savedAlbums = mergedAlbumsList.slice(0, 400);
 
-  // Merge remote library playlists lazily (tracks fetched only when opened or played)
+  // Remote library playlists prioritized lazily (tracks fetched only when opened or played)
   const localPlaylists = store.playlists.filter((p) => p?.source !== 'youtube');
   const prevRemoteByRemoteId = new Map(
     store.playlists
@@ -603,14 +629,14 @@ export function mergeYouTubeSyncData(syncResult) {
       tracks: Array.isArray(prev?.tracks) ? prev.tracks : [],
     });
   }
-  store.playlists = [...localPlaylists, ...remotePlaylists].slice(0, 200);
+  store.playlists = [...remotePlaylists, ...localPlaylists].slice(0, 200);
 
   persistState(true);
   return {
-    likesCount: mergedLikes || incomingLikes.length,
-    historyCount: mergedHistory || incomingHist.length,
-    artistsCount: mergedArtists,
-    albumsCount: mergedAlbums,
+    likesCount: incomingLikes.length,
+    historyCount: incomingHist.length,
+    artistsCount: incomingArtists.length,
+    albumsCount: incomingAlbums.length,
     playlistsCount: remotePlaylists.length,
   };
 }

@@ -1924,17 +1924,49 @@ test('AudioEngine skips WebAudio/PCM for default AppleWebKit MSE and PcmStreamPr
   }
 });
 
-test('single unified MyMuse refresh, YouTube account sync UI, and lazy loading controls are wired cleanly', () => {
+test('scoped fast Home refresh, YouTube account sync UI, horizontal lazy shelves, and vertical bottom auto-loading are wired cleanly', () => {
   const html = fs.readFileSync(path.join(frontendDir, 'index.html'), 'utf8');
+  const css = fs.readFileSync(path.join(frontendDir, 'style.css'), 'utf8');
   const appJs = fs.readFileSync(path.join(frontendDir, 'js/app.js'), 'utf8');
   const apiJs = fs.readFileSync(path.join(frontendDir, 'js/api.js'), 'utf8');
 
-  // Single unified refresh on MyMuse icon (#brand-btn); old #refresh-smart-btn must be removed
+  // Single unified refresh on MyMuse icon (#brand-btn); Home-only fast refresh with frosted freeze overlay
   assert.equal(html.includes('id="refresh-smart-btn"'), false, 'Separate #refresh-smart-btn should be removed from Made for You');
   assert.equal(html.includes('id="brand-btn"'), true);
+  assert.equal(html.includes('id="home-reload-overlay"'), true);
   assert.match(appJs, /els\.brandBtn\.addEventListener\('click',\s*refreshAllCategories\)/);
+  assert.match(appJs, /async function refreshAllCategories\(\)[\s\S]*els\.homeView\.classList\.add\('is-reloading'\)[\s\S]*loadSmartRecommendations\(\{ showFeedback: true, refresh: true, fast: true \}\)/);
+  const refreshBody = appJs.match(/async function refreshAllCategories\(\) \{[\s\S]*?\n\}/)?.[0] || '';
+  assert.equal(refreshBody.includes('runYouTubeSync'), false, 'Logo refresh should reload Home only, never trigger full library YouTube sync');
+  assert.match(css, /\.view-section\.is-reloading\s*\{/);
+  assert.match(css, /\.home-reload-overlay\s*\{/);
+  assert.match(apiJs, /fast:\s*Boolean\(fast\)/);
 
-  // Lazy-load sentinels and dynamic sections in Home view + YouTube sync UI controls
+  // Recently Played removed from Home view (remains accessible from Left Library #lib-recent-btn)
+  assert.equal(html.includes('id="home-recent-section"'), false, 'Recently Played shelf should be removed from Home');
+  assert.equal(html.includes('id="home-recent-grid"'), false);
+  assert.equal(html.includes('id="lib-recent-btn"'), true);
+
+  // Horizontal lazy loading for Home shelves + automatic vertical bottom loading for dynamic categories (no Load More button)
+  for (const removedId of [
+    'home-smart-sentinel',
+    'home-recent-sentinel',
+    'home-favorites-sentinel',
+    'home-dynamic-more-btn',
+  ]) {
+    assert.equal(html.includes(`id="${removedId}"`), false, `Removed Home element ${removedId} must not exist`);
+  }
+  assert.match(appJs, /bindHorizontalEndLoader\(els\.homeSmartGrid,\s*loadMoreSmartRecommendations\)/);
+  assert.match(appJs, /bindHorizontalEndLoader\(els\.homeFavoritesGrid,\s*loadMoreFavoritesShelf\)/);
+  assert.match(appJs, /homeDynamicObserver\.observe\(els\.homeDynamicSentinel\)/);
+
+  // Favorites appears before dynamic bottom-loaded sections so auto-loading does not push fixed shelves
+  assert.ok(
+    html.indexOf('id="home-favorites-section"') < html.indexOf('id="home-dynamic-sections"'),
+    'Favorites should appear above auto-loading dynamic categories'
+  );
+
+  // Remaining Home + YouTube sync UI controls
   for (const id of [
     'yt-account-btn',
     'yt-signin-btn',
@@ -1943,16 +1975,10 @@ test('single unified MyMuse refresh, YouTube account sync UI, and lazy loading c
     'yt-signout-btn',
     'yt-cookie-input',
     'yt-import-cookie-btn',
-    'home-smart-more-wrap',
-    'home-smart-more-btn',
-    'home-smart-sentinel',
     'home-dynamic-sections',
     'home-dynamic-sentinel-wrap',
     'home-dynamic-sentinel',
-    'home-recent-more-wrap',
-    'home-recent-sentinel',
-    'home-favorites-more-wrap',
-    'home-favorites-sentinel',
+    'home-dynamic-loader',
   ]) {
     assert.equal(html.includes(`id="${id}"`), true, `Missing HTML id: ${id}`);
   }
@@ -1972,7 +1998,7 @@ test('single unified MyMuse refresh, YouTube account sync UI, and lazy loading c
   }
 });
 
-test('state.js merges YouTube sync data lazily, preserves local items on signout, and supports randomized Listen Again', () => {
+test('state.js prioritizes live YouTube sync over local JSON cache, preserves local items on signout, and supports randomized Listen Again', () => {
   store.likes = [{ id: 'loc_like_1', title: 'Local Like', artist: 'Local Artist' }];
   store.history = [{ id: 'loc_hist_1', title: 'Local Hist', artist: 'Local Artist' }];
   store.followedArtists = [{ id: 'UC_local_1', name: 'Local Band' }];
@@ -2011,10 +2037,10 @@ test('state.js merges YouTube sync data lazily, preserves local items on signout
   assert.equal(store.ytAccount.signedIn, true);
   assert.equal(store.ytAccount.accountName, 'Rim');
   assert.equal(summary.playlistsCount, 1);
-  assert.equal(store.likes.some((t) => t.id === 'yt_like_1'), true);
+  assert.equal(store.likes[0].id, 'yt_like_1', 'Live YouTube likes must be prioritized ahead of local entries');
   assert.equal(store.likes.filter((t) => t.id === 'loc_like_1').length, 1);
 
-  // Synced playlist stores empty tracks lazily and keeps localStorage compact
+  // Synced account state must NOT bloat or cache remote YouTube library JSON into localStorage
   const remotePl = store.playlists.find((p) => p.remoteId === 'PL_yt_mix_1');
   assert.ok(remotePl);
   assert.equal(remotePl.source, 'youtube');
@@ -2023,8 +2049,10 @@ test('state.js merges YouTube sync data lazily, preserves local items on signout
   remotePl.tracks = [{ id: 'yt_like_1', title: 'YT Favorite', artist: 'YOASOBI' }];
   persistState(true);
   const persisted = JSON.parse(storageMap.get('mymuse_v2_state'));
-  const savedRemotePl = persisted.playlists.find((p) => p.remoteId === 'PL_yt_mix_1');
-  assert.equal(savedRemotePl.tracks.length, 0, 'Synced YouTube playlist tracks must not bloat localStorage');
+  assert.equal(persisted.likes.length, 0, 'Synced YouTube likes must not be persisted as local JSON');
+  assert.equal(persisted.history.length, 0, 'Synced YouTube history must not be persisted as local JSON');
+  assert.equal(persisted.playlists.some((p) => p.remoteId === 'PL_yt_mix_1'), false, 'Synced playlists must stay live rather than cached in local JSON');
+  assert.equal(persisted.playlists.some((p) => p.id === 'pl_local_1'), true, 'Local user custom playlists remain saved');
 
   // Weighted randomized Listen Again respects limits & excludes skipped tracks
   store.skippedIds = ['yt_hist_1'];
@@ -2036,6 +2064,5 @@ test('state.js merges YouTube sync data lazily, preserves local items on signout
   assert.equal(store.ytAccount.signedIn, false);
   assert.equal(store.playlists.some((p) => p.id === 'pl_local_1'), true);
   assert.equal(store.playlists.some((p) => p.remoteId === 'PL_yt_mix_1'), false);
-  assert.equal(store.likes.some((t) => t.id === 'loc_like_1'), true);
   assert.equal(store.likes.some((t) => t.id === 'yt_like_1'), false);
 });

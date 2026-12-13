@@ -128,7 +128,9 @@ export async function fetchSmartRecommendations({
   recentShownIds = [],
   playStats = {},
   refresh = false,
+  fast = false,
   limit = 18,
+  signal,
 } = {}) {
   const compactTrack = (t) => ({
     id: t.id,
@@ -140,6 +142,7 @@ export async function fetchSmartRecommendations({
   return requestJson('/api/recommendations', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    signal,
     body: JSON.stringify({
       history: history.slice(0, 80).map(compactTrack),
       likes: likes.slice(0, 80).map(compactTrack),
@@ -150,6 +153,7 @@ export async function fetchSmartRecommendations({
       skippedIds: skippedIds.slice(0, 80),
       recentShownIds: recentShownIds.slice(0, 120),
       refresh: Boolean(refresh),
+      fast: Boolean(fast),
       limit,
     }),
   });

@@ -531,6 +531,7 @@ struct RecommendationsBody {
     skipped_ids: Option<Vec<String>>,
     recent_shown_ids: Option<Vec<String>>,
     refresh: Option<bool>,
+    fast: Option<bool>,
     limit: Option<usize>,
 }
 
@@ -573,6 +574,7 @@ async fn recommendations_handler(
         .take(120)
         .collect();
     let refresh = body.refresh.unwrap_or(false);
+    let fast = body.fast.unwrap_or(false);
     let limit = body.limit.unwrap_or(18).clamp(8, 30);
 
     let recs = state
@@ -587,6 +589,7 @@ async fn recommendations_handler(
             &skipped_ids,
             &recent_shown_ids,
             refresh,
+            fast,
             limit,
         )
         .await;
