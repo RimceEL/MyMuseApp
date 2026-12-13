@@ -137,10 +137,23 @@
 
           <div class="lib-section">
             <div class="lib-section-head">
-              <span class="lib-section-title" data-i18n="followedArtistsTitle">Followed Artists</span>
-              <span id="lib-artists-count" class="lib-count-badge">0</span>
+              <button
+                id="lib-artists-toggle-btn"
+                class="lib-section-toggle"
+                type="button"
+                aria-expanded="false"
+                aria-controls="lib-artists-list"
+              >
+                <span class="lib-toggle-chevron" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="9 18 15 12 9 6"></polyline>
+                  </svg>
+                </span>
+                <span class="lib-section-title" data-i18n="followedArtistsTitle">Followed Artists</span>
+                <span id="lib-artists-count" class="lib-count-badge">0</span>
+              </button>
             </div>
-            <div id="lib-artists-list" class="lib-items-list"></div>
+            <div id="lib-artists-list" class="lib-items-list lib-items-collapsible hidden"></div>
           </div>
 
           <div class="lib-section">

@@ -413,9 +413,9 @@ export function toggleFollowArtist(artist) {
 
 export function syncFollowedArtistMeta(artist) {
   const clean = sanitizeArtist(artist);
-  if (!clean) return;
+  if (!clean) return null;
   const idx = findFollowedArtistIndex(clean.id, clean.name);
-  if (idx < 0) return;
+  if (idx < 0) return null;
   const cur = store.followedArtists[idx];
   const next = {
     id: clean.id || cur.id,
@@ -431,7 +431,9 @@ export function syncFollowedArtistMeta(artist) {
   ) {
     store.followedArtists[idx] = next;
     persistState();
+    return next;
   }
+  return null;
 }
 
 export function getListenAgainTracks(limit = 10, { randomize = false } = {}) {

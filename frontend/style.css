@@ -2044,6 +2044,49 @@ body.zen-open .workspace {
   color: var(--text-muted);
 }
 
+.lib-section-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  border-radius: var(--radius-sm);
+  transition: color var(--transition-fast);
+}
+
+.lib-section-toggle .lib-section-title {
+  flex: 1;
+}
+
+.lib-section-toggle:hover .lib-section-title {
+  color: var(--text-primary);
+}
+
+.lib-toggle-chevron {
+  width: 14px;
+  height: 14px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  color: var(--text-muted);
+  transition: transform 160ms ease, color var(--transition-fast);
+}
+
+.lib-toggle-chevron svg {
+  width: 12px;
+  height: 12px;
+}
+
+.lib-section-toggle[aria-expanded='true'] .lib-toggle-chevron {
+  transform: rotate(90deg);
+  color: var(--text-primary);
+}
+
 .lib-nav-item {
   width: 100%;
   display: flex;
@@ -2104,6 +2147,17 @@ body.zen-open .workspace {
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.lib-items-collapsible {
+  max-height: 268px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 2px;
+}
+
+.lib-entry.is-active {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
 .lib-entry {

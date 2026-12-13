@@ -142,6 +142,7 @@ const els = {
   libLikesBtn: document.getElementById('lib-likes-btn'),
   libRecentCount: document.getElementById('lib-recent-count'),
   libLikesCount: document.getElementById('lib-likes-count'),
+  libArtistsToggleBtn: document.getElementById('lib-artists-toggle-btn'),
   libArtistsCount: document.getElementById('lib-artists-count'),
   libArtistsList: document.getElementById('lib-artists-list'),
   libAlbumsCount: document.getElementById('lib-albums-count'),
@@ -253,7 +254,8 @@ const smartPager = { cursor: null, hasMore: false, loading: false, seenIds: new 
 const homeSectionsPager = { cursor: null, hasMore: false, loading: false, seenTitles: new Set() };
 const topicsCatalogPager = { offset: 0, hasMore: true, loading: false };
 const favoritesHomePager = { visibleCount: 10 };
-const libraryVisibleLimit = { artists: 18, albums: 18, playlists: 18 };
+const libraryVisibleLimit = { artists: 15, albums: 18, playlists: 18 };
+let libArtistsExpanded = false;
 const artistsPager = { cursor: null, hasMore: false, loading: false, seenNames: new Set() };
 let isRefreshingAll = false;
 let ytSyncRunning = false;
@@ -610,7 +612,7 @@ function applyTranslations() {
   syncYouTubeAccountUI();
   syncCustomSelects();
   renderQueue({ force: true });
-  renderLibrary();
+  renderLibrary({ force: true });
   renderHomeShelves({ force: true });
   if (!els.personalizeModal.classList.contains('hidden')) {
     refreshCacheStatsUI();
@@ -971,6 +973,10 @@ function updateNavActiveButtons() {
 function syncLibraryActiveNav() {
   els.libRecentBtn.classList.toggle('active', activeView === 'results' && activeResultsMode === 'history');
   els.libLikesBtn.classList.toggle('active', activeView === 'results' && activeResultsMode === 'favorites');
+  syncSidebarArtistActiveState(
+    activeView === 'results' && activeResultsMode === 'artist' ? resultsPager.artistId : '',
+    activeView === 'results' && activeResultsMode === 'artist' ? resultsPager.artistName : ''
+  );
 }
 
 function syncDockVisibility() {
@@ -2151,8 +2157,9 @@ async function loadSmartRecommendations({ showFeedback = false, refresh = false,
 async function refreshAllCategories() {
   if (activeView !== 'home') {
     pushCurrentNavSnapshot();
+    setView('home');
+    return;
   }
-  setView('home');
   if (typeof els.mainStage.scrollTo === 'function') {
     els.mainStage.scrollTo({ top: 0, behavior: 'auto' });
   } else {
@@ -2612,9 +2619,12 @@ async function openArtistView({ id = '', name = '' }, { pushHistory = true } = {
       thumbnail: artist.thumbnail || '',
       subscribers: artist.subscribers || '',
     };
-    syncFollowedArtistMeta(currentArtistInfo);
+    const updatedArtist = syncFollowedArtistMeta(currentArtistInfo);
     syncArtistFollowButton();
-    renderLibrary();
+    if (updatedArtist) {
+      patchSidebarArtistRow(updatedArtist);
+    }
+    syncSidebarArtistActiveState(resultsPager.artistId, resultsPager.artistName);
     updateBreadcrumb();
     els.artistBannerName.textContent = resultsPager.artistName;
     els.artistBannerAvatar.src = resolveArtUrl(artist.thumbnail);
@@ -3615,6 +3625,8 @@ async function loadLyricsForTrack(videoId) {
 // ============================================================================
 
 let libraryLazyObserver = null;
+let artistsLazyObserver = null;
+let isAppendingSidebarArtists = false;
 
 function ensureLibraryLazyObserver() {
   if (libraryLazyObserver || typeof IntersectionObserver === 'undefined') return libraryLazyObserver;
@@ -3635,13 +3647,198 @@ function ensureLibraryLazyObserver() {
   return libraryLazyObserver;
 }
 
-function renderLibraryChunked({ listEl, items, limitKey, emptyText, renderRow }) {
+function getFollowedArtistsSignature(artists = store.followedArtists) {
+  return (artists || [])
+    .map((ar) => `${String(ar?.id || '').trim()}:${String(ar?.name || '').trim().toLowerCase()}`)
+    .join('|');
+}
+
+function buildSidebarArtistKey(ar) {
+  const id = String(ar?.id || '').trim();
+  const nameKey = String(ar?.name || '').trim().toLowerCase();
+  return id || `n:${nameKey}`;
+}
+
+function buildSidebarArtistRow(ar) {
+  const item = document.createElement('div');
+  item.className = 'lib-entry is-artist';
+  item.dataset.artistKey = buildSidebarArtistKey(ar);
+  item.dataset.artistName = String(ar?.name || '').trim().toLowerCase();
+  const thumbSrc = resolveArtUrl(ar.thumbnail);
+  item.innerHTML = `
+    <img src="${escapeHtml(thumbSrc)}" alt="" loading="lazy" decoding="async">
+    <div class="lib-entry-info">
+      <p class="lib-entry-title">${escapeHtml(ar.name)}</p>
+      <p class="lib-entry-sub">${escapeHtml(ar.subscribers || t('artistTag'))}</p>
+    </div>
+    <div class="lib-entry-actions">
+      <button class="icon-mini ar-del" type="button" title="${escapeHtml(t('unfollowArtistTitle'))}">&times;</button>
+    </div>
+  `;
+  bindImageFallback(item.querySelector('img'));
+  item.querySelector('.ar-del').addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleFollowArtist(ar);
+    syncArtistFollowButton();
+    syncArtistFollowButtons();
+    renderArtistsLibrary();
+    showToast(t('toastArtistUnfollowed', { name: ar.name }));
+  });
+  item.addEventListener('click', () => {
+    openArtistView({ id: ar.id || '', name: ar.name });
+  });
+  return item;
+}
+
+function patchSidebarArtistRow(artist) {
+  if (!artist || !els.libArtistsList) return;
+  const targetId = String(artist.id || '').trim();
+  const targetName = String(artist.name || '').trim().toLowerCase();
+  for (const row of els.libArtistsList.children) {
+    if (!row.classList?.contains('lib-entry')) continue;
+    const matched =
+      (targetId && row.dataset.artistKey === targetId) ||
+      (targetName && row.dataset.artistName === targetName);
+    if (!matched) continue;
+    if (targetId) row.dataset.artistKey = targetId;
+    const img = row.querySelector('img');
+    if (img && artist.thumbnail) {
+      const nextSrc = resolveArtUrl(artist.thumbnail);
+      if (img.getAttribute('src') !== nextSrc) {
+        img.src = nextSrc;
+      }
+    }
+    const subEl = row.querySelector('.lib-entry-sub');
+    if (subEl && artist.subscribers) {
+      subEl.textContent = artist.subscribers;
+    }
+    els.libArtistsList.dataset.sig = getFollowedArtistsSignature(store.followedArtists);
+    break;
+  }
+}
+
+function syncSidebarArtistActiveState(artistId = '', artistName = '') {
+  if (!els.libArtistsList) return;
+  const cleanId = String(artistId || '').trim();
+  const cleanName = String(artistName || '').trim().toLowerCase();
+  for (const row of els.libArtistsList.children) {
+    if (!row.classList?.contains('lib-entry')) continue;
+    const isMatch =
+      activeView === 'results' &&
+      activeResultsMode === 'artist' &&
+      ((cleanId && row.dataset.artistKey === cleanId) || (cleanName && row.dataset.artistName === cleanName));
+    row.classList.toggle('is-active', Boolean(isMatch));
+  }
+}
+
+function ensureArtistsLazyObserver() {
+  if (artistsLazyObserver || typeof IntersectionObserver === 'undefined' || !els.libArtistsList) {
+    return artistsLazyObserver;
+  }
+  artistsLazyObserver = new IntersectionObserver(
+    (entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) {
+        loadMoreSidebarArtists();
+      }
+    },
+    { root: els.libArtistsList, rootMargin: '80px' }
+  );
+  return artistsLazyObserver;
+}
+
+function appendSidebarArtistsBatch(startIdx, count) {
+  const listEl = els.libArtistsList;
+  const oldSentinel = listEl.querySelector('.lib-lazy-sentinel');
+  if (oldSentinel) {
+    artistsLazyObserver?.unobserve(oldSentinel);
+    oldSentinel.remove();
+  }
+  const items = store.followedArtists || [];
+  const slice = items.slice(startIdx, startIdx + count);
+  for (const ar of slice) {
+    listEl.appendChild(buildSidebarArtistRow(ar));
+  }
+  const renderedCount = startIdx + slice.length;
+  listEl.dataset.renderedCount = String(renderedCount);
+  if (renderedCount < items.length) {
+    const sentinel = document.createElement('div');
+    sentinel.className = 'lib-lazy-sentinel';
+    sentinel.setAttribute('aria-hidden', 'true');
+    listEl.appendChild(sentinel);
+    ensureArtistsLazyObserver()?.observe(sentinel);
+  }
+}
+
+function loadMoreSidebarArtists() {
+  if (!libArtistsExpanded || isAppendingSidebarArtists) return;
+  const listEl = els.libArtistsList;
+  const renderedCount = Number(listEl.dataset.renderedCount || 0);
+  if (renderedCount >= store.followedArtists.length) return;
+  isAppendingSidebarArtists = true;
+  try {
+    libraryVisibleLimit.artists = renderedCount + 15;
+    appendSidebarArtistsBatch(renderedCount, 15);
+    syncSidebarArtistActiveState(resultsPager.artistId, resultsPager.artistName);
+  } finally {
+    isAppendingSidebarArtists = false;
+  }
+}
+
+function renderArtistsLibrary({ force = false } = {}) {
+  const listEl = els.libArtistsList;
+  els.libArtistsCount.textContent = String(store.followedArtists.length);
+  if (els.libArtistsToggleBtn) {
+    els.libArtistsToggleBtn.setAttribute('aria-expanded', libArtistsExpanded ? 'true' : 'false');
+    els.libArtistsToggleBtn.title = t(libArtistsExpanded ? 'toggleArtistsCollapse' : 'toggleArtistsExpand');
+  }
+  listEl.classList.toggle('hidden', !libArtistsExpanded);
+
+  const sig = getFollowedArtistsSignature(store.followedArtists);
+  if (!libArtistsExpanded) {
+    if (force || listEl.dataset.sig !== sig) {
+      listEl.innerHTML = '';
+      listEl.dataset.sig = '';
+      listEl.dataset.loaded = '';
+      listEl.dataset.renderedCount = '0';
+    }
+    return;
+  }
+
+  // Only re-render sidebar artists when the followed artists list itself changed (or forced e.g. locale switch)
+  if (!force && listEl.dataset.loaded === '1' && listEl.dataset.sig === sig) {
+    syncSidebarArtistActiveState(resultsPager.artistId, resultsPager.artistName);
+    return;
+  }
+
+  listEl.innerHTML = '';
+  listEl.dataset.sig = sig;
+  listEl.dataset.loaded = '1';
+  listEl.dataset.renderedCount = '0';
+
+  if (store.followedArtists.length === 0) {
+    listEl.innerHTML = `<p class="lib-empty-hint">${escapeHtml(t('followedArtistsEmpty'))}</p>`;
+    return;
+  }
+
+  const initialCount = Math.min(store.followedArtists.length, Math.max(15, libraryVisibleLimit.artists || 15));
+  libraryVisibleLimit.artists = initialCount;
+  appendSidebarArtistsBatch(0, initialCount);
+  syncSidebarArtistActiveState(resultsPager.artistId, resultsPager.artistName);
+}
+
+function renderLibraryChunked({ listEl, items, limitKey, emptyText, renderRow, force = false }) {
+  const limit = libraryVisibleLimit[limitKey] || 18;
+  const sig = `${limit}:${(items || []).map((x) => `${x?.id || ''}:${x?.name || x?.title || ''}:${x?.tracks?.length || 0}`).join('|')}`;
+  if (!force && listEl.dataset.loaded === '1' && listEl.dataset.sig === sig) {
+    return;
+  }
+  listEl.dataset.sig = sig;
+  listEl.dataset.loaded = '1';
   listEl.innerHTML = '';
   if (!items || items.length === 0) {
     listEl.innerHTML = `<p class="lib-empty-hint">${escapeHtml(emptyText)}</p>`;
     return;
   }
-  const limit = libraryVisibleLimit[limitKey] || 18;
   const slice = items.slice(0, limit);
   slice.forEach((entry) => {
     listEl.appendChild(renderRow(entry));
@@ -3667,54 +3864,20 @@ function renderLibraryChunked({ listEl, items, limitKey, emptyText, renderRow })
   }
 }
 
-function renderLibrary() {
+function renderLibrary({ force = false } = {}) {
   els.libRecentCount.textContent = String(store.history.length);
   els.libLikesCount.textContent = String(store.likes.length);
-  els.libArtistsCount.textContent = String(store.followedArtists.length);
   els.libAlbumsCount.textContent = String(store.savedAlbums.length);
 
   syncLibraryActiveNav();
-
-  renderLibraryChunked({
-    listEl: els.libArtistsList,
-    items: store.followedArtists,
-    limitKey: 'artists',
-    emptyText: t('followedArtistsEmpty'),
-    renderRow: (ar) => {
-      const item = document.createElement('div');
-      item.className = 'lib-entry is-artist';
-      const thumbSrc = resolveArtUrl(ar.thumbnail);
-      item.innerHTML = `
-        <img src="${escapeHtml(thumbSrc)}" alt="" loading="lazy">
-        <div class="lib-entry-info">
-          <p class="lib-entry-title">${escapeHtml(ar.name)}</p>
-          <p class="lib-entry-sub">${escapeHtml(ar.subscribers || t('artistTag'))}</p>
-        </div>
-        <div class="lib-entry-actions">
-          <button class="icon-mini ar-del" type="button" title="${escapeHtml(t('unfollowArtistTitle'))}">&times;</button>
-        </div>
-      `;
-      bindImageFallback(item.querySelector('img'));
-      item.querySelector('.ar-del').addEventListener('click', (e) => {
-        e.stopPropagation();
-        toggleFollowArtist(ar);
-        syncArtistFollowButton();
-        syncArtistFollowButtons();
-        renderLibrary();
-        showToast(t('toastArtistUnfollowed', { name: ar.name }));
-      });
-      item.addEventListener('click', () => {
-        openArtistView({ id: ar.id || '', name: ar.name });
-      });
-      return item;
-    },
-  });
+  renderArtistsLibrary({ force });
 
   renderLibraryChunked({
     listEl: els.libAlbumsList,
     items: store.savedAlbums,
     limitKey: 'albums',
     emptyText: t('savedAlbumsEmpty'),
+    force,
     renderRow: (al) => {
       const item = document.createElement('div');
       item.className = 'lib-entry';
@@ -3749,6 +3912,7 @@ function renderLibrary() {
     items: store.playlists,
     limitKey: 'playlists',
     emptyText: t('playlistsEmpty'),
+    force,
     renderRow: (pl) => {
       const item = document.createElement('div');
       item.className = 'lib-entry';
@@ -4279,6 +4443,22 @@ function bindEvents() {
   els.libRecentBtn.addEventListener('click', () => openHistoryView());
   els.libLikesBtn.addEventListener('click', () => openLikesView());
   els.libCreatePlaylistBtn.addEventListener('click', () => openPlaylistModal(null));
+  els.libArtistsToggleBtn.addEventListener('click', () => {
+    libArtistsExpanded = !libArtistsExpanded;
+    renderArtistsLibrary();
+  });
+  els.libArtistsList.addEventListener(
+    'scroll',
+    () => {
+      if (!libArtistsExpanded) return;
+      const nearBottom =
+        els.libArtistsList.scrollTop + els.libArtistsList.clientHeight >= els.libArtistsList.scrollHeight - 60;
+      if (nearBottom) {
+        loadMoreSidebarArtists();
+      }
+    },
+    { passive: true }
+  );
 
   // Home Shelves
   els.playReplayBtn.addEventListener('click', () => playTrackFromList(replayPager.allTracks, 0));

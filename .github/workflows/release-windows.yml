@@ -150,5 +150,8 @@ jobs:
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag @files --clobber
           } else {
-            gh release create $tag @files --title "MyMuse $tag (Windows x64)" --generate-notes
+            gh release create $tag @files --title "MyMuse $tag" --generate-notes
+            if ($LASTEXITCODE -ne 0) {
+              gh release upload $tag @files --clobber
+            }
           }

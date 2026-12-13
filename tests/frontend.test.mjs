@@ -1935,7 +1935,10 @@ test('scoped fast Home refresh, YouTube account sync UI, horizontal lazy shelves
   assert.equal(html.includes('id="brand-btn"'), true);
   assert.equal(html.includes('id="home-reload-overlay"'), true);
   assert.match(appJs, /els\.brandBtn\.addEventListener\('click',\s*refreshAllCategories\)/);
-  assert.match(appJs, /async function refreshAllCategories\(\)[\s\S]*els\.homeView\.classList\.add\('is-reloading'\)[\s\S]*loadSmartRecommendations\(\{ showFeedback: true, refresh: true, fast: true \}\)/);
+  assert.match(
+    appJs,
+    /async function refreshAllCategories\(\)\s*\{\s*if \(activeView !== 'home'\) \{\s*pushCurrentNavSnapshot\(\);\s*setView\('home'\);\s*return;\s*\}[\s\S]*els\.homeView\.classList\.add\('is-reloading'\)[\s\S]*loadSmartRecommendations\(\{ showFeedback: true, refresh: true, fast: true \}\)/
+  );
   const refreshBody = appJs.match(/async function refreshAllCategories\(\) \{[\s\S]*?\n\}/)?.[0] || '';
   assert.equal(refreshBody.includes('runYouTubeSync'), false, 'Logo refresh should reload Home only, never trigger full library YouTube sync');
   assert.match(css, /\.view-section\.is-reloading\s*\{/);
@@ -1966,7 +1969,7 @@ test('scoped fast Home refresh, YouTube account sync UI, horizontal lazy shelves
     'Favorites should appear above auto-loading dynamic categories'
   );
 
-  // Remaining Home + YouTube sync UI controls
+  // Remaining Home + YouTube sync UI controls + collapsible lazy Followed Artists sidebar
   for (const id of [
     'yt-account-btn',
     'yt-signin-btn',
@@ -1979,9 +1982,19 @@ test('scoped fast Home refresh, YouTube account sync UI, horizontal lazy shelves
     'home-dynamic-sentinel-wrap',
     'home-dynamic-sentinel',
     'home-dynamic-loader',
+    'lib-artists-toggle-btn',
+    'lib-artists-list',
   ]) {
     assert.equal(html.includes(`id="${id}"`), true, `Missing HTML id: ${id}`);
   }
+
+  assert.equal(html.includes('id="lib-artists-list" class="lib-items-list lib-items-collapsible hidden"'), true);
+  assert.match(appJs, /let libArtistsExpanded = false;/);
+  assert.match(appJs, /function renderArtistsLibrary\([\s\S]*if \(!force && listEl\.dataset\.loaded === '1' && listEl\.dataset\.sig === sig\)/);
+  assert.match(appJs, /ensureArtistsLazyObserver\(\)\?\.observe\(sentinel\)/);
+  const openArtistInitSlice = appJs.match(/async function openArtistView[\s\S]*?updateBreadcrumb\(\);/)?.[0] || '';
+  assert.ok(openArtistInitSlice.includes('patchSidebarArtistRow'), 'openArtistView should patch only matched sidebar artist row');
+  assert.equal(openArtistInitSlice.includes('renderLibrary('), false, 'openArtistView must not trigger full sidebar re-render');
 
   for (const fnName of [
     'fetchMoreRecommendations',

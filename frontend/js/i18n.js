@@ -14,7 +14,7 @@ export const TRANSLATIONS = {
     bootStartingServer: 'Opening local audio service...',
     bootReady: 'Ready',
     bootServerError: 'Failed to start local audio service.',
-    brandHomeTitle: 'Home & Refresh All',
+    brandHomeTitle: 'Home (click again on Home to refresh)',
     backTooltip: 'Go back',
     backBtnLabel: 'Back',
     breadcrumbHome: 'Home',
@@ -268,6 +268,8 @@ export const TRANSLATIONS = {
     homeDynamicTitleFallback: 'Personalized Mixes',
     toastAllRefreshed: 'Refreshed Home categories & recommendations',
     refreshingHomeText: 'Refreshing Home...',
+    toggleArtistsExpand: 'Expand followed artists',
+    toggleArtistsCollapse: 'Collapse followed artists',
   },
   vi: {
     pageTitleIdle: 'MyMuse',
@@ -284,7 +286,7 @@ export const TRANSLATIONS = {
     bootStartingServer: 'Đang mở dịch vụ phát nhạc nội bộ...',
     bootReady: 'Sẵn sàng',
     bootServerError: 'Không thể khởi động dịch vụ phát nhạc.',
-    brandHomeTitle: 'Trang chủ & Làm mới tất cả',
+    brandHomeTitle: 'Trang chủ (nhấn lại khi đang ở Trang chủ để làm mới)',
     backTooltip: 'Quay lại',
     backBtnLabel: 'Quay lại',
     breadcrumbHome: 'Trang chủ',
@@ -538,6 +540,8 @@ export const TRANSLATIONS = {
     homeDynamicTitleFallback: 'Tuyển chọn cá nhân hoá',
     toastAllRefreshed: 'Đã làm mới trang chủ & danh mục đề xuất',
     refreshingHomeText: 'Đang làm mới Trang chủ...',
+    toggleArtistsExpand: 'Mở rộng danh sách nghệ sĩ',
+    toggleArtistsCollapse: 'Thu gọn danh sách nghệ sĩ',
   },
 };
 
